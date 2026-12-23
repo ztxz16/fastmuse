@@ -1,0 +1,69 @@
+#include "layout.h"
+#include "metadata.h"
+#include <cstdio>
+using namespace fastmuse;
+
+namespace {
+template <class F> bool rejects(F f) {
+    try {
+        f();
+    } catch (const std::invalid_argument &) {
+        return true;
+    }
+    return false;
+}
+bool testMetadata() {
+    using namespace fastmuse::meta;
+    auto doc = parse(R"({"data_offsets":[4294967296,4294968319],"multiplier":0.19611613513818404})");
+    auto span = tensorSpan(doc, 4294968319);
+    if (span.offset != 4294967296 || span.size != 1023 ||
+        field(doc, "multiplier").GetDouble() != 0.19611613513818404 ||
+        !rejects([&] { field(doc, "missing"); }) || !rejects([&] { tensorSpan(doc, 4294968318); }))
+        return false;
+    for (auto s : {"{}", "[]", R"({"data_offsets":[-1,2]})", R"({"data_offsets":[1,1]})",
+                   R"({"data_offsets":[20,12]})", R"({"data_offsets":[0,4.5]})", R"({"data_offsets":[0]})"})
+        if (!rejects([&] { tensorSpan(parse(s), 64); }))
+            return false;
+    return true;
+}
+
+bool testLayout() {
+    for (int context : {2, 17, 2048, 2049, 8192, MaxContext}) {
+        for (int batch = 1; batch <= MaxBatch; batch++) {
+            for (int depth : {0, 1, 7, 10, 15}) {
+                Layout l(batch, context, 3, depth);
+                int peak = 0;
+                for (int n = 1; n <= batch; n++) {
+                    int width = std::min({context, depth + 1, n <= 8 ? 16 : 8});
+                    if (l.width(n) != width)
+                        return false;
+                    peak = std::max(peak, n * width);
+                }
+                int cap = std::min(context, Window + l.rows);
+                if (l.rows < 3 || l.rows < peak || l.outputs != peak || l.localKv != cap ||
+                    l.draftKv != (depth ? cap : 0))
+                    return false;
+            }
+        }
+    }
+    Layout ring(4, 8192, 256, 7);
+    // A rejected draft tail can evict the first tokens before they are committed.
+    if (!ring.reusable(2297, 12) || ring.reusable(2298, 12))
+        return false;
+    if (!ring.reusable(4096, 3847) || ring.reusable(4096, 3846))
+        return false;
+    Layout full(4, 8192, 256, 0, false);
+    return full.localKv == 8192 && full.reusable(4096, 10);
+}
+} // namespace
+int main() {
+    if (!testMetadata()) {
+        std::fprintf(stderr, "Metadata checks failed\n");
+        return 1;
+    }
+    if (!testLayout()) {
+        std::fprintf(stderr, "Workspace or prefix checks failed\n");
+        return 1;
+    }
+    return 0;
+}
