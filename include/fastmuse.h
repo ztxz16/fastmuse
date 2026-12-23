@@ -1,0 +1,69 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+namespace fastmuse {
+constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 131072;
+struct Config {
+    const char *model = nullptr;
+    const char *draft = nullptr;
+    int batch = 1, context = 8192, chunk = 1024, threads = 16, device = 0;
+    int lookahead = 7;
+    int peer = -1, media = 0;
+    bool window = true, graphs = true, cpu = false, prefix = false;
+};
+struct Row {
+    int id, slot, pos, feature = -1;
+};
+struct Sampling {
+    float temperature = 0.f, topP = 1.f;
+    int topK = 0;
+    uint64_t state = 12345;
+};
+struct Step {
+    int ids[16]{};
+    int count = 0;
+};
+struct Result {
+    int token;
+    float score; // Soft-capped logit of token, before temperature and truncation.
+};
+bool sealed();
+void seal();
+void unseal();
+
+// One Engine owns one CUDA stream. An application batches independent sessions
+// by submitting contiguous runs of Row records with their own slot and position.
+class Engine {
+  public:
+    explicit Engine(const Config &);
+    ~Engine();
+    Engine(const Engine &) = delete;
+    void warm();
+    const Result *forward(const Row *rows, int count, int outputs, float *logits = nullptr,
+                          Sampling **sampling = nullptr);
+    // One previously emitted token (anchor) per slot. The caller advances
+    // each cursor by its own Step::count and may independently stop any slot.
+    int step(const Row *anchors, int batch, Step *out, Sampling **sampling = nullptr);
+    // Two interleaved RGB24 frames resized to a multiple of 28. The
+    // projected features remain in this slot until its prompt is consumed.
+    void image(int slot, int offset, const unsigned char *pair, int height, int width);
+    size_t bytes() const;
+    struct Impl;
+
+  private:
+    std::unique_ptr<Impl> p;
+};
+class Tokenizer {
+  public:
+    explicit Tokenizer(const char *model);
+    ~Tokenizer();
+    int encode(std::string_view text, int *out, int capacity, bool specials = false) const;
+    std::string_view piece(int token) const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> p;
+};
+} // namespace fastmuse

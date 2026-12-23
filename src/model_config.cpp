@@ -1,0 +1,66 @@
+#include "layout.h"
+#include "metadata.h"
+#include <initializer_list>
+
+namespace fastmuse::meta {
+namespace {
+double number(const Value &v) {
+    if (!v.IsNumber())
+        throw std::invalid_argument("Expected numeric model setting");
+    return v.GetDouble();
+}
+bool matches(const Value &v, std::initializer_list<int> expected) {
+    auto values = array(v);
+    return values.Size() == expected.size() &&
+           std::equal(expected.begin(), expected.end(), values.begin(),
+                      [](int a, const Value &b) { return b.IsInt() && a == b.GetInt(); });
+}
+} // namespace
+
+// Tensor shapes alone cannot distinguish different attention patterns,
+// rotary conventions or draft feature layers with the same hidden size.
+int validateConfig(const std::filesystem::path &dir, bool draft) {
+    auto root = load(dir / "config.json");
+    const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
+    auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
+    int context = integer(get("max_position_embeddings"));
+    if (context < Window || context > MaxContext || integer(get("hidden_size")) != H ||
+        integer(get("intermediate_size")) != F ||
+        integer(get("num_hidden_layers")) != (draft ? DraftLayers : L) || integer(get("vocab_size")) != Vocab ||
+        integer(get("num_attention_heads")) != Q / D ||
+        integer(get("num_key_value_heads")) != (draft ? DraftKV : KV) / D || integer(get("head_dim")) != D ||
+        integer(get("sliding_window")) != Window || number(get("rms_norm_eps")) != 1.e-5 ||
+        integer(get("bos_token_id")) != 200000 || integer(get("eos_token_id")) != 200001)
+        throw std::invalid_argument("Unsupported Muse model dimensions or context");
+
+    if (draft) {
+        auto &c = get("dflash_config");
+        if (integer(get("num_target_layers")) != L || !get("is_causal").IsFalse() ||
+            number(field(get("rope_parameters"), "rope_theta")) != 500000 ||
+            number(field(c, "mask_token_id")) != Mask || number(field(c, "block_size")) != 16 ||
+            number(field(c, "conv_group_size")) != 16 || number(field(c, "conv_kernel_size")) != 2 ||
+            number(field(c, "selector_rank")) != Rank || number(field(c, "selector_top_k")) != 16 ||
+            !matches(field(c, "target_layer_ids"), {1, 13, 25, 37, 49}))
+            throw std::invalid_argument("Unsupported Muse DFlash2 configuration");
+        return context;
+    }
+    auto &groups = field(field(root, "quantization_config"), "config_groups");
+    auto &block = field(groups, "FP8_BLOCK");
+    if (text(field(root, "model_type")) != "muse_glimmer" || number(get("qk_scale_factor")) != 3.87 ||
+        number(get("post_norm_eps")) != 1.e-8 || number(get("final_logit_softcapping")) != 20 ||
+        number(get("output_multiplier")) != 0.19611613513818404 ||
+        !matches(field(field(block, "weights"), "block_structure"), {128, 128}) ||
+        number(field(field(block, "input_activations"), "group_size")) != 128)
+        throw std::invalid_argument("Expected Muse Glimmer FP8-block");
+    auto types = array(get("layer_types")), theta = array(get("layer_rope_theta"));
+    if (types.Size() != L || theta.Size() != L)
+        throw std::invalid_argument("Incomplete Muse attention layout");
+    for (int i = 0; i < L; i++) {
+        bool local = localLayer(i);
+        if (text(types[i]) != (local ? "sliding_attention" : "full_attention") ||
+            number(theta[i]) != (local ? 500000 : 0))
+            throw std::invalid_argument("Unsupported attention layout");
+    }
+    return context;
+}
+} // namespace fastmuse::meta

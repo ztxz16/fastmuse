@@ -1,0 +1,13 @@
+FastMuse
+Derived from FastLLM https://github.com/ztxz16/fastllm
+Revision 4f769d6ff85f686103850f1c12bf02748adb83a2, Apache License 2.0.
+Block FP8 matrix kernels, norm and attention operations adapted for fixed buffers.
+Linux allocation checks adapted from fastnano afbc94280640c8a7d1f1295e820f76f2417f86ec.
+Model metadata and HTTP requests use the system RapidJSON headers.
+NVIDIA CUTLASS 4.1.0 (e51efbfe18fe4f4cbb66ab814c55bf4aa0185491) is
+vendored from the FastLLM snapshot, including its SM120 scale-tile changes,
+under third_party/cutlass/LICENSE.txt.
+Model weights and tokenizer files are provided separately by the user.
+Fixed-buffer HTTP JSON routines adapted from FastNano.
+FastHub Engine v1 and Launch v1 headers from FastHub 89db65e,
+with a shared RapidJSON reader, dense-model inspection and draft limits for Muse.

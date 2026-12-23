@@ -1,0 +1,48 @@
+#pragma once
+#include "fastmuse.h"
+#include <algorithm>
+
+namespace fastmuse {
+constexpr int H = 6656, Q = 4096, KV = 256, D = 128, F = 19968, L = 52, Packed = 2 * (Q + KV), Window = 2048;
+constexpr int DraftLayers = 5, DraftKV = 1024, DraftQKV = Q + 2 * DraftKV, Rank = 256;
+constexpr int Dynamic = 4 * (H / 16), Mask = 201818;
+constexpr int VisionWidth = 1536, VisionMLP = 8960, VisionDepth = 50, Patch = 1176;
+constexpr int GlobalLayers = L / 4;
+constexpr bool localLayer(int index) {
+    return index % 4 != 3;
+}
+
+// Bound the number of cuBLASLt plans. Padded rows never enter attention or KV.
+constexpr int bucket(int rows) {
+    if (rows <= 4)
+        return rows;
+    int size = 8;
+    while (size < rows)
+        size *= 2;
+    return size;
+}
+
+// The CLI, HTTP prefix cache and FastHub must agree on the amount of history
+// that survives a batched append. Depth excludes the anchor. Zero disables drafting.
+struct Layout {
+    int context, depth, outputs, rows, localKv, draftKv;
+    int width(int active) const { return std::min({depth + 1, active <= 8 ? 16 : 8, context}); }
+    Layout(int batch, int limit, int chunk, int lookahead, bool window = true)
+        : context(limit), depth(lookahead) {
+        // A shrinking batch can verify more rows after it drops to eight slots.
+        outputs = std::max(std::min(8, batch) * width(1), batch * width(batch));
+        rows = bucket(std::max(chunk, outputs));
+        int ring = std::min(context, Window + rows);
+        localKv = window ? ring : context;
+        draftKv = depth ? ring : 0;
+    }
+    explicit Layout(const Config &c)
+        : Layout(c.batch, c.context, c.chunk, c.draft ? c.lookahead : 0, c.window) {}
+    bool reusable(int retained, int matched) const {
+        // A rejected speculative suffix might already have wrapped the ring.
+        int past = std::min(context, retained + depth);
+        int cap = depth ? draftKv : localKv;
+        return past <= cap || matched >= past - (cap - Window);
+    }
+};
+} // namespace fastmuse

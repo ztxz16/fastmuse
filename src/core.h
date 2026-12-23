@@ -1,0 +1,152 @@
+#pragma once
+#include "layout.h"
+#include <cuda_runtime_api.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include <cstdio>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+#include <stdexcept>
+#include <string>
+namespace fastmuse {
+using B = __nv_bfloat16;
+inline void check(cudaError_t e, const char *expr, int line) {
+    if (e == cudaSuccess)
+        return;
+    fprintf(stderr, "%s (%d): %s\n", expr, line, cudaGetErrorString(e));
+    std::abort();
+}
+inline void check(cublasStatus_t e, const char *expr, int line) {
+    if (e == CUBLAS_STATUS_SUCCESS)
+        return;
+    fprintf(stderr, "%s (%d): cublas error %d\n", expr, line, int(e));
+    std::abort();
+}
+#define GPU(x) ::fastmuse::check((x), #x, __LINE__)
+inline void require(bool ok, const char *msg) {
+    if (!ok) {
+        if (sealed()) {
+            fprintf(stderr, "fastmuse: %s\n", msg);
+            std::abort();
+        }
+        throw std::runtime_error(msg);
+    }
+}
+struct Matrix {
+    uint8_t *w = nullptr;
+    float *s = nullptr;
+    int n = 0, k = 0;
+    uint8_t *other = nullptr;
+    float *otherScales = nullptr;
+};
+struct Layer {
+    Matrix qkv, o, gateup, down;
+    float *pre, *post, *ff, *out;
+    B *cache;
+    int cap;
+};
+struct DraftLayer {
+    B *pre, *post, *kernel[2], *base[2], *qkv, *qnorm, *knorm, *o, *gateup, *down, *cache;
+};
+struct Draft {
+    DraftLayer layers[DraftLayers]{};
+    B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
+    B *features, *dynamic, *projection;
+    int capacity = 0;
+    Row *anchors;
+    Result *candidates, *tiles;
+};
+struct VisionLayer {
+    B *norm[2], *shift[2], *weight[4], *bias[4];
+};
+struct Vision {
+    VisionLayer layer[VisionDepth]{};
+    B *embedding, *pos, *pre, *preBias, *post, *postBias, *fc1, *fc2, *project;
+    B *hidden, *normal, *packed, *att, *mid, *features;
+    uint8_t *pixels;
+    int limit = 0;
+};
+struct Model {
+    Layer layer[L]{};
+    B *embed = nullptr, *head = nullptr;
+    float *norm = nullptr;
+};
+struct Workspace {
+    B *hidden, *x, *packed, *q, *proj, *attention, *gateup, *mid, *selected, *scores;
+    float *partial, *scales;
+    uint8_t *quant;
+    Result *results;
+    Row *row;
+    int *indices;
+    void *blasSpace;
+};
+struct Device {
+    cudaStream_t stream = nullptr;
+    struct DensePlans *plans = nullptr;
+    Workspace t{};
+    Model model{};
+    Draft draft{};
+    Vision vision{};
+    int batch = 1;
+    int device = 0;
+    Device *peer = nullptr;
+    B *stage = nullptr;
+};
+struct Allocation {
+    void *ptr = nullptr;
+    bool cpu = false;
+    int device = 0;
+    size_t used = 0;
+    Allocation() = default;
+    ~Allocation() {
+        if (!ptr)
+            return;
+        if (cpu)
+            free(ptr);
+        else {
+            int previous = 0;
+            cudaGetDevice(&previous);
+            cudaSetDevice(device);
+            cudaFree(ptr);
+            cudaSetDevice(previous);
+        }
+    }
+    Allocation(const Allocation &) = delete;
+    template <typename T> T *take(size_t count) {
+        size_t start = used;
+        used += (sizeof(T) * count + 255) & ~size_t(255);
+        return ptr ? reinterpret_cast<T *>(static_cast<char *>(ptr) + start) : nullptr;
+    }
+    void reserve() {
+        if (cpu) {
+            ptr = std::aligned_alloc(256, used);
+            if (!ptr)
+                throw std::bad_alloc();
+        } else {
+            GPU(cudaGetDevice(&device));
+            GPU(cudaMalloc(&ptr, used));
+        }
+        used = 0;
+    }
+};
+constexpr size_t BlasBytes = 32u << 20;
+void load(const Config &, Device &, Allocation &, Allocation &);
+void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);
+void cpuInit(int);
+void activate(Device &, int rows, bool pack);
+__host__ __device__ inline float softcap(float score) {
+    return 20.f * tanhf(score * 0.19611613513818404f / 20.f);
+}
+void project(Device &, Matrix, B *, B *, int);
+void createPlans(Device &);
+void freePlans(Device &);
+void warmDense(Device &, int, int);
+void dense(Device &, B *x, B *w, B *y, int rows, int n, int k);
+void attend(Device &, Layer &, int rows, bool local);
+void encodeFrame(Device &, int, int, int, int);
+void appendDraft(Device &, int);
+void propose(Device &, int, int);
+void draftPlan(Device &, Allocation &, const Layout &);
+void target(Device &, int rows, int outputs);
+} // namespace fastmuse
