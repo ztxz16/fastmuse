@@ -1,0 +1,347 @@
+__device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, float v3) {
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v1), "f"(v0));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v3), "f"(v2));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+__device__ __forceinline__ void MuseAttnMmaBf16F32(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t MuseAttnPackBf16x2(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t *>(&v);
+}
+
+template <bool FUSE_FP8_QUANT>
+__global__ __launch_bounds__(128, 2) void groupedAttention(
+    const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
+    const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
+    __nv_bfloat16 *__restrict__ outBf16, uint8_t *__restrict__ outFp8, float *__restrict__ outScales,
+    float *__restrict__ partialO, float2 *__restrict__ partialML, int *__restrict__ doneCnt, int batch,
+    int kvHeads, int qkvStride, int gateOffset, int windowLeft, float scale, int numSplits) {
+    const int pairIdx = blockIdx.x;
+    const int splitIdx = blockIdx.y;
+    const int b = pairIdx / kvHeads;
+    const int kvh = pairIdx % kvHeads;
+    const int qHeadBase = kvh * 16;
+    const int qHeads = kvHeads * 16;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    const int kvLen = rows[b].pos + 1;
+    const size_t slotOffset = size_t(rows[b].slot) * capacity;
+    const int kvStart = (windowLeft >= 0) ? max(0, kvLen - 1 - windowLeft) : 0;
+    const int totalValid = max(0, kvLen - kvStart);
+
+    const int totalTiles = (totalValid + 15) >> 4;
+    const int tileStart = (totalTiles * splitIdx) / numSplits;
+    const int tileEnd = (totalTiles * (splitIdx + 1)) / numSplits;
+
+    __shared__ union {
+        __nv_bfloat16 vTile[4][16][136];
+        struct {
+            float o[2][16][128];
+            float m[4][16];
+            float l[4][16];
+        } red;
+    } smem;
+
+    const float scaleLog2 = scale * 1.4426950408889634f;
+    const size_t tokElemStride = size_t(kvHeads) * 128;
+    const size_t kvhOff = size_t(kvh) * 128;
+
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+    float oAcc[16][4];
+#pragma unroll
+    for (int d = 0; d < 16; ++d)
+        oAcc[d][0] = oAcc[d][1] = oAcc[d][2] = oAcc[d][3] = 0.0f;
+
+    if (tileStart + warp < tileEnd) {
+        const __nv_bfloat16 *qRow0 = qkv + size_t(b) * qkvStride + size_t(qHeadBase + g) * 128;
+        const __nv_bfloat16 *qRow1 = qkv + size_t(b) * qkvStride + size_t(qHeadBase + g + 8) * 128;
+        uint32_t qReg[8][4];
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            int kOff = kh * 64 + t * 16;
+            uint4 q0a = *reinterpret_cast<const uint4 *>(qRow0 + kOff);
+            uint4 q0b = *reinterpret_cast<const uint4 *>(qRow0 + kOff + 8);
+            uint4 q1a = *reinterpret_cast<const uint4 *>(qRow1 + kOff);
+            uint4 q1b = *reinterpret_cast<const uint4 *>(qRow1 + kOff + 8);
+            int idx = kh * 4;
+            qReg[idx + 0][0] = q0a.x;
+            qReg[idx + 0][1] = q1a.x;
+            qReg[idx + 0][2] = q0a.y;
+            qReg[idx + 0][3] = q1a.y;
+            qReg[idx + 1][0] = q0a.z;
+            qReg[idx + 1][1] = q1a.z;
+            qReg[idx + 1][2] = q0a.w;
+            qReg[idx + 1][3] = q1a.w;
+            qReg[idx + 2][0] = q0b.x;
+            qReg[idx + 2][1] = q1b.x;
+            qReg[idx + 2][2] = q0b.y;
+            qReg[idx + 2][3] = q1b.y;
+            qReg[idx + 3][0] = q0b.z;
+            qReg[idx + 3][1] = q1b.z;
+            qReg[idx + 3][2] = q0b.w;
+            qReg[idx + 3][3] = q1b.w;
+        }
+        auto getKvOffset = [&](int tok) -> size_t {
+            return (slotOffset + tok % capacity) * tokElemStride + kvhOff;
+        };
+        const int vRow = lane & 15;
+        for (int tile = tileStart + warp; tile < tileEnd; tile += 4) {
+            const int baseTok = kvStart + tile * 16;
+            float sA[4] = {}, sB[4] = {};
+            int tokA = baseTok + g, tokB = baseTok + 8 + g;
+            size_t offA = (tokA < kvLen) ? getKvOffset(tokA) : 0;
+            size_t offB = (tokB < kvLen) ? getKvOffset(tokB) : 0;
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                int kOff = kh * 64 + t * 16;
+                uint4 k0a = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff) : make_uint4(0, 0, 0, 0);
+                uint4 k0b = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff + 8) : make_uint4(0, 0, 0, 0);
+                int idx = kh * 4;
+                MuseAttnMmaBf16F32(sA, qReg[idx + 0], k0a.x, k0a.y);
+                MuseAttnMmaBf16F32(sA, qReg[idx + 1], k0a.z, k0a.w);
+                MuseAttnMmaBf16F32(sA, qReg[idx + 2], k0b.x, k0b.y);
+                MuseAttnMmaBf16F32(sA, qReg[idx + 3], k0b.z, k0b.w);
+                uint4 k1a = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff) : make_uint4(0, 0, 0, 0);
+                uint4 k1b = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff + 8) : make_uint4(0, 0, 0, 0);
+                MuseAttnMmaBf16F32(sB, qReg[idx + 0], k1a.x, k1a.y);
+                MuseAttnMmaBf16F32(sB, qReg[idx + 1], k1a.z, k1a.w);
+                MuseAttnMmaBf16F32(sB, qReg[idx + 2], k1b.x, k1b.y);
+                MuseAttnMmaBf16F32(sB, qReg[idx + 3], k1b.z, k1b.w);
+            }
+            if (baseTok + 2 * t >= kvLen) {
+                sA[0] = -INFINITY;
+                sA[2] = -INFINITY;
+            }
+            if (baseTok + 2 * t + 1 >= kvLen) {
+                sA[1] = -INFINITY;
+                sA[3] = -INFINITY;
+            }
+            if (baseTok + 8 + 2 * t >= kvLen) {
+                sB[0] = -INFINITY;
+                sB[2] = -INFINITY;
+            }
+            if (baseTok + 8 + 2 * t + 1 >= kvLen) {
+                sB[1] = -INFINITY;
+                sB[3] = -INFINITY;
+            }
+            float rMax0 = fmaxf(fmaxf(sA[0], sA[1]), fmaxf(sB[0], sB[1]));
+            float rMax1 = fmaxf(fmaxf(sA[2], sA[3]), fmaxf(sB[2], sB[3]));
+            rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 1));
+            rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 2));
+            rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 1));
+            rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 2));
+            float newM0 = fmaxf(m0, rMax0 * scaleLog2);
+            float newM1 = fmaxf(m1, rMax1 * scaleLog2);
+            float alpha0 = isinf(m0) ? 0.0f : exp2f(m0 - newM0);
+            float alpha1 = isinf(m1) ? 0.0f : exp2f(m1 - newM1);
+            float pA0 = isinf(sA[0]) ? 0.0f : exp2f(sA[0] * scaleLog2 - newM0);
+            float pA1 = isinf(sA[1]) ? 0.0f : exp2f(sA[1] * scaleLog2 - newM0);
+            float pB0 = isinf(sB[0]) ? 0.0f : exp2f(sB[0] * scaleLog2 - newM0);
+            float pB1 = isinf(sB[1]) ? 0.0f : exp2f(sB[1] * scaleLog2 - newM0);
+            float pA2 = isinf(sA[2]) ? 0.0f : exp2f(sA[2] * scaleLog2 - newM1);
+            float pA3 = isinf(sA[3]) ? 0.0f : exp2f(sA[3] * scaleLog2 - newM1);
+            float pB2 = isinf(sB[2]) ? 0.0f : exp2f(sB[2] * scaleLog2 - newM1);
+            float pB3 = isinf(sB[3]) ? 0.0f : exp2f(sB[3] * scaleLog2 - newM1);
+            float rowL0 = (pA0 + pA1) + (pB0 + pB1);
+            float rowL1 = (pA2 + pA3) + (pB2 + pB3);
+            rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 1);
+            rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 2);
+            rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 1);
+            rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 2);
+            l0 = l0 * alpha0 + rowL0;
+            l1 = l1 * alpha1 + rowL1;
+            m0 = newM0;
+            m1 = newM1;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                oAcc[d][0] *= alpha0;
+                oAcc[d][1] *= alpha0;
+                oAcc[d][2] *= alpha1;
+                oAcc[d][3] *= alpha1;
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int col = t * 32 + c * 8;
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g][col]) =
+                    (tokA < kvLen) ? loadStreaming(pagedV + offA + col) : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g + 8][col]) =
+                    (tokB < kvLen) ? loadStreaming(pagedV + offB + col) : make_uint4(0, 0, 0, 0);
+            }
+            __syncwarp();
+            uint32_t pFrag[4] = {MuseAttnPackBf16x2(pA0, pA1), MuseAttnPackBf16x2(pA2, pA3),
+                                 MuseAttnPackBf16x2(pB0, pB1), MuseAttnPackBf16x2(pB2, pB3)};
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                uint32_t sAddr =
+                    static_cast<uint32_t>(__cvta_generic_to_shared(&smem.vTile[warp][vRow][d * 8]));
+                uint32_t b0, b1;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared::cta.b16 {%0, %1}, [%2];"
+                             : "=r"(b0), "=r"(b1)
+                             : "r"(sAddr));
+                MuseAttnMmaBf16F32(oAcc[d], pFrag, b0, b1);
+            }
+            __syncwarp();
+        }
+    }
+
+    __syncthreads();
+    if (t == 0) {
+        smem.red.m[warp][g] = m0;
+        smem.red.m[warp][g + 8] = m1;
+        smem.red.l[warp][g] = l0;
+        smem.red.l[warp][g + 8] = l1;
+    }
+    if (warp >= 2) {
+        int slot = warp - 2;
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            int col = d * 8 + 2 * t;
+            smem.red.o[slot][g][col] = oAcc[d][0];
+            smem.red.o[slot][g][col + 1] = oAcc[d][1];
+            smem.red.o[slot][g + 8][col] = oAcc[d][2];
+            smem.red.o[slot][g + 8][col + 1] = oAcc[d][3];
+        }
+    }
+    __syncthreads();
+    if (warp < 2) {
+        int partner = warp + 2;
+        float mp0 = smem.red.m[partner][g], mp1 = smem.red.m[partner][g + 8];
+        float lp0 = smem.red.l[partner][g], lp1 = smem.red.l[partner][g + 8];
+        float nm0 = fmaxf(m0, mp0), nm1 = fmaxf(m1, mp1);
+        float a0 = isinf(m0) ? 0.f : exp2f(m0 - nm0), b0 = isinf(mp0) ? 0.f : exp2f(mp0 - nm0);
+        float a1 = isinf(m1) ? 0.f : exp2f(m1 - nm1), b1 = isinf(mp1) ? 0.f : exp2f(mp1 - nm1);
+        m0 = nm0;
+        l0 = l0 * a0 + lp0 * b0;
+        m1 = nm1;
+        l1 = l1 * a1 + lp1 * b1;
+        if (t == 0) {
+            smem.red.m[warp][g] = m0;
+            smem.red.m[warp][g + 8] = m1;
+            smem.red.l[warp][g] = l0;
+            smem.red.l[warp][g + 8] = l1;
+        }
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            int col = d * 8 + 2 * t;
+            smem.red.o[warp][g][col] = oAcc[d][0] * a0 + smem.red.o[warp][g][col] * b0;
+            smem.red.o[warp][g][col + 1] = oAcc[d][1] * a0 + smem.red.o[warp][g][col + 1] * b0;
+            smem.red.o[warp][g + 8][col] = oAcc[d][2] * a1 + smem.red.o[warp][g + 8][col] * b1;
+            smem.red.o[warp][g + 8][col + 1] = oAcc[d][3] * a1 + smem.red.o[warp][g + 8][col + 1] * b1;
+        }
+    }
+    __syncthreads();
+
+    // Split and unsplit attention must round the gate and product identically.
+    auto storeHead = [&](int h, float4 oTot, float lTot) {
+        float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
+        const __nv_bfloat16 *gPtr =
+            qkv + size_t(b) * qkvStride + gateOffset + size_t(qHeadBase + h) * 128 + lane * 4;
+        uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
+        float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
+        float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
+        float oArr[4] = {oTot.x * invL, oTot.y * invL, oTot.z * invL, oTot.w * invL};
+        float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
+        float vals[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
+            float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
+            vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
+        }
+        if constexpr (FUSE_FP8_QUANT) {
+            float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+            mx = __shfl_sync(0xffffffffu, mx, 0);
+            float qScale = fmaxf(mx, 1.0e-10f) * (1.0f / 448.0f);
+            if (lane == 0)
+                outScales[size_t(qHeadBase + h) * batch + b] = qScale;
+            float invS = 1.0f / qScale;
+            reinterpret_cast<uint32_t *>(outFp8 + size_t(b) * qHeads * 128 +
+                                         size_t(qHeadBase + h) * 128)[lane] =
+                MusePackFp8x4(vals[0] * invS, vals[1] * invS, vals[2] * invS, vals[3] * invS);
+        } else {
+            uint2 packed;
+            __nv_bfloat162 p0 = __floats2bfloat162_rn(vals[0], vals[1]);
+            __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
+            packed.x = *reinterpret_cast<const uint32_t *>(&p0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&p1);
+            *reinterpret_cast<uint2 *>(outBf16 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128 +
+                                       lane * 4) = packed;
+        }
+    };
+
+    const size_t pairSplitBase = size_t(pairIdx) * numSplits + splitIdx;
+    for (int hi = 0; hi < 4; ++hi) {
+        int h = warp * 4 + hi;
+        float mw0 = smem.red.m[0][h], mw1 = smem.red.m[1][h];
+        float mMax = fmaxf(mw0, mw1);
+        float e0 = isinf(mw0) ? 0.f : exp2f(mw0 - mMax);
+        float e1 = isinf(mw1) ? 0.f : exp2f(mw1 - mMax);
+        float lSum = smem.red.l[0][h] * e0 + smem.red.l[1][h] * e1;
+        float4 v0 = *reinterpret_cast<const float4 *>(&smem.red.o[0][h][lane * 4]);
+        float4 v1 = *reinterpret_cast<const float4 *>(&smem.red.o[1][h][lane * 4]);
+        float4 ov = {v0.x * e0 + v1.x * e1, v0.y * e0 + v1.y * e1, v0.z * e0 + v1.z * e1,
+                     v0.w * e0 + v1.w * e1};
+
+        if (numSplits == 1) {
+            storeHead(h, ov, lSum);
+        } else {
+            if (lane == 0)
+                partialML[pairSplitBase * 16 + h] = {mMax, lSum};
+            *reinterpret_cast<float4 *>(partialO + (pairSplitBase * 16 + h) * 128 + lane * 4) = ov;
+        }
+    }
+    if (numSplits == 1)
+        return;
+
+    __threadfence();
+    __syncthreads();
+    __shared__ bool isLast;
+    if (threadIdx.x == 0) {
+        int prev = atomicAdd(&doneCnt[pairIdx], 1);
+        isLast = (prev == numSplits - 1);
+        if (isLast)
+            doneCnt[pairIdx] = 0;
+    }
+    __syncthreads();
+    if (!isLast)
+        return;
+
+    const size_t pairBase = size_t(pairIdx) * numSplits;
+    for (int hi = 0; hi < 4; ++hi) {
+        int h = warp * 4 + hi;
+        float mMax = -INFINITY;
+        for (int s = 0; s < numSplits; ++s)
+            mMax = fmaxf(mMax, partialML[(pairBase + s) * 16 + h].x);
+        float lTot = 0.0f;
+        float4 oTot = {0.f, 0.f, 0.f, 0.f};
+        for (int s = 0; s < numSplits; ++s) {
+            float2 ml = partialML[(pairBase + s) * 16 + h];
+            if (isinf(ml.x) || ml.y == 0.0f)
+                continue;
+            float w = exp2f(ml.x - mMax);
+            lTot += ml.y * w;
+            float4 os =
+                *reinterpret_cast<const float4 *>(partialO + ((pairBase + s) * 16 + h) * 128 + lane * 4);
+            oTot.x = fmaf(os.x, w, oTot.x);
+            oTot.y = fmaf(os.y, w, oTot.y);
+            oTot.z = fmaf(os.z, w, oTot.z);
+            oTot.w = fmaf(os.w, w, oTot.w);
+        }
+        storeHead(h, oTot, lTot);
+    }
+}
