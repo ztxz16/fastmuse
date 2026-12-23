@@ -1,0 +1,393 @@
+#include "core.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <chrono>
+namespace fastmuse {
+int sample(Sampling &, Result *, int);
+using Clock = std::chrono::steady_clock;
+struct Engine::Impl {
+    Config config;
+    Layout layout{config};
+    Device d;
+    Allocation weights, space, peerWeights, peerSpace;
+    Device peer;
+    struct Host {
+        Row *rows = nullptr;
+        Result *results = nullptr;
+        int *indices = nullptr;
+        B *logits = nullptr;
+    } host;
+    cudaGraphExec_t graph[MaxBatch + 1]{};
+    cudaGraphExec_t verify[MaxBatch + 1]{};
+    bool ready = false;
+    Result work[Vocab];
+    static bool stochastic(int n, Sampling **s) {
+        if (s)
+            for (int i = 0; i < n; i++)
+                if (s[i] && s[i]->temperature > 0.f)
+                    return true;
+        return false;
+    }
+    Result select(Sampling *s, int index) {
+        if (!s || s->temperature <= 0.f)
+            return host.results[index];
+        require(s->state != 0 && s->topP > 0 && s->topP <= 1 && std::isfinite(s->temperature),
+                "Invalid sampler");
+        for (int j = 0; j < Vocab; j++)
+            work[j] = {j, softcap(float(host.logits[size_t(index) * Vocab + j]))};
+        int id = sample(*s, work, Vocab);
+        return {id, softcap(float(host.logits[size_t(index) * Vocab + id]))};
+    }
+    void draft(int batch) {
+        int w = layout.width(batch);
+        propose(d, batch, w);
+        target(d, batch * w, batch * w);
+    }
+    // Run once eagerly so lazy CUDA initialization is complete before capture.
+    template <class Run> void warmStep(cudaGraphExec_t *exec, Run run) {
+        auto stream = d.stream;
+        run();
+        GPU(cudaStreamSynchronize(stream));
+        if (!exec)
+            return;
+        cudaGraph_t g = nullptr;
+        GPU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        run();
+        GPU(cudaStreamEndCapture(stream, &g));
+        GPU(cudaGraphInstantiate(exec, g, 0));
+        GPU(cudaGraphDestroy(g));
+        GPU(cudaGraphLaunch(*exec, stream));
+        GPU(cudaStreamSynchronize(stream));
+    }
+    void prepareDraft(int n, bool capture) {
+        auto stream = d.stream;
+        int total = n * layout.width(n);
+        for (int i = 0; i < n; i++)
+            host.rows[i] = {200000, i, 0};
+        for (int i = 0; i < total; i++)
+            host.indices[i] = i;
+        GPU(cudaMemcpyAsync(d.draft.anchors, host.rows, n * sizeof(Row), cudaMemcpyHostToDevice, stream));
+        GPU(cudaMemcpyAsync(d.t.indices, host.indices, total * sizeof(int), cudaMemcpyHostToDevice, stream));
+        warmStep(capture ? &verify[n] : nullptr, [&] { draft(n); });
+    }
+    void plan() {
+        auto &c = config;
+        auto &a = d.t;
+        int m = layout.rows;
+        size_t outputs = bucket(layout.outputs);
+        if (c.media) {
+            auto &v = d.vision;
+            v.limit = c.media;
+            int n = std::min(4096, c.media) * 4;
+            v.features = space.take<B>(size_t(c.media) * c.batch * H);
+            v.pixels = space.take<uint8_t>(n * Patch);
+            v.hidden = space.take<B>(n * VisionWidth);
+            v.normal = space.take<B>(n * VisionWidth);
+            v.packed = space.take<B>(n * 3 * VisionWidth);
+            v.att = space.take<B>(n * VisionWidth);
+            v.mid = space.take<B>(n * VisionMLP);
+        }
+        if (c.draft)
+            draftPlan(d, space, layout);
+        for (int i = 0; i < L; i++) {
+            auto &l = d.model.layer[i];
+            // Keep enough tail space for a whole chunk. Later positions in a
+            // batched append must not overwrite the first query's window.
+            l.cap = localLayer(i) ? layout.localKv : c.context;
+            l.cache = space.take<B>(size_t(c.batch) * l.cap * 2 * KV);
+        }
+        if (c.peer >= 0)
+            a.q = space.take<B>(m * F);
+        a.hidden = space.take<B>(m * H);
+        a.x = space.take<B>(m * H);
+        a.packed = space.take<B>(m * Packed);
+        a.proj = space.take<B>(m * H);
+        a.attention = space.take<B>(m * Q);
+        a.gateup = space.take<B>(m * 2 * F);
+        a.mid = space.take<B>(m * F);
+        a.selected = space.take<B>(outputs * H);
+        a.scores = space.take<B>(outputs * Vocab);
+        a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
+        a.scales = space.take<float>(m * F / 128);
+        a.quant = space.take<uint8_t>(m * F);
+        a.results = space.take<Result>(outputs);
+        a.row = space.take<Row>(m);
+        a.indices = space.take<int>(outputs);
+        a.blasSpace = space.take<char>(BlasBytes);
+    }
+    void initCpu() {
+        weights.cpu = space.cpu = true;
+        cpuInit(config.threads);
+        load(config, d, weights, peerWeights);
+        plan();
+        space.reserve();
+        plan();
+        host.results = d.t.results;
+        host.logits = d.t.scores;
+        host.indices = d.t.indices;
+        host.rows = d.t.row;
+    }
+    void initPeer() {
+        int m = layout.rows;
+        GPU(cudaSetDevice(config.peer));
+        GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+        peer.device = config.peer;
+        auto allocate = [&] {
+            peer.t.x = peerSpace.take<B>(m * F);
+            peer.t.proj = peerSpace.take<B>(m * F);
+            peer.t.quant = peerSpace.take<uint8_t>(m * F);
+            peer.t.scales = peerSpace.take<float>(m * F / 128);
+        };
+        allocate();
+        peerSpace.reserve();
+        allocate();
+        GPU(cudaSetDevice(config.device));
+        GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
+        d.peer = &peer;
+    }
+    void init(const Config &c) {
+        require(c.model && c.batch > 0 && c.batch <= MaxBatch && c.chunk >= 1 && c.chunk <= 8192 &&
+                    c.context > 0 && c.context <= MaxContext && c.threads >= 1 && c.threads <= 64,
+                "Invalid limits");
+        require(!c.draft || (c.lookahead >= 1 && c.lookahead <= 15 && c.context >= 2),
+                "Invalid draft settings");
+        require(c.media >= 0 && c.media <= MaxContext && !(c.cpu && c.media),
+                "Invalid visual budget or device");
+        require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
+        require(!c.draft || (!c.cpu && c.peer < 0), "DFlash2 requires a single GPU");
+        config = c;
+        layout = Layout(c);
+        d.batch = c.batch;
+        d.device = c.device;
+        if (c.cpu) {
+            initCpu();
+            return;
+        }
+        GPU(cudaSetDevice(c.device));
+        GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+        auto t = Clock::now();
+        load(c, d, weights, peerWeights);
+        if (c.peer >= 0)
+            initPeer();
+        fprintf(stderr, "load_ms=%.2f weights_bytes=%zu\n",
+                std::chrono::duration<double, std::milli>(Clock::now() - t).count(),
+                weights.used + peerWeights.used);
+        createPlans(d);
+        plan();
+        size_t free = 0, total = 0;
+        GPU(cudaMemGetInfo(&free, &total));
+        require(space.used + (256u << 20) < free, "Insufficient GPU memory. Reduce batch, context or chunk");
+        space.reserve();
+        plan();
+        GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
+        GPU(cudaMallocHost((void **)&host.rows, sizeof(Row) * std::max(c.chunk, layout.outputs)));
+        GPU(cudaMallocHost((void **)&host.indices, sizeof(int) * layout.outputs));
+        GPU(cudaMallocHost((void **)&host.results, sizeof(Result) * layout.outputs));
+        GPU(cudaMallocHost((void **)&host.logits, size_t(layout.outputs) * Vocab * sizeof(B)));
+    }
+    ~Impl() {
+        if (config.cpu)
+            return;
+        if (peer.stream) {
+            GPU(cudaSetDevice(peer.device));
+            GPU(cudaStreamDestroy(peer.stream));
+            GPU(cudaSetDevice(config.device));
+        }
+        if (d.stage)
+            cudaFreeHost(d.stage);
+        if (d.stream)
+            cudaStreamSynchronize(d.stream);
+        for (auto g : verify)
+            if (g)
+                cudaGraphExecDestroy(g);
+        for (auto g : graph)
+            if (g)
+                cudaGraphExecDestroy(g);
+        freePlans(d);
+        if (d.stream)
+            cudaStreamDestroy(d.stream);
+        if (host.rows)
+            cudaFreeHost(host.rows);
+        if (host.indices)
+            cudaFreeHost(host.indices);
+        if (host.results)
+            cudaFreeHost(host.results);
+        if (host.logits)
+            cudaFreeHost(host.logits);
+    }
+    void send(int n, int count) {
+        GPU(cudaMemcpyAsync(d.t.row, host.rows, n * sizeof(Row), cudaMemcpyHostToDevice, d.stream));
+        if (count)
+            GPU(cudaMemcpyAsync(d.t.indices, host.indices, count * sizeof(int), cudaMemcpyHostToDevice,
+                                d.stream));
+    }
+    void prepare(int n, int count, bool capture) {
+        for (int i = 0; i < n; i++)
+            host.rows[i] = {200000, i % count, 0};
+        for (int i = 0; i < count; i++)
+            host.indices[i] = i;
+        if (n != count)
+            for (int i = 0; i < n; i++)
+                host.rows[i] = {200000, i / config.context, i % config.context};
+        send(n, count);
+        warmStep(capture ? &graph[n] : nullptr, [&] { target(d, n, count); });
+    }
+};
+Engine::Engine(const Config &c) : p(std::make_unique<Impl>()) {
+    p->init(c);
+}
+Engine::~Engine() = default;
+size_t Engine::bytes() const {
+    return p->space.used + p->weights.used + p->peerSpace.used + p->peerWeights.used;
+}
+void Engine::image(int slot, int offset, const unsigned char *pair, int height, int width) {
+    auto &s = *p;
+    auto &v = s.d.vision;
+    require(pair && slot >= 0 && slot < s.config.batch && offset >= 0 && offset < v.limit && height > 0 &&
+                width > 0 && height % 28 == 0 && width % 28 == 0 &&
+                int64_t(height / 28) * (width / 28) <= std::min(v.limit - offset, 4096),
+            "Image exceeds feature budget");
+    auto stream = s.d.stream;
+    GPU(cudaMemcpyAsync(v.pixels, pair, size_t(height) * width * 6, cudaMemcpyHostToDevice, stream));
+    encodeFrame(s.d, slot, offset, height / 14, width / 14);
+    GPU(cudaStreamSynchronize(stream));
+}
+void Engine::warm() {
+    auto &s = *p;
+    if (s.ready)
+        return;
+    require(!sealed(), "Cannot warm during inference");
+    if (s.config.cpu) {
+        s.ready = true;
+        return;
+    }
+    if (s.config.media) {
+        encodeFrame(s.d, 0, 0, 2, 2);
+        GPU(cudaStreamSynchronize(s.d.stream));
+    }
+    warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
+    for (int n = 1; n <= s.config.batch; ++n) {
+        if (n > 8 && (n & (n - 1)) && n != s.config.batch)
+            continue;
+        s.prepare(n, n, s.config.graphs && !s.d.peer);
+        if (s.config.draft)
+            s.prepareDraft(n, s.config.graphs);
+    }
+    // CUDA may lazily load a kernel on its first launch. Exercise each
+    // dispatch boundary, including small tail chunks and packed verification.
+    int maxRows = std::min(std::max(s.config.chunk, s.layout.outputs), s.config.context * s.config.batch);
+    for (int n : {2, 3, 4, 5, 8, 9, 17, 192, 257}) {
+        if (n <= maxRows && !(n <= 8 && n <= s.config.batch))
+            s.prepare(n, 1, false);
+    }
+    s.ready = true;
+}
+const Result *Engine::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling) {
+    auto &s = *p;
+    require(s.ready && rows && n > 0 && n <= std::max(s.config.chunk, s.config.batch) && count >= 0 &&
+                count <= s.config.batch && count <= n,
+            "Invalid inference shape");
+    int runs = 0;
+    uint64_t slots = 0;
+    for (int i = 0; i < n; i++) {
+        Row r = rows[i];
+        require(r.feature >= -1 && r.feature < s.config.media, "Invalid media feature");
+        require(unsigned(r.slot) < unsigned(s.config.batch) && unsigned(r.id) < Vocab &&
+                    unsigned(r.pos) < unsigned(s.config.context),
+                "Invalid row");
+        if (i && rows[i - 1].slot == r.slot)
+            require(rows[i - 1].pos + 1 == r.pos, "Nonconsecutive positions");
+        else {
+            require(!(slots & (1ull << r.slot)), "Discontinuous slot");
+            slots |= 1ull << r.slot;
+        }
+        s.host.rows[i] = r;
+        if (i == n - 1 || rows[i + 1].slot != r.slot)
+            s.host.indices[runs++] = i;
+    }
+    require(!count || count == runs, "One result is returned per slot");
+    if (s.config.cpu) {
+        cpuTarget(s.d, rows, n, s.host.indices, count, s.host.results, s.host.logits, logits);
+        if (sampling)
+            for (int i = 0; i < count; i++)
+                s.host.results[i] = s.select(sampling[i], i);
+        return s.host.results;
+    }
+    s.send(n, count);
+    auto stream = s.d.stream;
+    if (n == count && s.graph[n])
+        GPU(cudaGraphLaunch(s.graph[n], stream));
+    else
+        target(s.d, n, count);
+    if (count)
+        GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
+                            stream));
+    bool random = Impl::stochastic(count, sampling);
+    if (logits || random)
+        GPU(cudaMemcpyAsync(s.host.logits, s.d.t.scores, size_t(count) * Vocab * sizeof(B),
+                            cudaMemcpyDeviceToHost, stream));
+    GPU(cudaStreamSynchronize(stream));
+    if (random)
+        for (int i = 0; i < count; i++)
+            s.host.results[i] = s.select(sampling[i], i);
+    if (logits)
+        for (int i = 0; i < count * Vocab; i++)
+            logits[i] = softcap(float(s.host.logits[i]));
+    return s.host.results;
+}
+
+int Engine::step(const Row *anchors, int batch, Step *output, Sampling **sampling) {
+    auto &s = *p;
+    require(s.ready && anchors && output && batch >= 1 && batch <= s.config.batch, "Invalid batch");
+    int width = s.layout.width(batch);
+    uint64_t slots = 0;
+    for (int i = 0; i < batch; i++) {
+        auto a = anchors[i];
+        require(unsigned(a.slot) < unsigned(s.config.batch) && unsigned(a.id) < Vocab &&
+                    unsigned(a.pos) < unsigned(s.config.context) && !(slots & (1ull << a.slot)),
+                "Invalid anchor");
+        slots |= 1ull << a.slot;
+        if (a.pos + width > s.config.context)
+            width = 1;
+    }
+    if (width == 1) {
+        auto *values = forward(anchors, batch, batch, nullptr, sampling);
+        for (int i = 0; i < batch; i++)
+            output[i] = {{values[i].token}, 1};
+        return 1;
+    }
+    int m = width * batch;
+    auto stream = s.d.stream;
+    std::copy_n(anchors, batch, s.host.rows);
+    for (int i = 0; i < m; i++)
+        s.host.indices[i] = i;
+    GPU(cudaMemcpyAsync(s.d.draft.anchors, s.host.rows, batch * sizeof(Row), cudaMemcpyHostToDevice, stream));
+    GPU(cudaMemcpyAsync(s.d.t.indices, s.host.indices, m * sizeof(int), cudaMemcpyHostToDevice, stream));
+    if (s.verify[batch])
+        GPU(cudaGraphLaunch(s.verify[batch], stream));
+    else
+        s.draft(batch);
+    if (Impl::stochastic(batch, sampling))
+        GPU(cudaMemcpyAsync(s.host.logits, s.d.t.scores, size_t(m) * Vocab * sizeof(B), cudaMemcpyDeviceToHost,
+                            stream));
+    GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
+    GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
+    GPU(cudaStreamSynchronize(stream));
+    for (int i = 0; i < batch; i++) {
+        auto &o = output[i];
+        o.count = 0;
+        for (int j = 0; j < width; j++) {
+            int idx = i * width + j;
+            // A deterministic proposal has unit mass at its candidate.
+            // Drawing from p accepts it with probability p(candidate). On
+            // mismatch the same draw is distributed as the exact residual.
+            int token = s.select(sampling ? sampling[i] : nullptr, idx).token;
+            o.ids[o.count++] = token;
+            if (j + 1 == width || s.host.rows[idx + 1].id != token)
+                break;
+        }
+    }
+    return width;
+}
+} // namespace fastmuse

@@ -74,12 +74,19 @@ void target(Device &d, int m, int outputs) {
         activate(d, m, packed);
         project(d, l.down, packed ? nullptr : t.mid, t.proj, m);
         finish(l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr);
+        // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
+        if (d.draft.fc && i % 12 == 1) {
+            GPU(cudaMemcpy2DAsync(d.draft.features + (i / 12) * H, DraftLayers * H * sizeof(B), t.hidden,
+                                  H * sizeof(B), H * sizeof(B), m, cudaMemcpyDeviceToDevice, stream));
+        }
     }
     if (outputs) {
         rms<<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
         dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
         greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results);
     }
+    if (d.draft.fc)
+        appendDraft(d, m);
     GPU(cudaPeekAtLastError());
 }
 } // namespace fastmuse

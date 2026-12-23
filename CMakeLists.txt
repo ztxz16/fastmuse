@@ -37,9 +37,9 @@ foreach(call IN LISTS guarded)
 endforeach()
 target_link_options(firewall INTERFACE -Wl,-z,now)
 add_library(fastmuse_core STATIC
-    src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
+    src/engine.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
     src/cpu.cpp src/dense.cpp
-    src/attention.cu src/fp8.cu src/target.cu src/vision.cu
+    src/attention.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
 )
 target_include_directories(fastmuse_core PUBLIC include PRIVATE ${PCRE_INCLUDE})
 target_include_directories(fastmuse_core SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
