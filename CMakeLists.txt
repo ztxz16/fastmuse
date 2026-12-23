@@ -53,4 +53,11 @@ add_library(fastmuse_runtime INTERFACE)
 target_link_libraries(fastmuse_runtime INTERFACE fastmuse_core firewall $<TARGET_OBJECTS:firewall>)
 add_library(FastMuse::runtime ALIAS fastmuse_runtime)
 
+add_executable(fastmuse src/main.cpp src/server.cpp src/media.cpp)
+target_link_libraries(fastmuse PRIVATE FastMuse::runtime)
+target_include_directories(fastmuse SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
 set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS "-march=native;-fno-math-errno")
+
+install(TARGETS fastmuse RUNTIME DESTINATION bin)
+install(FILES LICENSE NOTICE DESTINATION share/doc/fastmuse)
+install(FILES third_party/cutlass/LICENSE.txt DESTINATION share/doc/fastmuse RENAME CUTLASS-LICENSE.txt)

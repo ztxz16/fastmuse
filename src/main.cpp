@@ -1,0 +1,221 @@
+#include "fastmuse.h"
+#include "launch_policy.h"
+#include "media.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <charconv>
+#include <string>
+#include <vector>
+#include <stdexcept>
+#include <algorithm>
+using namespace fastmuse;
+namespace fastmuse {
+int serve(Config, Tokenizer &, int, std::string_view);
+}
+namespace {
+int number(std::string_view text, int lo, int hi) {
+    int n = 0;
+    auto r = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (r.ec != std::errc{} || r.ptr != text.data() + text.size() || n < lo || n > hi)
+        throw std::runtime_error("Invalid numeric option");
+    return n;
+}
+void usage() {
+    puts("fastmuse MODEL [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
+         "    [--draft DIR] [--lookahead 1..15] [--context N] [--threads N] [--device N] [--tp SECOND_DEVICE | "
+         "--cpu]\n"
+         "    [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
+         "[--serve PORT] [--model-name ID]");
+}
+} // namespace
+int main(int argc, char **argv) try {
+    using Clock = std::chrono::steady_clock;
+    if (argc < 2 || std::string_view(argv[1]) == "--help") {
+        usage();
+        return argc < 2 ? 2 : 0;
+    }
+    fhlaunch::Args launch;
+    if (launch.prepare<fhlaunch::Muse>(argc, argv))
+        return 0;
+    Config c;
+    c.model = argv[1];
+    std::string prompt = "Write a Python function for the nth Fibonacci number.\n\ndef fib(n):\n";
+    const char *mediaFile = nullptr;
+    bool video = false;
+    bool chat = false, printIds = false, stop = true;
+    int steps = 128, port = 0;
+    std::string_view modelName = "fastmuse";
+    for (int i = 2; i < argc; i++) {
+        std::string_view flag = argv[i];
+        auto next = [&]() {
+            if (++i >= argc)
+                throw std::runtime_error("Missing option value");
+            return argv[i];
+        };
+        if (flag == "--image" || flag == "--video") {
+            mediaFile = next();
+            video = flag == "--video";
+            chat = true;
+            if (!c.media)
+                c.media = video ? 6912 : 4096;
+        } else if (flag == "--media")
+            c.media = number(next(), 1, MaxContext);
+        else if (flag == "--serve")
+            port = number(next(), 1, 65535);
+        else if (flag == "--model-name")
+            modelName = next();
+        else if (flag == "--prompt")
+            prompt = next();
+        else if (flag == "--prefix")
+            c.prefix = true;
+        else if (flag == "--cpu")
+            c.cpu = true;
+        else if (flag == "--tp")
+            c.peer = number(next(), 0, 63);
+        else if (flag == "--draft")
+            c.draft = next();
+        else if (flag == "--lookahead")
+            c.lookahead = number(next(), 1, 15);
+        else if (flag == "--device")
+            c.device = number(next(), 0, 63);
+        else if (flag == "--batch")
+            c.batch = number(next(), 1, MaxBatch);
+        else if (flag == "--context")
+            c.context = number(next(), 2, MaxContext);
+        else if (flag == "--chunk")
+            c.chunk = number(next(), 1, 8192);
+        else if (flag == "--threads")
+            c.threads = number(next(), 1, 64);
+        else if (flag == "--tokens")
+            steps = number(next(), 1, MaxContext);
+        else if (flag == "--chat")
+            chat = true;
+        else if (flag == "--no-eos")
+            stop = false;
+        else if (flag == "--no-graph")
+            c.graphs = false;
+        else if (flag == "--full-kv")
+            c.window = false;
+        else if (flag == "--ids")
+            printIds = true;
+        else
+            throw std::runtime_error("Unknown option: " + std::string(flag));
+    }
+    auto start = Clock::now();
+    Tokenizer codec(c.model);
+    if (port)
+        return serve(c, codec, port, modelName);
+    auto codecDone = Clock::now();
+    Engine engine(c);
+    engine.warm();
+    int features = 0;
+    if (mediaFile) {
+        http::Media media(engine, c.media);
+        http::Buffer markup;
+        markup.allocate(2 * http::MiB);
+        if (!media.append(markup, mediaFile, video, true))
+            throw std::runtime_error("Cannot decode media or budget exceeded");
+        prompt = std::string(markup.view()) + prompt;
+        features = media.used;
+    }
+    if (chat)
+        prompt = "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: "
+                 "2026-01-04.\n\nReasoning strength: none.\n\n# Valid recipients: \"self\", "
+                 "\"user\".<|eot|><|start|>user<|message|>" +
+                 prompt + "<|eot|><|start|>assistant to=user<|message|>";
+    std::vector<int> ids(c.context), out(c.batch * steps);
+    ids[0] = 200000;
+    int length = codec.encode(prompt, ids.data() + 1, c.context - 1, chat) + 1;
+    if (length < 1 || length + steps > c.context)
+        throw std::runtime_error("Prompt or completion exceeds context");
+    fprintf(stderr, "tokenizer_ms=%.2f input=%d\n",
+            std::chrono::duration<double, std::milli>(codecDone - start).count(), length);
+    std::vector<int> featureIndex(length, -1);
+    if (features) {
+        int j = 0;
+        if (c.batch > 1)
+            throw std::runtime_error("Use --serve for multiple image requests");
+        for (int i = 0; i < length; i++)
+            if (ids[i] == 200092 || ids[i] == 200091)
+                featureIndex[i] = j++;
+        if (j != features)
+            throw std::runtime_error("Mismatched image placeholders");
+    }
+    std::vector<Row> packed(c.chunk);
+    std::vector<Step> generated(c.batch);
+    Row anchors[MaxBatch];
+    int counts[MaxBatch]{};
+    fprintf(stderr, "ready_ms=%.2f engine_bytes=%zu\n",
+            std::chrono::duration<double, std::milli>(Clock::now() - start).count(), engine.bytes());
+    int live = 0, total = 0, rounds = 0, accepted = 0, proposed = 0;
+    auto emit = [&](int b, int id) {
+        out[b * steps + counts[b]++] = id;
+        ++total;
+        return counts[b] < steps && (!stop || (id != 200001 && id != 200008));
+    };
+    seal();
+    auto begin = Clock::now();
+    for (int b = 0; b < c.batch;) {
+        int n = std::min(c.batch - b, std::max(1, c.chunk / length));
+        for (int pos = 0; pos < length; pos += c.chunk) {
+            int size = std::min(c.chunk, length - pos);
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < size; j++)
+                    packed[i * size + j] = {ids[pos + j], b + i, pos + j, featureIndex[pos + j]};
+            bool last = pos + size == length;
+            auto result = engine.forward(packed.data(), n * size, last ? n : 0);
+            if (last)
+                for (int i = 0; i < n; i++) {
+                    int id = result[i].token;
+                    if (emit(b + i, id))
+                        anchors[live++] = {id, b + i, length};
+                }
+        }
+        b += n;
+    }
+    auto first = Clock::now();
+    while (live) {
+        int width = engine.step(anchors, live, generated.data());
+        int next = 0;
+        rounds++;
+        for (int i = 0; i < live; i++) {
+            Row a = anchors[i];
+            auto &g = generated[i];
+            if (width > 1) {
+                proposed += width - 1;
+                accepted += g.count - 1;
+            }
+            bool active = true;
+            for (int j = 0; active && j < g.count; j++) {
+                a.id = g.ids[j];
+                a.pos++;
+                active = emit(a.slot, a.id);
+            }
+            if (active)
+                anchors[next++] = a;
+        }
+        live = next;
+    }
+    auto end = Clock::now();
+    unseal();
+    for (int i = 0; i < counts[0]; i++) {
+        int id = out[i];
+        if (printIds)
+            printf("%d ", id);
+        else if (id != 200008 && id != 200001) {
+            auto piece = codec.piece(id);
+            fwrite(piece.data(), 1, piece.size(), stdout);
+        }
+    }
+    puts("");
+    fprintf(stderr, "batch=%d tokens=%d rounds=%d accepted=%d/%d ttft_ms=%.2f decode_tps=%.2f e2e_tps=%.2f\n",
+            c.batch, total, rounds, accepted, proposed,
+            std::chrono::duration<double, std::milli>(first - begin).count(),
+            (total - c.batch) / std::max(1e-9, std::chrono::duration<double>(end - first).count()),
+            total / std::chrono::duration<double>(end - begin).count());
+    return 0;
+} catch (const std::exception &ex) {
+    fprintf(stderr, "fastmuse: %s\n", ex.what());
+    return 1;
+}
