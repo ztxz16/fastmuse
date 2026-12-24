@@ -111,7 +111,8 @@ struct Import {
         add(key + ".weight", {H}, p, false, true, bias);
         return p;
     }
-    Matrix matrix(const std::string &prefix, int k, std::initializer_list<std::pair<const char *, int>> parts) {
+    Matrix matrix(const std::string &prefix, int k, std::initializer_list<std::pair<const char *, int>> parts,
+                  bool paired = false) {
         int n = 0;
         for (auto &part : parts)
             n += part.second;
@@ -127,21 +128,41 @@ struct Import {
         int offset = 0;
         for (auto [key, width] : parts) {
             auto name = prefix + key + "_proj.weight";
-            int left = std::clamp(local - offset, 0, width);
-            int start = std::max(0, offset - local);
+            // For fused column-parallel stages, keep the matching halves of
+            // every constituent tensor on the same device.
+            int left = paired ? width / 2 : std::clamp(local - offset, 0, width);
+            int start = paired ? offset : std::max(0, offset - local);
             add(name, {width, k}, w ? w + size_t(std::min(offset, local)) * k : nullptr, true, false, false,
                 right ? right + size_t(start) * k : nullptr, size_t(left) * k);
             add(name + "_scale", {width / 128, k / 128},
                 s ? s + size_t(std::min(offset, local) / 128) * (k / 128) : nullptr, false, true, false,
                 scale ? scale + size_t(start / 128) * (k / 128) : nullptr, size_t(left / 128) * (k / 128) * 2);
-            offset += width;
+            offset += paired ? left : width;
         }
         return {w, s, n, k, right, scale};
     }
-    void plan(Model &m) {
+#ifdef FASTMUSE_SM75
+    B *shard(const std::string &name, int n, int k, B *&other) {
+        size_t half = size_t(n / 2) * k;
+        auto *left = arena.take<B>(half);
+        other = peer->take<B>(half);
+        add(name, {n, k}, left, false, false, false, other, half * sizeof(B));
+        return left;
+    }
+#endif
+    void plan(Model &m, bool direct) {
         const std::string root = "model.language_model.";
         m.embed = bf(root + "embed_tokens.weight", Vocab, H);
-        m.head = bf("lm_head.weight", Vocab, H);
+#ifdef FASTMUSE_SM75
+        if (direct)
+            m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
+        else
+#endif
+            m.head = bf("lm_head.weight", Vocab, H);
+        bool paired = false;
+#ifdef FASTMUSE_SM75
+        paired = direct;
+#endif
         m.norm = norm(root + "norm", false);
         for (int i = 0; i < L; i++) {
             auto p = root + "layers." + std::to_string(i) + ".";
@@ -150,9 +171,9 @@ struct Import {
             l.post = norm(p + "post_attention_layernorm");
             l.ff = norm(p + "pre_feedforward_layernorm");
             l.out = norm(p + "post_feedforward_layernorm");
-            l.qkv = matrix(p + "self_attn.", H, {{"q", Q}, {"k", KV}, {"v", KV}, {"gate", Q}});
+            l.qkv = matrix(p + "self_attn.", H, {{"q", Q}, {"k", KV}, {"v", KV}, {"gate", Q}}, paired);
             l.o = matrix(p + "self_attn.", Q, {{"o", H}});
-            l.gateup = matrix(p + "mlp.", H, {{"gate", F}, {"up", F}});
+            l.gateup = matrix(p + "mlp.", H, {{"gate", F}, {"up", F}}, paired);
             l.down = matrix(p + "mlp.", F, {{"down", H}});
         }
     }
@@ -322,7 +343,7 @@ void load(const Config &c, Device &d, Allocation &arena, Allocation &other) {
     if (c.draft)
         loader.open(draft, std::string(c.draft) + "/model.safetensors");
     auto plan = [&] {
-        loader.plan(d.model);
+        loader.plan(d.model, d.sent != nullptr);
         if (c.media)
             loader.visionWeights(d.vision);
         if (c.draft)

@@ -83,7 +83,21 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     const size_t heads = size_t(m) * (Heads * 16) * splits;
     auto *ml = reinterpret_cast<float2 *>(a.partial + heads * 128);
     auto *done = reinterpret_cast<int *>(ml + heads);
-#ifndef FASTMUSE_SM75
+#ifdef FASTMUSE_SM75
+    if constexpr (Heads == 1) {
+        if (m > TuringSmallRows) {
+            if (local) {
+                int blocks = ((m + 127) / 128) * 64;
+                groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
+                    a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f));
+            } else {
+                groupedAttentionPrefill2<false><<<(m + 1) / 2, 128, 0, d.stream>>>(
+                    a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f));
+            }
+            return;
+        }
+    }
+#else
     if (splits > 1)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
     if (m >= 8 && !d.peer)
@@ -112,4 +126,17 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 void attend(Device &d, Layer &l, int m, bool local) {
     runAttention<2>(d, l, m, local, d.t.attention);
 }
+#ifdef FASTMUSE_SM75
+void initAttentionTuring() {
+    GPU(cudaFuncSetAttribute((const void *)groupedAttentionPrefill2<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    GPU(cudaFuncSetAttribute((const void *)groupedAttentionPrefill2<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    GPU(cudaFuncSetAttribute((const void *)groupedAttention<false, true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+}
+void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw) {
+    runAttention<1>(d, l, m, local, output, mirror, raw);
+}
+#endif
 } // namespace fastmuse

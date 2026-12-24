@@ -69,7 +69,7 @@ struct Vision {
 };
 struct Model {
     Layer layer[L]{};
-    B *embed = nullptr, *head = nullptr;
+    B *embed = nullptr, *head = nullptr, *otherHead = nullptr;
     float *norm = nullptr;
 };
 struct Workspace {
@@ -77,6 +77,9 @@ struct Workspace {
     float *partial, *scales;
     uint8_t *quant;
     Result *results;
+#ifdef FASTMUSE_SM75
+    float *softcapTable;
+#endif
     Row *row;
     int *indices;
     void *blasSpace;
@@ -92,6 +95,7 @@ struct Device {
     int device = 0;
     Device *peer = nullptr;
     B *stage = nullptr;
+    cudaEvent_t sent = nullptr, received = nullptr;
 };
 struct Allocation {
     void *ptr = nullptr;
@@ -141,10 +145,26 @@ __host__ __device__ inline float softcap(float score) {
 void project(Device &, Matrix, B *, B *, int);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
+// Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 void packTuring(Device &);
-void planTuring(Device &, Allocation &, int, bool peer);
+void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
+void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
+void parallelAttention(Device &, int, int);
+void parallelFfn(Device &, Layer &, int);
+void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
+B *peerResidualBuffer(Device &, int m);
+void *rankInputHalf(Device &);
+void initAttentionTuring();
+float *stagePeerFloats(Device &, int m, const float *src, int count);
+void copyRowsToPeer(Device &, int m);
+void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
 void projectTuring(Device &, Matrix, B *, B *, int);
+B *peerNormBuffer(Device &);
+void forkPeer(Device &);
+void joinPeer(Device &);
+void linearBf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride = 0, B *mirror = nullptr);
+void gatherScoresTuring(Device &, int rows);
 #endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);

@@ -1,12 +1,14 @@
 #include "core.h"
+#include <cuda_fp16.h>
 namespace fastmuse {
 #include "norm.cuh"
-__global__ void rms(const B *in, B *out, const float *w, const int *indices, const Row *rows,
-                    const B *features = nullptr, int limit = 0) {
+template <bool Half = false>
+__global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
+                    const B *features = nullptr, int limit = 0, B *mirror = nullptr) {
     const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
     __shared__ float partial[32];
     const auto *src = (const MusePair *)(in + size_t(base) * H);
-    auto *dst = (MusePair *)(out + size_t(r) * H);
+    auto *dst = (MusePair *)((B *)out + size_t(r) * H);
     if (rows && rows[r].feature >= 0)
         src = (const MusePair *)(features + (size_t(rows[r].slot) * limit + rows[r].feature) * H);
     float2 x[4];
@@ -25,11 +27,17 @@ __global__ void rms(const B *in, B *out, const float *w, const int *indices, con
         int i = j * 1024 + threadIdx.x;
         if (i < H / 2) {
             auto f = w ? ((const float2 *)w)[i] : make_float2(1, 1);
-            dst[i] = __floats2bfloat162_rn(x[j].x * s * f.x, x[j].y * s * f.y);
+            auto outVal = __floats2bfloat162_rn(x[j].x * s * f.x, x[j].y * s * f.y);
+            if constexpr (Half)
+                reinterpret_cast<__half2 *>(dst)[i] = __float22half2_rn(__bfloat1622float2(outVal));
+            else
+                dst[i] = outVal;
+            if (mirror)
+                ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
         }
     }
 }
-__global__ void greedy(const B *input, Result *result) {
+__global__ void greedy(const B *input, Result *result, const float *table) {
     __shared__ Result best[256];
     Result v{-1, -INFINITY};
     const int tid = threadIdx.x;
@@ -49,45 +57,153 @@ __global__ void greedy(const B *input, Result *result) {
         }
     }
     if (!tid)
-        result[blockIdx.x] = {v.token, softcap(v.score)};
+        result[blockIdx.x] = {v.token, table ? table[__bfloat16_as_ushort(B(v.score))] : softcap(v.score)};
 }
+#ifdef FASTMUSE_SM75
+__global__ void greedyHalf(const B *input, Result *result, int cols, int stride, int offset) {
+    __shared__ Result best[256];
+    Result v{-1, -INFINITY};
+    const int tid = threadIdx.x;
+    for (int i = tid; i < cols; i += 256) {
+        float f = float(input[size_t(blockIdx.x) * stride + i]);
+        if (f > v.score)
+            v = {offset + i, f};
+    }
+    best[tid] = v;
+    for (int j = 128; j; j /= 2) {
+        __syncthreads();
+        if (tid < j) {
+            auto u = best[tid + j];
+            if (u.score > v.score || (u.score == v.score && u.token < v.token))
+                v = u;
+            best[tid] = v;
+        }
+    }
+    if (!tid)
+        result[blockIdx.x] = v;
+}
+__global__ void greedyMerge(Result *dst, const Result *other, const float *table) {
+    int r = blockIdx.x;
+    auto a = dst[r], b = other[r];
+    auto v = (b.score > a.score || (b.score == a.score && b.token < a.token)) ? b : a;
+    dst[r] = {v.token, table ? table[__bfloat16_as_ushort(B(v.score))] : softcap(v.score)};
+}
+#endif
 void target(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &model = d.model;
     auto stream = d.stream;
-    rms<<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
-                                d.vision.limit);
-    rms<<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
-    auto finish = [&](float *post, float *next) {
-        MusePostNormResidualKernel<<<m, 1024, 0, stream>>>((MusePair *)t.proj, (MusePair *)t.hidden,
-                                                           (float2 *)post, (float2 *)next, (MusePair *)t.x,
-                                                           1.e-8f, 1.e-5f);
+#ifdef FASTMUSE_SM75
+    if (d.sent && m > TuringSmallRows) {
+        auto &peer = *d.peer;
+        copyRowsToPeer(d, m);
+        forkPeer(d);
+        GPU(cudaSetDevice(peer.device));
+        float *preTmp = stagePeerFloats(d, m, model.layer[0].pre, H);
+        B *peerRes = peerResidualBuffer(d, m);
+        rms<false><<<m, 1024, 0, peer.stream>>>(model.embed, peerRes, nullptr, nullptr, peer.t.row,
+                                                d.vision.features, d.vision.limit);
+        rms<true><<<m, 1024, 0, peer.stream>>>(peerRes, rankInputHalf(peer), preTmp, nullptr, nullptr);
+        GPU(cudaSetDevice(d.device));
+        rms<false><<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
+                                           d.vision.limit);
+        rms<true><<<m, 1024, 0, stream>>>(t.hidden, rankInputHalf(d), model.layer[0].pre, nullptr, nullptr);
+    } else
+#endif
+    {
+        rms<false><<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
+                                           d.vision.limit);
+        rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+    }
+    auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
+#ifdef FASTMUSE_SM75
+        if (d.sent && next) {
+            if (m > TuringSmallRows)
+                parallelNorm(d, m, post, next, capture, peerCapture);
+            else if (capture)
+                MusePostNormResidualKernel<false, true, true><<<m, 1024, 0, stream>>>(
+                    (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
+                    1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden, (MusePair *)capture, DraftLayers * (H / 2),
+                    (MusePair *)peerCapture);
+            else
+                MusePostNormResidualKernel<false, true><<<m, 1024, 0, stream>>>(
+                    (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
+                    1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden);
+            return;
+        }
+#endif
+        if (capture)
+            MusePostNormResidualKernel<false, false, true><<<m, 1024, 0, stream>>>(
+                (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
+                1.e-8f, 1.e-5f, nullptr, (MusePair *)capture, DraftLayers * (H / 2));
+        else
+            MusePostNormResidualKernel<><<<m, 1024, 0, stream>>>((MusePair *)t.proj, (MusePair *)t.hidden,
+                                                                 (float2 *)post, (float2 *)next,
+                                                                 (MusePair *)t.x, 1.e-8f, 1.e-5f);
     };
     for (int i = 0; i < L; i++) {
         auto &l = model.layer[i];
-        project(d, l.qkv, t.x, t.packed, m);
-        attend(d, l, m, localLayer(i));
 #ifdef FASTMUSE_SM75
         bool packed = false;
 #else
         bool packed = m >= 8 && !d.peer;
 #endif
-        project(d, l.o, packed ? nullptr : t.attention, t.proj, m);
-        finish(l.post, l.ff);
-        project(d, l.gateup, t.x, t.gateup, m);
-        activate(d, m, packed);
-        project(d, l.down, packed ? nullptr : t.mid, t.proj, m);
-        finish(l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr);
-        // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
-        if (d.draft.fc && i % 12 == 1) {
-            GPU(cudaMemcpy2DAsync(d.draft.features + (i / 12) * H, DraftLayers * H * sizeof(B), t.hidden,
-                                  H * sizeof(B), H * sizeof(B), m, cudaMemcpyDeviceToDevice, stream));
+#ifdef FASTMUSE_SM75
+        if (d.sent)
+            parallelAttention(d, i, m);
+        else
+#endif
+        {
+            project(d, l.qkv, t.x, t.packed, m);
+            attend(d, l, m, localLayer(i));
+            project(d, l.o, packed ? nullptr : t.attention, t.proj, m);
         }
+        finish(l.post, l.ff);
+#ifdef FASTMUSE_SM75
+        if (d.sent)
+            parallelFfn(d, l, m);
+        else
+#endif
+        {
+            project(d, l.gateup, t.x, t.gateup, m);
+            activate(d, m, packed);
+            project(d, l.down, packed ? nullptr : t.mid, t.proj, m);
+        }
+        // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
+        B *capture = (d.draft.fc && i % 12 == 1) ? d.draft.features + (i / 12) * H : nullptr;
+#ifdef FASTMUSE_SM75
+        B *peerCapture = (capture && d.sent) ? d.peer->draft.features + (i / 12) * H : nullptr;
+#else
+        B *peerCapture = nullptr;
+#endif
+        finish(l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr, capture, peerCapture);
     }
     if (outputs) {
-        rms<<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+#ifdef FASTMUSE_SM75
+        if (d.sent) {
+            auto &peer = *d.peer;
+            rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
+                                                     nullptr, 0, peerNormBuffer(d));
+            forkPeer(d);
+            linearBf(peer, peerNormBuffer(d), model.otherHead, peer.t.scores, outputs, Vocab / 2, H, Vocab / 2);
+            greedyHalf<<<outputs, 256, 0, peer.stream>>>(peer.t.scores, reinterpret_cast<Result *>(t.partial),
+                                                         Vocab / 2, Vocab / 2, Vocab / 2);
+            GPU(cudaSetDevice(d.device));
+            linearBf(d, t.selected, model.head, t.scores, outputs, Vocab / 2, H, Vocab);
+            greedyHalf<<<outputs, 256, 0, stream>>>(t.scores, t.results, Vocab / 2, Vocab, 0);
+            joinPeer(d);
+            greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
+                                                   t.softcapTable);
+        } else {
+            rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+            dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
+            greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, t.softcapTable);
+        }
+#else
+        rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
         dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
-        greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results);
+        greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, nullptr);
+#endif
     }
     if (d.draft.fc)
         appendDraft(d, m);

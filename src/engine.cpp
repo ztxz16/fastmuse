@@ -29,6 +29,19 @@ struct Engine::Impl {
                     return true;
         return false;
     }
+    // Keep the general full-vocabulary path for untruncated sampling,
+    // explicit logits requests and unsupported backends.
+    void fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
+        bool random = stochastic(batch, sampling);
+        if (random || logits) {
+#ifdef FASTMUSE_SM75
+            if (d.sent)
+                gatherScoresTuring(d, rows);
+#endif
+            GPU(cudaMemcpyAsync(host.logits, d.t.scores, size_t(rows) * Vocab * sizeof(B),
+                                cudaMemcpyDeviceToHost, d.stream));
+        }
+    }
     Result select(Sampling *s, int index) {
         if (!s || s->temperature <= 0.f)
             return host.results[index];
@@ -95,16 +108,30 @@ struct Engine::Impl {
             // Keep enough tail space for a whole chunk. Later positions in a
             // batched append must not overwrite the first query's window.
             l.cap = localLayer(i) ? layout.localKv : c.context;
-            l.cache = space.take<B>(size_t(c.batch) * l.cap * 2 * KV);
+            int channels = KV;
+#ifdef FASTMUSE_SM75
+            if (d.sent)
+                channels /= 2;
+#endif
+            l.cache = space.take<B>(size_t(c.batch) * l.cap * 2 * channels);
         }
-        if (c.peer >= 0)
+        if (c.peer >= 0 && !d.sent)
             a.q = space.take<B>(m * F);
         a.hidden = space.take<B>(m * H);
         a.x = space.take<B>(m * H);
-        a.packed = space.take<B>(m * Packed);
+        int packed = Packed, temporaryRows = m;
+#ifdef FASTMUSE_SM75
+        if (d.sent) {
+            // Direct prefill writes the shared products directly into mid.
+            // Only the small target rows and draft batches use these buffers.
+            temporaryRows = std::min(m, std::max(TuringSmallRows, int(outputs)));
+            packed = c.draft ? std::max(Packed / 2, DraftQKV) : Packed / 2;
+        }
+#endif
+        a.packed = space.take<B>(m * packed);
         a.proj = space.take<B>(m * H);
-        a.attention = space.take<B>(m * Q);
-        a.gateup = space.take<B>(m * 2 * F);
+        a.attention = space.take<B>(temporaryRows * Q);
+        a.gateup = space.take<B>(temporaryRows * 2 * F);
         a.mid = space.take<B>(m * F);
         a.selected = space.take<B>(outputs * H);
         a.scores = space.take<B>(outputs * Vocab);
@@ -118,8 +145,10 @@ struct Engine::Impl {
         a.indices = space.take<int>(outputs);
         a.blasSpace = space.take<char>(BlasBytes);
 #ifdef FASTMUSE_SM75
-        if (!c.cpu)
-            planTuring(d, space, m, d.peer != nullptr);
+        if (!c.cpu) {
+            a.softcapTable = space.take<float>(65536);
+            planTuring(d, space, m, d.peer != nullptr, d.sent != nullptr, false);
+        }
 #endif
     }
     void initCpu() {
@@ -139,15 +168,40 @@ struct Engine::Impl {
         GPU(cudaSetDevice(config.peer));
         GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
         peer.device = config.peer;
+        peer.batch = config.batch;
 #ifdef FASTMUSE_SM75
+        int canRead = 0, canWrite = 0;
+        GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
+        GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
         createPlans(peer);
 #endif
         auto allocate = [&] {
-            peer.t.x = peerSpace.take<B>(m * F);
-            peer.t.proj = peerSpace.take<B>(m * F);
 #ifdef FASTMUSE_SM75
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
-            planTuring(peer, peerSpace, m, true);
+#endif
+            peer.t.x = peerSpace.take<B>(m * F);
+            int projected = m * F;
+#ifdef FASTMUSE_SM75
+            if (canRead && canWrite)
+                projected = std::max(m * H, std::min(m, TuringSmallRows) * F);
+#endif
+            peer.t.proj = peerSpace.take<B>(projected);
+#ifdef FASTMUSE_SM75
+            if (canRead && canWrite)
+                peer.t.mid = peer.t.x;
+            planTuring(peer, peerSpace, m, true, canRead && canWrite, true);
+            if (canRead && canWrite) {
+                peer.t.packed = peer.t.proj;
+                peer.t.hidden = peerSpace.take<B>(std::min(m, TuringSmallRows) * H);
+                peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
+                peer.t.row = peerSpace.take<Row>(m);
+                peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
+                for (int i = 0; i < L; ++i) {
+                    auto &l = peer.model.layer[i];
+                    l.cap = localLayer(i) ? layout.localKv : config.context;
+                    l.cache = peerSpace.take<B>(size_t(config.batch) * l.cap * KV);
+                }
+            }
 #else
             peer.t.quant = peerSpace.take<uint8_t>(m * F);
             peer.t.scales = peerSpace.take<float>(m * F / 128);
@@ -156,8 +210,26 @@ struct Engine::Impl {
         allocate();
         peerSpace.reserve();
         allocate();
+#ifdef FASTMUSE_SM75
+        GPU(cudaMemsetAsync(peerSpace.ptr, 0, peerSpace.used, peer.stream));
+#endif
         GPU(cudaSetDevice(config.device));
-        GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
+#ifdef FASTMUSE_SM75
+        if (canRead && canWrite) {
+            auto link = [](Device &src, int other, cudaEvent_t *event) {
+                GPU(cudaSetDevice(src.device));
+                auto status = cudaDeviceEnablePeerAccess(other, 0);
+                if (status == cudaErrorPeerAccessAlreadyEnabled)
+                    cudaGetLastError();
+                else
+                    GPU(status);
+                GPU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+            };
+            link(peer, d.device, &d.received);
+            link(d, peer.device, &d.sent);
+        } else
+#endif
+            GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
         d.peer = &peer;
     }
     void init(const Config &c) {
@@ -181,9 +253,17 @@ struct Engine::Impl {
         GPU(cudaSetDevice(c.device));
         GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
         auto t = Clock::now();
+#ifdef FASTMUSE_SM75
+        // Direct TP has a different weight and cache layout. Establish
+        // bidirectional access before planning either rank's weights.
+        if (c.peer >= 0)
+            initPeer();
+        load(c, d, weights, peerWeights);
+#else
         load(c, d, weights, peerWeights);
         if (c.peer >= 0)
             initPeer();
+#endif
         fprintf(stderr, "load_ms=%.2f weights_bytes=%zu\n",
                 std::chrono::duration<double, std::milli>(Clock::now() - t).count(),
                 weights.used + peerWeights.used);
@@ -198,6 +278,18 @@ struct Engine::Impl {
         packTuring(d);
 #endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
+#ifdef FASTMUSE_SM75
+        std::vector<float> caps(65536);
+        for (unsigned i = 0; i < caps.size(); i++) {
+            uint32_t bits = i << 16;
+            float value;
+            memcpy(&value, &bits, sizeof(value));
+            caps[i] = softcap(value);
+        }
+        GPU(cudaMemcpyAsync(d.t.softcapTable, caps.data(), caps.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            d.stream));
+        GPU(cudaStreamSynchronize(d.stream));
+#endif
         GPU(cudaMallocHost((void **)&host.rows, sizeof(Row) * std::max(c.chunk, layout.outputs)));
         GPU(cudaMallocHost((void **)&host.indices, sizeof(int) * layout.outputs));
         GPU(cudaMallocHost((void **)&host.results, sizeof(Result) * layout.outputs));
@@ -208,12 +300,16 @@ struct Engine::Impl {
             return;
         if (peer.stream) {
             GPU(cudaSetDevice(peer.device));
+            if (d.received)
+                cudaEventDestroy(d.received);
 #ifdef FASTMUSE_SM75
             freePlans(peer);
 #endif
             GPU(cudaStreamDestroy(peer.stream));
             GPU(cudaSetDevice(config.device));
         }
+        if (d.sent)
+            cudaEventDestroy(d.sent);
         if (d.stage)
             cudaFreeHost(d.stage);
         if (d.stream)
@@ -287,12 +383,17 @@ void Engine::warm() {
         GPU(cudaStreamSynchronize(s.d.stream));
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
+#ifdef FASTMUSE_SM75
+    if (s.d.sent)
+        gatherScoresTuring(s.d, 1);
+#endif
     for (int n = 1; n <= s.config.batch; ++n) {
         if (n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
 #ifdef FASTMUSE_SM75
+        // Only direct P2P links can fork and join both streams in a graph.
         // Larger batches dispatch tiled prefill kernels or individual GEMM plans.
-        bool capture = s.config.graphs && !s.d.peer && n <= TuringSmallRows;
+        bool capture = s.config.graphs && (!s.d.peer || s.d.sent) && n <= TuringSmallRows;
 #else
         bool capture = s.config.graphs && !s.d.peer;
 #endif
@@ -353,12 +454,9 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
                             stream));
-    bool random = Impl::stochastic(count, sampling);
-    if (logits || random)
-        GPU(cudaMemcpyAsync(s.host.logits, s.d.t.scores, size_t(count) * Vocab * sizeof(B),
-                            cudaMemcpyDeviceToHost, stream));
+    s.fetchScores(count, count, sampling, logits != nullptr);
     GPU(cudaStreamSynchronize(stream));
-    if (random)
+    if (sampling)
         for (int i = 0; i < count; i++)
             s.host.results[i] = s.select(sampling[i], i);
     if (logits)
@@ -398,9 +496,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         GPU(cudaGraphLaunch(s.verify[batch], stream));
     else
         s.draft(batch);
-    if (Impl::stochastic(batch, sampling))
-        GPU(cudaMemcpyAsync(s.host.logits, s.d.t.scores, size_t(m) * Vocab * sizeof(B), cudaMemcpyDeviceToHost,
-                            stream));
+    s.fetchScores(batch, m, sampling);
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
     GPU(cudaStreamSynchronize(stream));

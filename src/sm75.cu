@@ -3,6 +3,7 @@
 #include <cublasLt.h>
 
 namespace fastmuse {
+#include "norm.cuh"
 // Preserve the checkpoint formats. K/V are stored in the same FP16
 // representation the attention MMA consumes, avoiding repeated conversion.
 // Turing tensor cores accept FP16 inputs and accumulate in FP32.
@@ -83,11 +84,446 @@ struct DensePlans {
         }
         require(false, "Unplanned Turing GEMM shape");
     }
-    __half *weight{}, *input{};
+    __half *weight{}, *input{}, *shared{};
     float *output{};
 };
 
+// SM75 prefill uses 128x128 tiles with 8 warps and 32 KiB of shared memory.
+// Unpack directly into the MMA pipeline. The epilogue applies SwiGLU or
+// rounds to BF16 and writes each shard to both devices where required.
+template <int V> struct Fp8StageTag {
+    static constexpr int value = V;
+};
+__device__ __forceinline__ unsigned fp8Lop3Ea(unsigned a, unsigned b, unsigned c) {
+    unsigned res;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
+}
+__device__ __forceinline__ int fp8Swiz4(int row, int col4) {
+    return col4 ^ ((row >> 1) & 3);
+}
+__device__ __forceinline__ unsigned fp8Dequant2(unsigned word, unsigned sel, __half2 s) {
+    unsigned p = __byte_perm(word, 0, sel);
+    unsigned h = fp8Lop3Ea(p, 0x80008000u, (p >> 1) & 0x3f803f80u);
+    __half2 r = __hmul2(*reinterpret_cast<__half2 *>(&h), s);
+    return *reinterpret_cast<unsigned *>(&r);
+}
+__device__ __forceinline__ void fp8Dequant8(unsigned a, unsigned b, __half2 s, uint4 &out) {
+    out.x = fp8Dequant2(a, 0x1404u, s);
+    out.y = fp8Dequant2(a, 0x3424u, s);
+    out.z = fp8Dequant2(b, 0x1404u, s);
+    out.w = fp8Dequant2(b, 0x3424u, s);
+}
+__device__ __forceinline__ void fp8Mma1688(float c[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+__device__ __forceinline__ void fp8StU4(uint32_t addr, uint4 v) {
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+__device__ __forceinline__ void fp8LdM4(uint32_t d[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(addr));
+}
+template <int GroupM> __device__ __forceinline__ void fp8TileCoord(int tilesM, int tilesN, int &bm, int &bn) {
+    int linear = blockIdx.x;
+    if constexpr (GroupM == 1) {
+        bm = linear / tilesN;
+        bn = linear % tilesN;
+    } else {
+        int groupSize = GroupM * tilesN;
+        int groupId = linear / groupSize;
+        int firstM = groupId * GroupM;
+        int curGroupM = min(GroupM, tilesM - firstM);
+        int inGroup = linear % groupSize;
+        bm = firstM + (inGroup % curGroupM);
+        bn = inGroup / curGroupM;
+    }
+}
+
+template <int GroupM, bool TailM>
+__global__ __launch_bounds__(256,
+                             2) void fp8GateUp128(const __half *__restrict__ A, const uint8_t *__restrict__ W,
+                                                  const float *__restrict__ S, __half *__restrict__ outLocal,
+                                                  __half *__restrict__ outRemote, int M, int startCol) {
+    constexpr int BM = 128, BN_PAIR = 64, K = H, K128 = K / 128;
+    constexpr int tilesN = (F / 2) / BN_PAIR;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 1, wn = warp & 1;
+
+    extern __shared__ char dynRaw[];
+    struct MainS {
+        uint4 sA[2][128][4];
+        uint4 sB[2][128][4];
+    };
+    auto &main = *reinterpret_cast<MainS *>(dynRaw);
+    auto *epi = reinterpret_cast<__half(*)[72]>(dynRaw);
+
+    float accG[2][4][4] = {};
+    float accU[2][4][4] = {};
+
+    const __half *pA0, *pA1;
+    const uint8_t *pW;
+    const float *pS;
+    {
+        int bm, bn;
+        fp8TileCoord<GroupM>((M + 127) >> 7, tilesN, bm, bn);
+        int mBase = bm * BM, nBase = bn * BN_PAIR;
+        int aCol = tid & 3, aRowBase = tid >> 2;
+        if constexpr (TailM) {
+            int r0 = min(mBase + aRowBase, M - 1);
+            int r1 = min(mBase + aRowBase + 64, M - 1);
+            pA0 = A + size_t(r0) * K + aCol * 8;
+            pA1 = A + size_t(r1) * K + aCol * 8;
+        } else {
+            pA0 = A + size_t(mBase + aRowBase) * K + aCol * 8;
+            pA1 = pA0 + size_t(64) * K;
+        }
+        int bCol = tid & 1, bRow = tid >> 1;
+        int wRow = (bRow < 64) ? (nBase + bRow) : (nBase + F / 2 + bRow - 64);
+        pW = W + size_t(wRow & ~15) * K + size_t(wRow & 15) * 128 + bCol * 16;
+        pS = S + (wRow >> 7) * K128;
+    }
+
+    const uint32_t stsA0 =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&main.sA[0][tid >> 2][fp8Swiz4(tid >> 2, tid & 3)]));
+    const uint32_t stsB0 = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sB[0][tid >> 1][fp8Swiz4(tid >> 1, (tid & 1) * 2)]));
+    const uint32_t baseLdA = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sA[0][wm * 32 + lane][fp8Swiz4(wm * 32 + lane, 0)]));
+    const uint32_t baseLdB = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sB[0][wn * 32 + lane][fp8Swiz4(wn * 32 + lane, 0)]));
+
+    uint4 rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
+    uint4 rA1 = __ldg(reinterpret_cast<const uint4 *>(TailM ? pA1 : (pA0 + size_t(64) * K)));
+    uint4 rW = __ldg(reinterpret_cast<const uint4 *>(pW));
+    __half2 sVal = __float2half2_rn(256.f * __ldg(pS));
+    float fScaleNext = __ldg(pS + 1);
+    {
+        uint4 wTmp;
+        fp8Dequant8(rW.x, rW.y, sVal, wTmp);
+        fp8StU4(stsB0, wTmp);
+        fp8Dequant8(rW.z, rW.w, sVal, wTmp);
+        fp8StU4(stsB0 ^ 16u, wTmp);
+    }
+    fp8StU4(stsA0, rA0);
+    fp8StU4(stsA0 + 4096u, rA1);
+    __syncthreads();
+
+    uint32_t aFrag[2][4], bg[4], bu[4];
+    fp8LdM4(aFrag[0], baseLdA);
+    fp8LdM4(bg, baseLdB);
+    fp8LdM4(bu, baseLdB + 4096u);
+
+    auto runSub = [&](auto stTag, int nextAOff, int nextWOff, bool doNext, __half2 useScale) {
+        constexpr int st = decltype(stTag)::value;
+        constexpr uint32_t stOff = st ? 8192u : 0u;
+        constexpr uint32_t nst = (st ^ 1) ? 8192u : 0u;
+        if (doNext) {
+            rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0 + nextAOff));
+            rA1 = __ldg(reinterpret_cast<const uint4 *>((TailM ? pA1 : (pA0 + size_t(64) * K)) + nextAOff));
+            rW = __ldg(reinterpret_cast<const uint4 *>(pW + nextWOff));
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int cur = ks & 1, nxt = cur ^ 1;
+            if (ks < 3)
+                fp8LdM4(aFrag[nxt], (baseLdA ^ uint32_t((ks + 1) << 4)) + stOff);
+            if (ks == 2 && doNext) {
+                uint4 wTmp;
+                fp8Dequant8(rW.x, rW.y, useScale, wTmp);
+                fp8StU4(stsA0 + nst, rA0);
+                fp8StU4(stsB0 + nst, wTmp);
+            }
+            if (ks == 3 && doNext) {
+                uint4 wTmp;
+                fp8Dequant8(rW.z, rW.w, useScale, wTmp);
+                fp8StU4(stsA0 + nst + 4096u, rA1);
+                fp8StU4((stsB0 ^ 16u) + nst, wTmp);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(accG[mi][nIdx], aFrag[cur][mi * 2], aFrag[cur][mi * 2 + 1], bg[nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(bg, (baseLdB ^ uint32_t((ks + 1) << 4)) + stOff);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(accU[mi][nIdx], aFrag[cur][mi * 2], aFrag[cur][mi * 2 + 1], bu[nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(bu, (baseLdB ^ uint32_t((ks + 1) << 4)) + stOff + 4096u);
+        }
+        if (doNext) {
+            __syncthreads();
+            fp8LdM4(aFrag[0], baseLdA + nst);
+            fp8LdM4(bg, baseLdB + nst);
+            fp8LdM4(bu, baseLdB + nst + 4096u);
+        }
+    };
+
+#pragma unroll 1
+    for (int k128 = 0; k128 < K128; ++k128) {
+        runSub(Fp8StageTag<0>{}, 32, 32, true, sVal);
+        runSub(Fp8StageTag<1>{}, 64, 64, true, sVal);
+        runSub(Fp8StageTag<0>{}, 96, 96, true, sVal);
+        bool hasNext = (k128 + 1 < K128);
+        if (hasNext) {
+            sVal = __float2half2_rn(256.f * fScaleNext);
+            if (k128 + 2 < K128)
+                fScaleNext = __ldg(pS + k128 + 2);
+        }
+        runSub(Fp8StageTag<1>{}, 128, 2048, hasNext, sVal);
+        pA0 += 128;
+        if constexpr (TailM)
+            pA1 += 128;
+        pW += 2048;
+    }
+
+    __syncthreads();
+    const int g = lane >> 2, t = lane & 3;
+    auto swiglu = [](float ga, float up) -> __half {
+        float gf = float(B(ga)), uf = float(B(up));
+        return __float2half(float(B((gf / (1.f + expf(-gf))) * uf)));
+    };
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int r0 = wm * 32 + mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            int c = wn * 32 + ni * 8 + 2 * t;
+            *reinterpret_cast<__half2 *>(&epi[r0][c]) = __halves2half2(
+                swiglu(accG[mi][ni][0], accU[mi][ni][0]), swiglu(accG[mi][ni][1], accU[mi][ni][1]));
+            *reinterpret_cast<__half2 *>(&epi[r1][c]) = __halves2half2(
+                swiglu(accG[mi][ni][2], accU[mi][ni][2]), swiglu(accG[mi][ni][3], accU[mi][ni][3]));
+        }
+    }
+    __syncthreads();
+    int bm, bn;
+    fp8TileCoord<GroupM>((M + 127) >> 7, tilesN, bm, bn);
+    int mBase = bm * BM, nBase = bn * BN_PAIR;
+    const int eCol = tid & 7, eRowBase = tid >> 3;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int r = eRowBase + i * 32;
+        if (!TailM || mBase + r < M) {
+            uint4 v = *reinterpret_cast<const uint4 *>(&epi[r][eCol * 8]);
+            size_t outOff = size_t(mBase + r) * F + startCol + nBase + eCol * 8;
+            *reinterpret_cast<uint4 *>(outLocal + outOff) = v;
+            *reinterpret_cast<uint4 *>(outRemote + outOff) = v;
+        }
+    }
+}
+
+template <int GroupM, int K_CONST, bool DualWrite, bool TailM>
+__global__ __launch_bounds__(256, 2) void fp8GemmBf16_128(const __half *__restrict__ A,
+                                                          const uint8_t *__restrict__ W,
+                                                          const float *__restrict__ S, B *__restrict__ outLocal,
+                                                          B *__restrict__ outRemote, int M, int N,
+                                                          int dstStride, int startCol) {
+    constexpr int BM = 128, BN = 128, K = K_CONST, K128 = K / 128;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+
+    extern __shared__ char dynRaw[];
+    struct MainS {
+        uint4 sA[2][128][4];
+        uint4 sB[2][128][4];
+    };
+    auto &main = *reinterpret_cast<MainS *>(dynRaw);
+    auto *epi = reinterpret_cast<B(*)[136]>(dynRaw);
+
+    float acc[4][4][4] = {};
+
+    const __half *pA0, *pA1;
+    const uint8_t *pW;
+    const float *pS;
+    {
+        int bm, bn;
+        fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
+        int mBase = bm * BM, nBase = bn * BN;
+        if constexpr (TailM) {
+            int r0 = min(mBase + (tid >> 2), M - 1);
+            int r1 = min(mBase + (tid >> 2) + 64, M - 1);
+            pA0 = A + size_t(r0) * K + (tid & 3) * 8;
+            pA1 = A + size_t(r1) * K + (tid & 3) * 8;
+        } else {
+            pA0 = A + size_t(mBase + (tid >> 2)) * K + (tid & 3) * 8;
+            pA1 = pA0 + size_t(64) * K;
+        }
+        int wRow = nBase + (tid >> 1);
+        pW = W + size_t(wRow & ~15) * K + size_t(wRow & 15) * 128 + (tid & 1) * 16;
+        pS = S + (wRow >> 7) * K128;
+    }
+
+    const uint32_t stsA0 =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&main.sA[0][tid >> 2][fp8Swiz4(tid >> 2, tid & 3)]));
+    const uint32_t stsB0 = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sB[0][tid >> 1][fp8Swiz4(tid >> 1, (tid & 1) * 2)]));
+    const uint32_t baseLdA = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sA[0][wm * 64 + lane][fp8Swiz4(wm * 64 + lane, 0)]));
+    const uint32_t baseLdB = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sB[0][wn * 32 + lane][fp8Swiz4(wn * 32 + lane, 0)]));
+
+    uint4 rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
+    uint4 rA1 = __ldg(reinterpret_cast<const uint4 *>(TailM ? pA1 : (pA0 + size_t(64) * K)));
+    uint4 rW = __ldg(reinterpret_cast<const uint4 *>(pW));
+    __half2 sVal = __float2half2_rn(256.f * __ldg(pS));
+    float fScaleNext = __ldg(pS + 1);
+    {
+        uint4 wTmp;
+        fp8Dequant8(rW.x, rW.y, sVal, wTmp);
+        fp8StU4(stsB0, wTmp);
+        fp8Dequant8(rW.z, rW.w, sVal, wTmp);
+        fp8StU4(stsB0 ^ 16u, wTmp);
+    }
+    fp8StU4(stsA0, rA0);
+    fp8StU4(stsA0 + 4096u, rA1);
+    __syncthreads();
+
+    uint32_t a0[4], a1[4], bFrag[2][4];
+    fp8LdM4(a0, baseLdA);
+    fp8LdM4(a1, baseLdA + 2048u);
+    fp8LdM4(bFrag[0], baseLdB);
+
+    auto runSub = [&](auto stTag, int nextAOff, int nextWOff, bool doNext, __half2 useScale) {
+        constexpr int st = decltype(stTag)::value;
+        constexpr uint32_t stOff = st ? 8192u : 0u;
+        constexpr uint32_t nst = (st ^ 1) ? 8192u : 0u;
+        if (doNext) {
+            rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0 + nextAOff));
+            rA1 = __ldg(reinterpret_cast<const uint4 *>((TailM ? pA1 : (pA0 + size_t(64) * K)) + nextAOff));
+            rW = __ldg(reinterpret_cast<const uint4 *>(pW + nextWOff));
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int cur = ks & 1, nxt = cur ^ 1;
+            if (ks < 3)
+                fp8LdM4(bFrag[nxt], (baseLdB ^ uint32_t((ks + 1) << 4)) + stOff);
+            if (ks == 2 && doNext) {
+                uint4 wTmp;
+                fp8Dequant8(rW.x, rW.y, useScale, wTmp);
+                fp8StU4(stsA0 + nst, rA0);
+                fp8StU4(stsB0 + nst, wTmp);
+            }
+            if (ks == 3 && doNext) {
+                uint4 wTmp;
+                fp8Dequant8(rW.z, rW.w, useScale, wTmp);
+                fp8StU4(stsA0 + nst + 4096u, rA1);
+                fp8StU4((stsB0 ^ 16u) + nst, wTmp);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(acc[mi][nIdx], a0[mi * 2], a0[mi * 2 + 1], bFrag[cur][nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(a0, (baseLdA ^ uint32_t((ks + 1) << 4)) + stOff);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(acc[mi + 2][nIdx], a1[mi * 2], a1[mi * 2 + 1], bFrag[cur][nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(a1, (baseLdA ^ uint32_t((ks + 1) << 4)) + stOff + 2048u);
+        }
+        if (doNext) {
+            __syncthreads();
+            fp8LdM4(a0, baseLdA + nst);
+            fp8LdM4(a1, baseLdA + nst + 2048u);
+            fp8LdM4(bFrag[0], baseLdB + nst);
+        }
+    };
+
+#pragma unroll 1
+    for (int k128 = 0; k128 < K128; ++k128) {
+        runSub(Fp8StageTag<0>{}, 32, 32, true, sVal);
+        runSub(Fp8StageTag<1>{}, 64, 64, true, sVal);
+        runSub(Fp8StageTag<0>{}, 96, 96, true, sVal);
+        bool hasNext = (k128 + 1 < K128);
+        if (hasNext) {
+            sVal = __float2half2_rn(256.f * fScaleNext);
+            if (k128 + 2 < K128)
+                fScaleNext = __ldg(pS + k128 + 2);
+        }
+        runSub(Fp8StageTag<1>{}, 128, 2048, hasNext, sVal);
+        pA0 += 128;
+        if constexpr (TailM)
+            pA1 += 128;
+        pW += 2048;
+    }
+
+    int bm, bn;
+    fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
+    int mBase = bm * BM, nBase = bn * BN;
+    const int g = lane >> 2, t = lane & 3;
+    const int eCol = tid & 15, eRowBase = tid >> 4;
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        __syncthreads();
+        if (wm == pass) {
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int r0 = mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int c = wn * 32 + ni * 8 + 2 * t;
+                    *reinterpret_cast<__nv_bfloat162 *>(&epi[r0][c]) =
+                        __floats2bfloat162_rn(acc[mi][ni][0], acc[mi][ni][1]);
+                    *reinterpret_cast<__nv_bfloat162 *>(&epi[r1][c]) =
+                        __floats2bfloat162_rn(acc[mi][ni][2], acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int r = eRowBase + i * 16;
+            if (!TailM || mBase + pass * 64 + r < M) {
+                uint4 v = *reinterpret_cast<const uint4 *>(&epi[r][eCol * 8]);
+                size_t outOff = size_t(mBase + pass * 64 + r) * dstStride + startCol + nBase + eCol * 8;
+                *reinterpret_cast<uint4 *>(outLocal + outOff) = v;
+                if constexpr (DualWrite)
+                    *reinterpret_cast<uint4 *>(outRemote + outOff) = v;
+            }
+        }
+    }
+}
+
+void initFp8DirectTuring() {
+    auto cfg = [](const void *fn) {
+        GPU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 32768));
+        GPU(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    };
+    cfg((const void *)fp8GateUp128<4, false>);
+    cfg((const void *)fp8GateUp128<4, true>);
+    cfg((const void *)fp8GemmBf16_128<4, H, false, false>);
+    cfg((const void *)fp8GemmBf16_128<4, H, false, true>);
+    cfg((const void *)fp8GemmBf16_128<4, Q, true, false>);
+    cfg((const void *)fp8GemmBf16_128<4, Q, true, true>);
+    cfg((const void *)fp8GemmBf16_128<2, F, true, false>);
+    cfg((const void *)fp8GemmBf16_128<2, F, true, true>);
+}
+
 void createPlans(Device &d) {
+    initAttentionTuring();
+    initFp8DirectTuring();
     d.plans = new DensePlans;
     GPU(cublasCreate(&d.plans->blas));
     GPU(cublasLtCreate(&d.plans->lt));
@@ -95,8 +531,22 @@ void createPlans(Device &d) {
 }
 // Interleave one stripe at a time before serving the first request.
 constexpr int PackRows = 1024;
-void planTuring(Device &d, Allocation &arena, int m, bool peer) {
+void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, bool secondary) {
     auto &p = *d.plans;
+    if (direct) {
+        // Direct GEMMs read packed weights. A single stripe suffices for the
+        // initial permutation.
+        constexpr size_t stripe = size_t(PackRows) * H * DraftLayers;
+        static_assert(stripe >= size_t(Rank) * H && H * DraftLayers >= F);
+        p.weight = arena.take<__half>(stripe);
+        // The peer also holds its residual and two FP32 norm weights here.
+        size_t input = size_t(m) * H;
+        if (secondary)
+            input = (size_t(m) * 2 + 4) * H;
+        p.input = arena.take<__half>(input);
+        p.shared = reinterpret_cast<__half *>(d.t.mid);
+        return;
+    }
     const int tp = peer ? 2 : 1;
     const size_t weights = std::max(size_t(F) * H * (2 / tp), d.draft.fc ? size_t(H) * H * DraftLayers : 0);
     p.weight = arena.take<__half>(weights);
@@ -334,8 +784,9 @@ void packTuring(Device &d) {
         for (auto &l : d.model.layer)
             for (auto w : {l.qkv, l.o, l.gateup, l.down})
                 packWeights<uint8_t, 128>(rank, right ? w.other : w.w, w.n / (d.peer ? 2 : 1), w.k);
-        if (!right)
-            packWeights<B, 8>(rank, d.model.head, Vocab, H);
+        if (!right || d.model.otherHead)
+            packWeights<B, 8>(rank, right ? d.model.otherHead : d.model.head,
+                              d.model.otherHead ? Vocab / 2 : Vocab, H);
         auto &draft = d.draft;
         if (!draft.fc || right)
             return;
@@ -359,8 +810,301 @@ void packTuring(Device &d) {
     }
     GPU(cudaStreamSynchronize(d.stream));
 }
+namespace {
+__global__ void copyRows(const B *src, B *dst, int vectors) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vectors)
+        reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[i];
+}
+
+// Enqueue a dependency in both directions. Before either rank can
+// consume the full activation both halves must be visible. The two
+// events are reused only after both waits have been submitted.
+void exchangeBarrier(Device &d) {
+    auto &peer = *d.peer;
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(peer.device));
+    GPU(cudaEventRecord(d.received, peer.stream));
+    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
+    GPU(cudaSetDevice(d.device));
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+__global__ void shareProduct(const B *src, B *local, B *remote, int start, int limit) {
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < limit; i += gridDim.x * blockDim.x * 8) {
+        int idx = i + i / (F / 2) * (F / 2);
+        uint4 out;
+        auto *values = src + idx;
+        uint4 g = *reinterpret_cast<const uint4 *>(values);
+        uint4 u = *reinterpret_cast<const uint4 *>(values + F / 2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float gate = float(reinterpret_cast<B *>(&g)[j]);
+            float up = float(reinterpret_cast<B *>(&u)[j]);
+            reinterpret_cast<B *>(&out)[j] = B((gate / (1.f + expf(-gate))) * up);
+        }
+        int pos = (idx + start) / 8;
+        reinterpret_cast<uint4 *>(local)[pos] = out;
+        reinterpret_cast<uint4 *>(remote)[pos] = out;
+    }
+}
+
+// During paired prefill each device replays the same residual path. O
+// and Down exchange only their half of the result. The full normalized
+// input is then immediately available locally for QKV or GateUp.
+B *peerResidual(Device &peer, int m) {
+    return reinterpret_cast<B *>(peer.plans->input) + size_t(bucket(m)) * H;
+}
+void startPair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool product, bool first = false) {
+    auto &peer = *d.peer;
+    const int k = w.k, n = w.n / 2;
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(peer.device));
+    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
+    if (first)
+        copyRows<<<(m * k + 1023) / 1024, 128, 0, peer.stream>>>(x, peer.t.hidden, m * k / 8);
+    if (product && m <= 8)
+        small<true, 1, true><<<n / 16, 128, 0, peer.stream>>>(peer.t.hidden, w.other, w.otherScales,
+                                                              peer.t.mid + F / 2, m, F, k, d.t.mid + F / 2);
+    else
+        linear<true>(peer, peer.t.hidden, w.other, w.otherScales, other, m, n, k);
+    GPU(cudaSetDevice(d.device));
+    if (product && m <= 8)
+        small<true, 1, true><<<n / 16, 128, 0, d.stream>>>(x, w.w, w.s, d.t.mid, m, F, k, peer.t.mid);
+    else
+        linear<true>(d, x, w.w, w.s, local, m, n, k);
+}
+void endPair(Device &d, Matrix w, B *x, B *other, B *y, int m) {
+    auto &peer = *d.peer;
+    GPU(cudaSetDevice(peer.device));
+    linear<true>(peer, other, w.other, w.otherScales, y + w.n / 2, m, w.n / 2, w.k, w.n);
+    GPU(cudaEventRecord(d.received, peer.stream));
+    GPU(cudaSetDevice(d.device));
+    linear<true>(d, x, w.w, w.s, y, m, w.n / 2, w.k, w.n);
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+} // namespace
+
+void parallelNorm(Device &d, int m, const float *post, const float *next, B *capture, B *peerCapture) {
+    auto &peer = *d.peer;
+    GPU(cudaSetDevice(peer.device));
+    auto *tmp = reinterpret_cast<float *>(peerResidual(peer, m) + size_t(bucket(m)) * H);
+    auto stage = [&](const float *x, float *y) {
+        copyRows<<<(H + 511) / 512, 128, 0, peer.stream>>>(reinterpret_cast<const B *>(x),
+                                                           reinterpret_cast<B *>(y), H / 4);
+    };
+    stage(post, tmp);
+    stage(next, tmp + H);
+    if (peerCapture)
+        MusePostNormResidualKernel<true, false, true><<<m, 1024, 0, peer.stream>>>(
+            (MusePair *)peer.t.proj, (MusePair *)peerResidual(peer, m), (const float2 *)tmp,
+            (const float2 *)(tmp + H), (MusePair *)peer.plans->input, 1.e-8f, 1.e-5f, nullptr,
+            (MusePair *)peerCapture, DraftLayers * (H / 2));
+    else
+        MusePostNormResidualKernel<true><<<m, 1024, 0, peer.stream>>>(
+            (MusePair *)peer.t.proj, (MusePair *)peerResidual(peer, m), (const float2 *)tmp,
+            (const float2 *)(tmp + H), (MusePair *)peer.plans->input, 1.e-8f, 1.e-5f);
+    GPU(cudaSetDevice(d.device));
+    if (capture)
+        MusePostNormResidualKernel<true, false, true><<<m, 1024, 0, d.stream>>>(
+            (MusePair *)d.t.proj, (MusePair *)d.t.hidden, (const float2 *)post, (const float2 *)next,
+            (MusePair *)d.plans->input, 1.e-8f, 1.e-5f, nullptr, (MusePair *)capture, DraftLayers * (H / 2));
+    else
+        MusePostNormResidualKernel<true><<<m, 1024, 0, d.stream>>>((MusePair *)d.t.proj, (MusePair *)d.t.hidden,
+                                                                   (const float2 *)post, (const float2 *)next,
+                                                                   (MusePair *)d.plans->input, 1.e-8f, 1.e-5f);
+}
+B *peerResidualBuffer(Device &d, int m) {
+    return peerResidual(*d.peer, m);
+}
+void *rankInputHalf(Device &r) {
+    return r.plans->input;
+}
+float *stagePeerFloats(Device &d, int m, const float *src, int count) {
+    auto &peer = *d.peer;
+    auto *tmp = reinterpret_cast<float *>(peerResidual(peer, m) + size_t(bucket(m)) * H);
+    copyRows<<<(count + 511) / 512, 128, 0, peer.stream>>>(reinterpret_cast<const B *>(src),
+                                                           reinterpret_cast<B *>(tmp), count / 4);
+    return tmp;
+}
+void copyRowsToPeer(Device &d, int m) {
+    static_assert(sizeof(Row) == 16);
+    copyRows<<<(m + 127) / 128, 128, 0, d.stream>>>(reinterpret_cast<B *>(d.t.row),
+                                                    reinterpret_cast<B *>(d.peer->t.row), m);
+}
+void parallelAttention(Device &d, int layer, int m) {
+    auto &peer = *d.peer;
+    auto &l = d.model.layer[layer];
+    if (m > TuringSmallRows) {
+        const int tilesM = (m + 127) >> 7;
+        const bool tail = (m & 127) != 0;
+        auto runQkv = [&](Device &r, uint8_t *w, float *s) {
+            int grid = tilesM * ((Packed / 2) >> 7);
+            if (!tail)
+                fp8GemmBf16_128<4, H, false, false><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
+            else
+                fp8GemmBf16_128<4, H, false, true><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
+        };
+        GPU(cudaSetDevice(peer.device));
+        runQkv(peer, l.qkv.other, l.qkv.otherScales);
+        attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
+                    nullptr);
+        GPU(cudaSetDevice(d.device));
+        runQkv(d, l.qkv.w, l.qkv.s);
+        attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+        exchangeBarrier(d);
+        auto runO = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
+            int grid = tilesM * ((H / 2) >> 7);
+            if (!tail)
+                fp8GemmBf16_128<4, Q, true, false><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+            else
+                fp8GemmBf16_128<4, Q, true, true><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+        };
+        GPU(cudaSetDevice(peer.device));
+        runO(peer, d, l.o.other, l.o.otherScales, H / 2);
+        GPU(cudaSetDevice(d.device));
+        runO(d, peer, l.o.w, l.o.s, 0);
+        exchangeBarrier(d);
+        return;
+    }
+    if (!layer) {
+        static_assert(sizeof(Row) == 16);
+        copyRows<<<(m + 127) / 128, 128, 0, d.stream>>>(reinterpret_cast<B *>(d.t.row),
+                                                        reinterpret_cast<B *>(peer.t.row), m);
+    }
+    startPair(d, d.t.x, l.qkv, d.t.packed, peer.t.packed, m, false, layer == 0);
+    // The last attention reduction already owns the final gated
+    // values. Write the same local shard into both O inputs.
+    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+    GPU(cudaSetDevice(peer.device));
+    attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
+                nullptr);
+    GPU(cudaSetDevice(d.device));
+    exchangeBarrier(d);
+    endPair(d, l.o, d.t.mid, peer.t.x, d.t.proj, m);
+}
+
+void parallelFfn(Device &d, Layer &l, int m) {
+    auto &peer = *d.peer;
+    if (m > TuringSmallRows) {
+        const int tilesM = (m + 127) >> 7;
+        const bool tail = (m & 127) != 0;
+        auto runGu = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
+            int grid = tilesM * ((F / 2) / 64);
+            if (!tail)
+                fp8GateUp128<4, false><<<grid, 256, 32768, r.stream>>>(r.plans->input, w, s, r.plans->shared,
+                                                                       other.plans->shared, m, startCol);
+            else
+                fp8GateUp128<4, true><<<grid, 256, 32768, r.stream>>>(r.plans->input, w, s, r.plans->shared,
+                                                                      other.plans->shared, m, startCol);
+        };
+        GPU(cudaSetDevice(peer.device));
+        runGu(peer, d, l.gateup.other, l.gateup.otherScales, F / 2);
+        GPU(cudaSetDevice(d.device));
+        runGu(d, peer, l.gateup.w, l.gateup.s, 0);
+        exchangeBarrier(d);
+        auto runDown = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
+            int grid = tilesM * ((H / 2) >> 7);
+            if (!tail)
+                fp8GemmBf16_128<2, F, true, false><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+            else
+                fp8GemmBf16_128<2, F, true, true><<<grid, 256, 32768, r.stream>>>(
+                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+        };
+        GPU(cudaSetDevice(peer.device));
+        runDown(peer, d, l.down.other, l.down.otherScales, H / 2);
+        GPU(cudaSetDevice(d.device));
+        runDown(d, peer, l.down.w, l.down.s, 0);
+        exchangeBarrier(d);
+        return;
+    }
+    startPair(d, d.t.x, l.gateup, d.t.gateup, peer.t.proj, m, true);
+
+    auto run = [&](Device &rank, B *local, int start) {
+        if (m <= 8)
+            return;
+        int blocks = (m * (F / 2) + 1023) / 1024;
+        shareProduct<<<blocks, 128, 0, rank.stream>>>(local, d.t.mid, peer.t.x, start, m * (F / 2));
+    };
+    run(d, d.t.gateup, 0);
+    GPU(cudaSetDevice(peer.device));
+    run(peer, peer.t.proj, F / 2);
+    GPU(cudaSetDevice(d.device));
+    exchangeBarrier(d);
+    endPair(d, l.down, d.t.mid, peer.t.x, d.t.proj, m);
+}
+
+// CUDA graph capture accepts kernels on a P2P stream, but not
+// cudaMemcpyPeerAsync. Stage the shared input in the peer's L2 and
+// have each shard write its own output columns without a gather buffer.
+void densePair(Device &d, B *x, B *w, B *other, B *y, int m, int n, int k, bool peerReady) {
+    if (!other) {
+        linear<false>(d, x, w, nullptr, y, m, n, k);
+        return;
+    }
+    auto &peer = *d.peer;
+    auto run = [&](Device &rank, B *weights, B *out) {
+        B *input = x;
+        if (&rank == &peer) {
+            input = reinterpret_cast<B *>(peer.plans->input);
+            if (!peerReady)
+                copyRows<<<(m * k + 1023) / 1024, 128, 0, peer.stream>>>(x, input, m * k / 8);
+        }
+        linear<false>(rank, input, weights, nullptr, out, m, n / 2, k, n);
+    };
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(peer.device));
+    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
+    run(peer, other, y + n / 2);
+    GPU(cudaEventRecord(d.received, peer.stream));
+    GPU(cudaSetDevice(d.device));
+    run(d, w, y);
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+B *peerNormBuffer(Device &d) {
+    return reinterpret_cast<B *>(d.peer->plans->input);
+}
+void forkPeer(Device &d) {
+    auto &peer = *d.peer;
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(peer.device));
+    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
+}
+void joinPeer(Device &d) {
+    auto &peer = *d.peer;
+    GPU(cudaSetDevice(peer.device));
+    GPU(cudaEventRecord(d.received, peer.stream));
+    GPU(cudaSetDevice(d.device));
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+void linearBf(Device &d, B *x, B *w, B *y, int m, int n, int k, int stride, B *mirror) {
+    linear<false>(d, x, w, nullptr, y, m, n, k, stride, mirror);
+}
+namespace {
+__global__ void copyScoresHalf(const B *src, B *dst, int rows) {
+    constexpr int HalfV = Vocab / 2;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    int total = rows * HalfV;
+    if (i < total) {
+        int r = i / HalfV, c = i % HalfV;
+        *reinterpret_cast<uint4 *>(dst + size_t(r) * Vocab + HalfV + c) =
+            *reinterpret_cast<const uint4 *>(src + size_t(r) * HalfV + c);
+    }
+}
+} // namespace
+void gatherScoresTuring(Device &d, int rows) {
+    auto &peer = *d.peer;
+    forkPeer(d);
+    int vecs = rows * (Vocab / 2) / 8;
+    copyScoresHalf<<<(vecs + 255) / 256, 256, 0, peer.stream>>>(peer.t.scores, d.t.scores, rows);
+    joinPeer(d);
+}
 void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
-    linear<false>(d, x, w, nullptr, y, m, n, k);
+    densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
 }
 void projectTuring(Device &d, Matrix w, B *x, B *y, int m) {
     linear<true>(d, x, w.w, w.s, y, m, w.n, w.k);
