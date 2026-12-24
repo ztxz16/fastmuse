@@ -1057,6 +1057,7 @@ void linear(Device &d, B *x, const void *w, const float *scales, B *y, int m, in
 }
 } // namespace
 #include "w8a8.cuh"
+#include "mmq8.cuh"
 
 // Each CTA reads a contiguous 64-block run from a mapped, double-buffered
 // input window. The first device write is to the final TP tile, including
@@ -1384,7 +1385,7 @@ void int8Ffn(Device &d, Layer &l, int m) {
 
 } // namespace
 
-void parallelAttention(Device &d, int layer, int m) {
+void parallelAttention(Device &d, int layer, int m, bool prefill) {
     if (d.w8a8)
         return int8Attention(d, layer, m);
     auto &peer = *d.peer;
@@ -1394,7 +1395,10 @@ void parallelAttention(Device &d, int layer, int m) {
         const bool tail = (m & 127) != 0;
         auto runQkv = [&](Device &r, uint8_t *w, float *s) {
             int grid = tilesM * ((Packed / 2) >> 7);
-            if (d.q8)
+            if (useQ8Mma(d, m, prefill))
+                q8Project<H, false, false>(r, r.plans->input, w, r.t.packed, nullptr, m, Packed / 2, Packed / 2,
+                                           0);
+            else if (d.q8)
                 fp8GemmBf16_128<4, H, false, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
             else if (!tail)
@@ -1414,7 +1418,9 @@ void parallelAttention(Device &d, int layer, int m) {
         exchangeBarrier(d);
         auto runO = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
-            if (d.q8)
+            if (useQ8Mma(d, m, prefill))
+                q8Project<Q, false, true>(r, r.plans->shared, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+            else if (d.q8)
                 fp8GemmBf16_128<4, Q, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
             else if (!tail)
@@ -1445,7 +1451,7 @@ void parallelAttention(Device &d, int layer, int m) {
     endPair(d, l.o, d.t.mid, peer.t.x, d.t.proj, m);
 }
 
-void parallelFfn(Device &d, Layer &l, int m) {
+void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
     if (d.w8a8)
         return int8Ffn(d, l, m);
     auto &peer = *d.peer;
@@ -1454,7 +1460,10 @@ void parallelFfn(Device &d, Layer &l, int m) {
         const bool tail = (m & 127) != 0;
         auto runGu = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((F / 2) / 64);
-            if (d.q8)
+            if (useQ8Mma(d, m, prefill))
+                q8Project<H, true, true>(r, r.plans->input, w, r.plans->shared, other.plans->shared, m, F, F,
+                                         startCol);
+            else if (d.q8)
                 fp8GateUp128<4, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.plans->shared, other.plans->shared, m, startCol);
             else if (!tail)
@@ -1471,7 +1480,9 @@ void parallelFfn(Device &d, Layer &l, int m) {
         exchangeBarrier(d);
         auto runDown = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
-            if (d.q8)
+            if (useQ8Mma(d, m, prefill))
+                q8Project<F, false, true, true>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+            else if (d.q8)
                 fp8GemmBf16_128<2, F, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
             else if (!tail)

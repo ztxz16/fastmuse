@@ -170,7 +170,7 @@ void target(Device &d, int m, int outputs) {
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)
-            parallelAttention(d, i, m);
+            parallelAttention(d, i, m, m > outputs);
         else
 #endif
         {
@@ -181,7 +181,7 @@ void target(Device &d, int m, int outputs) {
         finish(l.post, l.ff);
 #ifdef FASTMUSE_SM75
         if (d.sent)
-            parallelFfn(d, l, m);
+            parallelFfn(d, l, m, m > outputs);
         else
 #endif
         {

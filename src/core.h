@@ -174,8 +174,8 @@ void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaSt
 void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
-void parallelAttention(Device &, int, int);
-void parallelFfn(Device &, Layer &, int);
+void parallelAttention(Device &, int, int, bool prefill);
+void parallelFfn(Device &, Layer &, int, bool prefill);
 void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
 B *peerResidualBuffer(Device &, int m);
 void *rankInput(Device &);
