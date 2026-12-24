@@ -15,6 +15,9 @@ struct Engine::Impl {
     struct Host {
         Row *rows = nullptr;
         Result *results = nullptr;
+#ifdef FASTMUSE_SM75
+        Result *choices = nullptr;
+#endif
         int *indices = nullptr;
         B *logits = nullptr;
     } host;
@@ -31,8 +34,24 @@ struct Engine::Impl {
     }
     // Keep the general full-vocabulary path for untruncated sampling,
     // explicit logits requests and unsupported backends.
-    void fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
+    bool fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
         bool random = stochastic(batch, sampling);
+#ifdef FASTMUSE_SM75
+        bool compact = random && !logits;
+        if (compact) {
+            for (int i = 0; i < batch; ++i) {
+                auto *s = sampling[i];
+                if (s && s->temperature > 0 && (s->topK <= 0 || s->topK > SampleTop))
+                    compact = false;
+            }
+            if (compact) {
+                shortlist(d, rows);
+                GPU(cudaMemcpyAsync(host.choices, d.t.choices, size_t(rows) * SampleTop * sizeof(Result),
+                                    cudaMemcpyDeviceToHost, d.stream));
+                return true;
+            }
+        }
+#endif
         if (random || logits) {
 #ifdef FASTMUSE_SM75
             if (d.sent)
@@ -41,12 +60,24 @@ struct Engine::Impl {
             GPU(cudaMemcpyAsync(host.logits, d.t.scores, size_t(rows) * Vocab * sizeof(B),
                                 cudaMemcpyDeviceToHost, d.stream));
         }
+        return false;
     }
-    Result select(Sampling *s, int index) {
+    Result select(Sampling *s, int index, bool compact = false) {
         if (!s || s->temperature <= 0.f)
             return host.results[index];
         require(s->state != 0 && s->topP > 0 && s->topP <= 1 && std::isfinite(s->temperature),
                 "Invalid sampler");
+#ifdef FASTMUSE_SM75
+        if (compact) {
+            auto *choices = host.choices + index * SampleTop;
+            std::copy_n(choices, s->topK, work);
+            int id = sample(*s, work, s->topK);
+            for (int j = 0; j < s->topK; ++j)
+                if (choices[j].token == id)
+                    return choices[j];
+            require(false, "Invalid top-k result");
+        }
+#endif
         for (int j = 0; j < Vocab; j++)
             work[j] = {j, softcap(float(host.logits[size_t(index) * Vocab + j]))};
         int id = sample(*s, work, Vocab);
@@ -146,7 +177,9 @@ struct Engine::Impl {
         a.blasSpace = space.take<char>(BlasBytes);
 #ifdef FASTMUSE_SM75
         if (!c.cpu) {
+            a.choices = space.take<Result>(outputs * SampleTop);
             a.softcapTable = space.take<float>(65536);
+            a.cappedOrder = space.take<uint16_t>(65536);
             planTuring(d, space, m, d.peer != nullptr, d.sent != nullptr, false);
         }
 #endif
@@ -196,10 +229,18 @@ struct Engine::Impl {
                 peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
                 peer.t.row = peerSpace.take<Row>(m);
                 peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
+                peer.t.softcapTable = peerSpace.take<float>(65536);
+                peer.t.cappedOrder = peerSpace.take<uint16_t>(65536);
                 for (int i = 0; i < L; ++i) {
                     auto &l = peer.model.layer[i];
                     l.cap = localLayer(i) ? layout.localKv : config.context;
                     l.cache = peerSpace.take<B>(size_t(config.batch) * l.cap * KV);
+                }
+                if (config.draft) {
+                    peer.draft.capacity = layout.draftKv;
+                    for (auto &l : peer.draft.layers)
+                        l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
+                    peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
                 }
             }
 #else
@@ -241,7 +282,11 @@ struct Engine::Impl {
         require(c.media >= 0 && c.media <= MaxContext && !(c.cpu && c.media),
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
+#ifdef FASTMUSE_SM75
+        require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
+#else
         require(!c.draft || (!c.cpu && c.peer < 0), "DFlash2 requires a single GPU");
+#endif
         config = c;
         layout = Layout(c);
         d.batch = c.batch;
@@ -279,6 +324,7 @@ struct Engine::Impl {
 #endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
 #ifdef FASTMUSE_SM75
+        GPU(cudaMallocHost((void **)&host.choices, sizeof(Result) * SampleTop * layout.outputs));
         std::vector<float> caps(65536);
         for (unsigned i = 0; i < caps.size(); i++) {
             uint32_t bits = i << 16;
@@ -286,8 +332,32 @@ struct Engine::Impl {
             memcpy(&value, &bits, sizeof(value));
             caps[i] = softcap(value);
         }
+        // Enumerate non-NaN BF16 values from -inf to +inf. Assign the
+        // same key to ties *after* the CPU's tanh. Key zero is padding.
+        std::vector<uint16_t> order(65536);
+        float prev = -INFINITY;
+        unsigned key = 0;
+        for (int i = 0x7f; i <= 0xff80; ++i) {
+            unsigned bits = i < 0x8000 ? i ^ 0xffff : i ^ 0x8000;
+            require(caps[bits] >= prev, "Non-monotone softcap");
+            if (caps[bits] > prev)
+                ++key;
+            order[bits] = key;
+            prev = caps[bits];
+        }
+        GPU(cudaMemcpyAsync(d.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
+                            cudaMemcpyHostToDevice, d.stream));
         GPU(cudaMemcpyAsync(d.t.softcapTable, caps.data(), caps.size() * sizeof(float), cudaMemcpyHostToDevice,
                             d.stream));
+        if (d.sent) {
+            GPU(cudaSetDevice(peer.device));
+            GPU(cudaMemcpyAsync(peer.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, peer.stream));
+            GPU(cudaMemcpyAsync(peer.t.softcapTable, caps.data(), caps.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, peer.stream));
+            GPU(cudaStreamSynchronize(peer.stream));
+            GPU(cudaSetDevice(d.device));
+        }
         GPU(cudaStreamSynchronize(d.stream));
 #endif
         GPU(cudaMallocHost((void **)&host.rows, sizeof(Row) * std::max(c.chunk, layout.outputs)));
@@ -327,6 +397,10 @@ struct Engine::Impl {
             cudaFreeHost(host.rows);
         if (host.indices)
             cudaFreeHost(host.indices);
+#ifdef FASTMUSE_SM75
+        if (host.choices)
+            cudaFreeHost(host.choices);
+#endif
         if (host.results)
             cudaFreeHost(host.results);
         if (host.logits)
@@ -384,6 +458,7 @@ void Engine::warm() {
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
 #ifdef FASTMUSE_SM75
+    shortlist(s.d, s.layout.outputs);
     if (s.d.sent)
         gatherScoresTuring(s.d, 1);
 #endif
@@ -454,11 +529,11 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
                             stream));
-    s.fetchScores(count, count, sampling, logits != nullptr);
+    bool compact = s.fetchScores(count, count, sampling, logits != nullptr);
     GPU(cudaStreamSynchronize(stream));
     if (sampling)
         for (int i = 0; i < count; i++)
-            s.host.results[i] = s.select(sampling[i], i);
+            s.host.results[i] = s.select(sampling[i], i, compact);
     if (logits)
         for (int i = 0; i < count * Vocab; i++)
             logits[i] = softcap(float(s.host.logits[i]));
@@ -496,7 +571,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         GPU(cudaGraphLaunch(s.verify[batch], stream));
     else
         s.draft(batch);
-    s.fetchScores(batch, m, sampling);
+    bool compact = s.fetchScores(batch, m, sampling);
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
     GPU(cudaStreamSynchronize(stream));
@@ -508,7 +583,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
             // A deterministic proposal has unit mass at its candidate.
             // Drawing from p accepts it with probability p(candidate). On
             // mismatch the same draw is distributed as the exact residual.
-            int token = s.select(sampling ? sampling[i] : nullptr, idx).token;
+            int token = s.select(sampling ? sampling[i] : nullptr, idx, compact).token;
             o.ids[o.count++] = token;
             if (j + 1 == width || s.host.rows[idx + 1].id != token)
                 break;

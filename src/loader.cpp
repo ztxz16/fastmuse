@@ -79,7 +79,7 @@ struct Import {
         }
     }
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool fp8 = false, bool expand = false,
-             bool bias = false, void *other = nullptr, size_t split = 0) {
+             bool bias = false, void *other = nullptr, size_t split = 0, bool peerFirst = false) {
         auto it = entries.find(name);
         size_t size = fp8 ? 1 : 2;
         for (int d : shape)
@@ -97,7 +97,7 @@ struct Import {
             size_t run = std::min(chunk, (rank ? e.size : boundary) - off);
             char *dst =
                 static_cast<char *>(rank ? other : ptr) + (expand ? 2 : 1) * (rank ? off - boundary : off);
-            jobs.push_back({e.file->fd, e.offset + off, run, dst, expand, bias, rank});
+            jobs.push_back({e.file->fd, e.offset + off, run, dst, expand, bias, rank != peerFirst});
             off += run;
         }
     }
@@ -150,9 +150,16 @@ struct Import {
         return left;
     }
 #endif
-    void plan(Model &m, bool direct) {
+    void plan(Model &m, bool direct, bool hasDraft) {
         const std::string root = "model.language_model.";
-        m.embed = bf(root + "embed_tokens.weight", Vocab, H);
+        // Store the embedding on the other GPU when the main GPU also owns the draft.
+        if (direct && hasDraft) {
+            m.embed = peer->take<B>(size_t(Vocab) * H);
+            if (m.embed)
+                add(root + "embed_tokens.weight", {Vocab, H}, m.embed, false, false, false, m.embed, 0);
+        } else {
+            m.embed = bf(root + "embed_tokens.weight", Vocab, H);
+        }
 #ifdef FASTMUSE_SM75
         if (direct)
             m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
@@ -220,13 +227,20 @@ struct Import {
             }
         }
     }
-    void draftWeights(Draft &d) {
+    void draftWeights(Draft &d, bool direct) {
         auto vec = [&](const std::string &name, int n = H) {
             auto *v = arena.take<B>(n);
             add(name + ".weight", {n}, v);
             return v;
         };
-        d.fc = bf("fc.weight", H, DraftLayers * H);
+        auto projection = [&](const std::string &key, int n, int k, B *&other) {
+#ifdef FASTMUSE_SM75
+            if (direct)
+                return shard(key, n, k, other);
+#endif
+            return bf(key, n, k);
+        };
+        d.fc = projection("fc.weight", H, DraftLayers * H, d.otherFc);
         d.hiddenNorm = vec("hidden_norm");
         d.norm = vec("norm");
         d.selector = bf("candidate_selector.hidden_projection.weight", Rank, H);
@@ -239,18 +253,46 @@ struct Import {
             l.post = vec(p + "post_attention_layernorm");
             for (int j = 0; j < 2; j++) {
                 auto key = p + (j ? "mlp_conv." : "attention_conv.");
-                l.kernel[j] = bf(key + "kernel_projection.weight", Dynamic, H);
+                l.kernel[j] = projection(key + "kernel_projection.weight", Dynamic, H, l.otherKernel[j]);
                 l.base[j] = arena.take<B>(4 * H);
                 add(key + "base_kernel", {2, 2, H}, l.base[j]);
             }
-            l.qkv = arena.take<B>(DraftQKV * H);
             auto att = p + "self_attn.";
-            add(att + "q_proj.weight", {Q, H}, l.qkv);
-            add(att + "k_proj.weight", {DraftKV, H}, l.qkv ? l.qkv + Q * H : nullptr);
-            add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.qkv + (Q + DraftKV) * H : nullptr);
+#ifdef FASTMUSE_SM75
+            if (direct) {
+                l.qkv = arena.take<B>(size_t(DraftQKV / 2) * H);
+                l.otherQkv = peer->take<B>(size_t(DraftQKV / 2) * H);
+                add(att + "q_proj.weight", {Q, H}, l.qkv, false, false, false, l.otherQkv,
+                    size_t(Q / 2) * H * sizeof(B));
+                add(att + "k_proj.weight", {DraftKV, H}, l.qkv ? l.kv() : nullptr, false, false, false,
+                    l.otherQkv ? l.otherKv() : nullptr, size_t(DraftKV / 2) * H * sizeof(B));
+                add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.kv() + size_t(DraftKV / 2) * H : nullptr,
+                    false, false, false, l.otherQkv ? l.otherKv() + size_t(DraftKV / 2) * H : nullptr,
+                    size_t(DraftKV / 2) * H * sizeof(B));
+            } else
+#endif
+            {
+                l.qkv = arena.take<B>(size_t(DraftQKV) * H);
+                add(att + "q_proj.weight", {Q, H}, l.qkv);
+                add(att + "k_proj.weight", {DraftKV, H}, l.qkv ? l.kv() : nullptr);
+                add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.kv() + size_t(DraftKV) * H : nullptr);
+            }
             l.qnorm = vec(att + "q_norm", D);
             l.knorm = vec(att + "k_norm", D);
-            l.o = bf(att + "o_proj.weight", H, Q);
+            l.o = projection(att + "o_proj.weight", H, Q, l.otherO);
+#ifdef FASTMUSE_SM75
+            if (direct) {
+                l.gateup = arena.take<B>(size_t(F) * H);
+                l.otherGate = peer->take<B>(size_t(F) * H);
+                add(p + "mlp.gate_proj.weight", {F, H}, l.gateup, false, false, false, l.otherGate,
+                    size_t(F / 2) * H * sizeof(B));
+                add(p + "mlp.up_proj.weight", {F, H}, l.gateup ? l.gateup + size_t(F / 2) * H : nullptr, false,
+                    false, false, l.otherGate ? l.otherGate + size_t(F / 2) * H : nullptr,
+                    size_t(F / 2) * H * sizeof(B));
+                l.down = shard(p + "mlp.down_proj.weight", H, F, l.otherDown);
+                continue;
+            }
+#endif
             l.gateup = arena.take<B>(2 * F * H);
             add(p + "mlp.gate_proj.weight", {F, H}, l.gateup);
             add(p + "mlp.up_proj.weight", {F, H}, l.gateup ? l.gateup + F * H : nullptr);
@@ -343,11 +385,11 @@ void load(const Config &c, Device &d, Allocation &arena, Allocation &other) {
     if (c.draft)
         loader.open(draft, std::string(c.draft) + "/model.safetensors");
     auto plan = [&] {
-        loader.plan(d.model, d.sent != nullptr);
+        loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
         if (c.media)
             loader.visionWeights(d.vision);
         if (c.draft)
-            loader.draftWeights(d.draft);
+            loader.draftWeights(d.draft, d.sent != nullptr);
     };
     plan();
     arena.reserve();

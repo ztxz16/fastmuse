@@ -9,7 +9,7 @@ using namespace fastmuse;
 
 namespace {
 constexpr int turns = 12, batch = 2;
-size_t run(Config config, float *logits) {
+size_t run(Config config, float *logits, Step *steps) {
     Engine engine(config);
     engine.warm();
     std::vector<Row> rows(config.chunk);
@@ -41,6 +41,25 @@ size_t run(Config config, float *logits) {
         // The score returned for a sampled token must belong to that token.
         auto *scores = logits + turn * Vocab * batch;
         bool sample = turn == turns - 1;
+        // A compact, distributed top-k must select the same token and score
+        // as gathering all logits, including in a mixed greedy/random batch.
+        if (config.peer >= 0 && turn == turns - 2) {
+            Sampling trial{1.f, .95f, 20, 103}, reference = trial;
+            Sampling *active[] = {&trial, nullptr};
+            auto compact = engine.forward(rows.data(), batch, batch, nullptr, active);
+            Result saved[batch];
+            std::copy_n(compact, batch, saved);
+            active[0] = &reference;
+            auto full = engine.forward(rows.data(), batch, batch, scores, active);
+            for (int b = 0; b < batch; ++b) {
+                if (full[b].token != saved[b].token || full[b].score != saved[b].score ||
+                    reference.state != trial.state) {
+                    unseal();
+                    std::fprintf(stderr, "Sampling mismatch at slot %d\n", b);
+                    return 0;
+                }
+            }
+        }
         auto y = engine.forward(rows.data(), batch, batch, scores, sample ? samplers : nullptr);
         for (int b = 0; b < batch; b++) {
             id[b] = y[b].token;
@@ -51,16 +70,38 @@ size_t run(Config config, float *logits) {
             }
         }
     }
+    if (config.draft) {
+        // Verify a graph with two slots, one reused after a ring wrap.
+        for (int b = 0; b < batch; ++b)
+            rows[b] = {id[b], b, pos[b]};
+        int width = engine.step(rows.data(), batch, steps, samplers);
+        for (int b = 0; b < batch; ++b) {
+            const auto &step = steps[b];
+            if (width != config.lookahead + 1 || step.count < 1 || step.count > width ||
+                !std::all_of(step.ids, step.ids + step.count, [](int i) { return unsigned(i) < Vocab; })) {
+                unseal();
+                std::fprintf(stderr, "Invalid draft verification result\n");
+                return 0;
+            }
+        }
+    }
     unseal();
     return engine.bytes();
 }
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 2)
+    if (argc != 2 &&
+        !((argc == 4 || argc == 5) && !std::strcmp(argv[2], "--tp") && !std::strcmp(argv[3], "1"))) {
+        std::fprintf(stderr, "usage: test_runtime MODEL [--tp 1 [DRAFT]]\n");
         return 2;
+    }
     Config c;
     c.model = argv[1];
+    if (argc >= 4)
+        c.peer = 1;
+    if (argc == 5)
+        c.draft = argv[4];
     c.batch = batch;
     c.chunk = 256;
     c.context = 8192;
@@ -74,11 +115,18 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::vector<float> ring(turns * Vocab * batch), full(ring.size());
-    size_t small = run(c, ring.data());
+    Step a[batch]{}, b[batch]{};
+    size_t small = run(c, ring.data(), a);
     c.window = false;
-    size_t large = run(c, full.data());
+    size_t large = run(c, full.data(), b);
     if (!small || small >= large)
         return 1;
+    for (int i = 0; i < batch; i++) {
+        if (a[i].count != b[i].count || !std::equal(a[i].ids, a[i].ids + a[i].count, b[i].ids)) {
+            std::fprintf(stderr, "Draft verification mismatch at slot %d\n", i);
+            return 1;
+        }
+    }
     for (size_t i = 0; i < ring.size(); i++) {
         if (!std::isfinite(full[i]) || std::memcmp(&ring[i], &full[i], sizeof(float))) {
             std::fprintf(stderr, "Logit mismatch at %zu, %g vs %g\n", i, ring[i], full[i]);

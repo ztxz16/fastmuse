@@ -47,10 +47,16 @@ struct Layer {
     int cap;
 };
 struct DraftLayer {
+    B *otherGate = nullptr, *otherDown = nullptr;
+    B *otherKernel[2]{}, *otherQkv = nullptr, *otherO = nullptr;
+    // Head-sharded TP puts half of Q, K, and V on each rank.
+    B *kv() const { return qkv + (otherQkv ? Q / 2 : Q) * H; }
+    B *otherKv() const { return otherQkv + (Q / 2) * H; }
     B *pre, *post, *kernel[2], *base[2], *qkv, *qnorm, *knorm, *o, *gateup, *down, *cache;
 };
 struct Draft {
     DraftLayer layers[DraftLayers]{};
+    B *otherFc = nullptr;
     B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
     B *features, *dynamic, *projection;
     int capacity = 0;
@@ -72,13 +78,16 @@ struct Model {
     B *embed = nullptr, *head = nullptr, *otherHead = nullptr;
     float *norm = nullptr;
 };
+constexpr int SampleTop = 32;
 struct Workspace {
     B *hidden, *x, *packed, *q, *proj, *attention, *gateup, *mid, *selected, *scores;
     float *partial, *scales;
     uint8_t *quant;
     Result *results;
 #ifdef FASTMUSE_SM75
+    Result *choices;
     float *softcapTable;
+    uint16_t *cappedOrder;
 #endif
     Row *row;
     int *indices;
@@ -148,6 +157,7 @@ void createPlans(Device &);
 // Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 void packTuring(Device &);
+void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
 void parallelAttention(Device &, int, int);
@@ -157,18 +167,28 @@ B *peerResidualBuffer(Device &, int m);
 void *rankInputHalf(Device &);
 void initAttentionTuring();
 float *stagePeerFloats(Device &, int m, const float *src, int count);
+void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
 void copyRowsToPeer(Device &, int m);
+void runDraftFcPrefill(Device &, int m);
+void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m);
 void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
 void projectTuring(Device &, Matrix, B *, B *, int);
 B *peerNormBuffer(Device &);
 void forkPeer(Device &);
 void joinPeer(Device &);
+void barrierPeer(Device &);
 void linearBf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride = 0, B *mirror = nullptr);
+void gateUpBf(Device &, B *x, B *w, B *y, B *mirror, int m);
 void gatherScoresTuring(Device &, int rows);
 #endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);
 void dense(Device &, B *x, B *w, B *y, int rows, int n, int k);
+#ifndef FASTMUSE_SM75
+inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, bool = false) {
+    dense(d, x, w, y, m, n, k);
+}
+#endif
 void attend(Device &, Layer &, int rows, bool local);
 void encodeFrame(Device &, int, int, int, int);
 void appendDraft(Device &, int);

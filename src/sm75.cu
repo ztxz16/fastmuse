@@ -506,6 +506,183 @@ __global__ __launch_bounds__(256, 2) void fp8GemmBf16_128(const __half *__restri
     }
 }
 
+__device__ __forceinline__ unsigned bf16PairToHalf(unsigned pair) {
+    auto v = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pair)));
+    return *reinterpret_cast<const unsigned *>(&v);
+}
+__device__ __forceinline__ uint4 bf16x8ToHalf(uint4 v) {
+    return make_uint4(bf16PairToHalf(v.x), bf16PairToHalf(v.y), bf16PairToHalf(v.z), bf16PairToHalf(v.w));
+}
+
+template <int GroupM, int K_CONST, bool DualWrite, bool TailM>
+__global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__ A, const B *__restrict__ W,
+                                                           B *__restrict__ outLocal, B *__restrict__ outRemote,
+                                                           int M, int N, int dstStride, int startCol) {
+    constexpr int BM = 128, BN = 128, K = K_CONST, K64 = K / 64;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+
+    extern __shared__ char dynRaw[];
+    struct MainS {
+        uint4 sA[2][128][4];
+        uint4 sB[2][128][4];
+    };
+    auto &main = *reinterpret_cast<MainS *>(dynRaw);
+    auto *epi = reinterpret_cast<B(*)[136]>(dynRaw);
+
+    float acc[4][4][4] = {};
+
+    const B *pA0, *pA1, *pW0;
+    {
+        int bm, bn;
+        fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
+        int mBase = bm * BM, nBase = bn * BN;
+        if constexpr (TailM) {
+            int r0 = min(mBase + (tid >> 2), M - 1);
+            int r1 = min(mBase + (tid >> 2) + 64, M - 1);
+            pA0 = A + size_t(r0) * K + (tid & 3) * 8;
+            pA1 = A + size_t(r1) * K + (tid & 3) * 8;
+        } else {
+            pA0 = A + size_t(mBase + (tid >> 2)) * K + (tid & 3) * 8;
+            pA1 = pA0 + size_t(64) * K;
+        }
+        int wGrp = tid >> 6;
+        int wKChunk = (tid >> 4) & 3;
+        int wSub = tid & 15;
+        int wRow0 = nBase + wGrp * 16 + wSub;
+        pW0 = W + size_t(wRow0 & ~15) * K + size_t(wKChunk * 16 + wSub) * 8;
+    }
+
+    const int wRowLocal0 = ((tid >> 6) << 4) + (tid & 15);
+    const int wKCol = (tid >> 4) & 3;
+    const uint32_t stsA0 =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&main.sA[0][tid >> 2][fp8Swiz4(tid >> 2, tid & 3)]));
+    const uint32_t stsB0 =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&main.sB[0][wRowLocal0][fp8Swiz4(wRowLocal0, wKCol)]));
+    const uint32_t baseLdA = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sA[0][wm * 64 + lane][fp8Swiz4(wm * 64 + lane, 0)]));
+    const uint32_t baseLdB = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&main.sB[0][wn * 32 + lane][fp8Swiz4(wn * 32 + lane, 0)]));
+
+    {
+        uint4 rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
+        uint4 rW0 = __ldg(reinterpret_cast<const uint4 *>(pW0));
+        fp8StU4(stsA0, bf16x8ToHalf(rA0));
+        fp8StU4(stsB0, bf16x8ToHalf(rW0));
+        uint4 rA1 = __ldg(reinterpret_cast<const uint4 *>(TailM ? pA1 : (pA0 + size_t(64) * K)));
+        uint4 rW1 = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(64) * K));
+        fp8StU4(stsA0 + 4096u, bf16x8ToHalf(rA1));
+        fp8StU4(stsB0 + 4096u, bf16x8ToHalf(rW1));
+    }
+    __syncthreads();
+
+    uint32_t a0[4], a1[4], bFrag[2][4];
+    fp8LdM4(a0, baseLdA);
+    fp8LdM4(a1, baseLdA + 2048u);
+    fp8LdM4(bFrag[0], baseLdB);
+
+    auto runSub = [&](auto stTag, int nextAOff, int nextWOff, bool doNext) {
+        constexpr int st = decltype(stTag)::value;
+        constexpr uint32_t stOff = st ? 8192u : 0u;
+        constexpr uint32_t nst = (st ^ 1) ? 8192u : 0u;
+        uint4 rA, rW;
+        if (doNext) {
+            rA = __ldg(reinterpret_cast<const uint4 *>(pA0 + nextAOff));
+            rW = __ldg(reinterpret_cast<const uint4 *>(pW0 + nextWOff));
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int cur = ks & 1, nxt = cur ^ 1;
+            if (ks < 3)
+                fp8LdM4(bFrag[nxt], (baseLdB ^ uint32_t((ks + 1) << 4)) + stOff);
+            if (ks == 1 && doNext) {
+                fp8StU4(stsA0 + nst, bf16x8ToHalf(rA));
+                rA = __ldg(reinterpret_cast<const uint4 *>((TailM ? pA1 : (pA0 + size_t(64) * K)) + nextAOff));
+            }
+            if (ks == 2 && doNext) {
+                fp8StU4(stsB0 + nst, bf16x8ToHalf(rW));
+                rW = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(64) * K + nextWOff));
+            }
+            if (ks == 3 && doNext) {
+                fp8StU4(stsA0 + nst + 4096u, bf16x8ToHalf(rA));
+                fp8StU4(stsB0 + nst + 4096u, bf16x8ToHalf(rW));
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(acc[mi][nIdx], a0[mi * 2], a0[mi * 2 + 1], bFrag[cur][nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(a0, (baseLdA ^ uint32_t((ks + 1) << 4)) + stOff);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nIdx = (mi & 1) ? (3 - ni) : ni;
+                    fp8Mma1688(acc[mi + 2][nIdx], a1[mi * 2], a1[mi * 2 + 1], bFrag[cur][nIdx]);
+                }
+            }
+            if (ks < 3)
+                fp8LdM4(a1, (baseLdA ^ uint32_t((ks + 1) << 4)) + stOff + 2048u);
+        }
+        if (doNext) {
+            __syncthreads();
+            fp8LdM4(a0, baseLdA + nst);
+            fp8LdM4(a1, baseLdA + nst + 2048u);
+            fp8LdM4(bFrag[0], baseLdB + nst);
+        }
+    };
+
+#pragma unroll 1
+    for (int k64 = 0; k64 < K64; ++k64) {
+        runSub(Fp8StageTag<0>{}, 32, 512, true);
+        runSub(Fp8StageTag<1>{}, 64, 1024, k64 + 1 < K64);
+        pA0 += 64;
+        if constexpr (TailM)
+            pA1 += 64;
+        pW0 += 1024;
+    }
+
+    int bm, bn;
+    fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
+    int mBase = bm * BM, nBase = bn * BN;
+    const int g = lane >> 2, t = lane & 3;
+    const int eCol = tid & 15, eRowBase = tid >> 4;
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        __syncthreads();
+        if (wm == pass) {
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int r0 = mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int c = wn * 32 + ni * 8 + 2 * t;
+                    *reinterpret_cast<__nv_bfloat162 *>(&epi[r0][c]) =
+                        __floats2bfloat162_rn(acc[mi][ni][0], acc[mi][ni][1]);
+                    *reinterpret_cast<__nv_bfloat162 *>(&epi[r1][c]) =
+                        __floats2bfloat162_rn(acc[mi][ni][2], acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int r = eRowBase + i * 16;
+            if (!TailM || mBase + pass * 64 + r < M) {
+                uint4 v = *reinterpret_cast<const uint4 *>(&epi[r][eCol * 8]);
+                size_t outOff = size_t(mBase + pass * 64 + r) * dstStride + startCol + nBase + eCol * 8;
+                *reinterpret_cast<uint4 *>(outLocal + outOff) = v;
+                if constexpr (DualWrite)
+                    *reinterpret_cast<uint4 *>(outRemote + outOff) = v;
+            }
+        }
+    }
+}
+
 void initFp8DirectTuring() {
     auto cfg = [](const void *fn) {
         GPU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 32768));
@@ -519,6 +696,10 @@ void initFp8DirectTuring() {
     cfg((const void *)fp8GemmBf16_128<4, Q, true, true>);
     cfg((const void *)fp8GemmBf16_128<2, F, true, false>);
     cfg((const void *)fp8GemmBf16_128<2, F, true, true>);
+    cfg((const void *)bf16GemmBf16_128<2, H * DraftLayers, true, false>);
+    cfg((const void *)bf16GemmBf16_128<2, H * DraftLayers, true, true>);
+    cfg((const void *)bf16GemmBf16_128<4, H, false, false>);
+    cfg((const void *)bf16GemmBf16_128<4, H, false, true>);
 }
 
 void createPlans(Device &d) {
@@ -535,16 +716,25 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
     auto &p = *d.plans;
     if (direct) {
         // Direct GEMMs read packed weights. A single stripe suffices for the
-        // initial permutation.
+        // initial permutation. Only the primary draft selector uses cuBLAS.
         constexpr size_t stripe = size_t(PackRows) * H * DraftLayers;
         static_assert(stripe >= size_t(Rank) * H && H * DraftLayers >= F);
         p.weight = arena.take<__half>(stripe);
         // The peer also holds its residual and two FP32 norm weights here.
+        // Its small draft FC warmup may stage at most TuringSmallRows rows.
         size_t input = size_t(m) * H;
         if (secondary)
-            input = (size_t(m) * 2 + 4) * H;
+            input = std::max((size_t(m) * 2 + 4) * H, size_t(std::min(m, TuringSmallRows)) * H * DraftLayers);
         p.input = arena.take<__half>(input);
         p.shared = reinterpret_cast<__half *>(d.t.mid);
+        if (!secondary && d.draft.fc && m > TuringSmallRows) {
+            p.output = arena.take<float>(size_t(m) * Rank);
+            if (arena.ptr) {
+                GPU(cublasSetWorkspace(p.blas, d.t.blasSpace, BlasBytes));
+                for (int rows = 32; rows <= m; rows *= 2)
+                    p.prepare(d, rows, Rank, H);
+            }
+        }
         return;
     }
     const int tp = peer ? 2 : 1;
@@ -788,17 +978,21 @@ void packTuring(Device &d) {
             packWeights<B, 8>(rank, right ? d.model.otherHead : d.model.head,
                               d.model.otherHead ? Vocab / 2 : Vocab, H);
         auto &draft = d.draft;
-        if (!draft.fc || right)
+        if (!draft.fc || (right && !draft.otherFc))
             return;
-        packWeights<B, 8>(rank, draft.fc, H, H * DraftLayers);
-        packWeights<B, 8>(rank, draft.selector, Rank, H);
+        auto denseWeight = [&](B *w, B *other, int n, int k) {
+            packWeights<B, 8>(rank, right ? other : w, other ? n / 2 : n, k);
+        };
+        denseWeight(draft.fc, draft.otherFc, H, H * DraftLayers);
+        if (!right)
+            denseWeight(draft.selector, nullptr, Rank, H);
         for (auto &l : draft.layers) {
             for (int j = 0; j < 2; ++j)
-                packWeights<B, 8>(rank, l.kernel[j], Dynamic, H);
-            packWeights<B, 8>(rank, l.qkv, DraftQKV, H);
-            packWeights<B, 8>(rank, l.o, H, Q);
-            packWeights<B, 8>(rank, l.gateup, 2 * F, H);
-            packWeights<B, 8>(rank, l.down, H, F);
+                denseWeight(l.kernel[j], l.otherKernel[j], Dynamic, H);
+            denseWeight(l.qkv, l.otherQkv, DraftQKV, H);
+            denseWeight(l.o, l.otherO, H, Q);
+            denseWeight(l.gateup, l.otherGate, 2 * F, H);
+            denseWeight(l.down, l.otherDown, H, F);
         }
     };
     pack(d, false);
@@ -926,10 +1120,41 @@ float *stagePeerFloats(Device &d, int m, const float *src, int count) {
                                                            reinterpret_cast<B *>(tmp), count / 4);
     return tmp;
 }
+void copyPeerBytes(Device &r, const B *src, B *dst, int vectors) {
+    copyRows<<<(vectors + 127) / 128, 128, 0, r.stream>>>(src, dst, vectors);
+}
 void copyRowsToPeer(Device &d, int m) {
     static_assert(sizeof(Row) == 16);
     copyRows<<<(m + 127) / 128, 128, 0, d.stream>>>(reinterpret_cast<B *>(d.t.row),
                                                     reinterpret_cast<B *>(d.peer->t.row), m);
+}
+void runDraftFcPrefill(Device &d, int m) {
+    auto &peer = *d.peer;
+    auto &w = d.draft;
+    const int grid = ((m + 127) >> 7) * ((H / 2) >> 7);
+    const bool tail = (m & 127) != 0;
+    auto run = [&](Device &r, B *feat, B *weights, B *outLocal, B *outRemote, int startCol) {
+        if (!tail)
+            bf16GemmBf16_128<2, H * DraftLayers, true, false>
+                <<<grid, 256, 32768, r.stream>>>(feat, weights, outLocal, outRemote, m, H / 2, H, startCol);
+        else
+            bf16GemmBf16_128<2, H * DraftLayers, true, true>
+                <<<grid, 256, 32768, r.stream>>>(feat, weights, outLocal, outRemote, m, H / 2, H, startCol);
+    };
+    forkPeer(d);
+    run(peer, peer.draft.features, w.otherFc, peer.t.proj, d.t.proj, H / 2);
+    GPU(cudaSetDevice(d.device));
+    run(d, w.features, w.fc, d.t.proj, peer.t.proj, 0);
+    exchangeBarrier(d);
+}
+void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m) {
+    const int grid = ((m + 127) >> 7) * (DraftKV >> 7);
+    if ((m & 127) == 0)
+        bf16GemmBf16_128<4, H, false, false>
+            <<<grid, 256, 32768, r.stream>>>(x, w, y, nullptr, m, DraftKV, DraftKV, 0);
+    else
+        bf16GemmBf16_128<4, H, false, true>
+            <<<grid, 256, 32768, r.stream>>>(x, w, y, nullptr, m, DraftKV, DraftKV, 0);
 }
 void parallelAttention(Device &d, int layer, int m) {
     auto &peer = *d.peer;
@@ -1081,8 +1306,18 @@ void joinPeer(Device &d) {
     GPU(cudaSetDevice(d.device));
     GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
 }
+void barrierPeer(Device &d) {
+    exchangeBarrier(d);
+}
 void linearBf(Device &d, B *x, B *w, B *y, int m, int n, int k, int stride, B *mirror) {
     linear<false>(d, x, w, nullptr, y, m, n, k, stride, mirror);
+}
+void gateUpBf(Device &d, B *x, B *w, B *y, B *mirror, int m) {
+    if (m <= 8)
+        small<false, 1, true><<<F / 16, 128, 0, d.stream>>>(x, w, nullptr, y, m, F, H, mirror);
+    else
+        small<false, 2, true>
+            <<<dim3(F / 16, (m + 15) / 16), 128, 0, d.stream>>>(x, w, nullptr, y, m, F, H, mirror);
 }
 namespace {
 __global__ void copyScoresHalf(const B *src, B *dst, int rows) {
