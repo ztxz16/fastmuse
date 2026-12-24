@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 #include "core.h"
 #include "ggdecode.cuh"
 #include <mma.h>
@@ -336,10 +337,13 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
             if constexpr (t == Q4_K || t == Q8_0) {
 #ifndef FASTMUSE_SM75
                 if (opts.prefill && d.gg.prefill && m >= GGPrefillMin && k % 256 == 0 && !out.bias &&
-                    !out.gelu && !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k))
+                    !out.gelu && !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k)) {
+                    flrt::paths::hit(flrt::paths::Gemm);
                     return;
+                }
 #endif
                 if (m <= 32 && k % 256 == 0) {
+                    flrt::paths::hit(flrt::paths::PackedDot);
                     if (m == 1)
                         packedDot<t, 1><<<(cols + 3) / 4, 128, 0, stream>>>(w, pitch, x, out, m, cols, k);
                     else if (m <= 4)
@@ -351,7 +355,9 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
                     return;
                 }
             }
-            if (m <= 8 || t == F32 || k % 32 || (t == Q8_0 && k % 128))
+            const bool scalar = m <= 8 || t == F32 || k % 32 || (t == Q8_0 && k % 128);
+            flrt::paths::hit(scalar ? flrt::paths::GenericDot : flrt::paths::Tile);
+            if (scalar)
                 dot<t><<<dim3((cols + 3) / 4, (m + 3) / 4), 128, 0, stream>>>(w, pitch, x, out, m, cols, k);
             else
                 tile<t>

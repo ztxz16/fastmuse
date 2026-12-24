@@ -22,7 +22,7 @@ constexpr int bucket(int rows) {
     return size;
 }
 
-// The CLI, HTTP prefix cache and FastHub must agree on the amount of history
+// The CLI, HTTP prefix cache and FastLLM Hub must agree on the amount of history
 // that survives a batched append. Depth excludes the anchor. Zero disables drafting.
 struct Layout {
     int context, depth, outputs, rows, localKv, draftKv;

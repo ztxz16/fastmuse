@@ -1,14 +1,10 @@
+#include <fastllm_runtime/placement.h>
 #include "core.h"
 #include "metadata.h"
 #include "gguf.h"
 #include <algorithm>
-#include <atomic>
-#include <cerrno>
+#include <fastllm_runtime/file.h>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <thread>
 #include <map>
 
 namespace fastmuse {
@@ -19,22 +15,10 @@ struct File {
     size_t bytes = 0, header = 0;
     ~File() {
         if (fd >= 0)
-            close(fd);
+            flrt::io::closeRead(fd);
     }
 };
-bool readAt(int fd, void *dst, size_t n, size_t offset) {
-    while (n) {
-        auto got = pread(fd, dst, n, offset);
-        if (got < 0 && errno == EINTR)
-            continue;
-        if (got <= 0)
-            return false;
-        n -= got;
-        offset += got;
-        dst = static_cast<char *>(dst) + got;
-    }
-    return true;
-}
+using flrt::io::readExact;
 int validateGGUF(const gguf::Reader &r, bool draft) {
     const auto &strings = r.strings;
     const auto &numbers = r.numbers;
@@ -71,7 +55,7 @@ int validateGGUF(const gguf::Reader &r, bool draft) {
                 auto &t = r.tensor(
                     "blk." + std::to_string(i) + (q ? ".attn_q_norm.weight" : ".attn_k_norm.weight"), {D});
                 float a[D];
-                require(t.type == gguf::F32 && readAt(t.fd, a, sizeof(a), t.offset) &&
+                require(t.type == gguf::F32 && readExact(t.fd, a, sizeof(a), t.offset) &&
                             std::all_of(a, a + D, [q](float v) { return v == (q ? 3.87f : 1.f); }),
                         "Unsupported GGUF Q/K norm");
             }
@@ -121,17 +105,16 @@ struct Import {
     Import(Allocation &a, Allocation &b, Device &d, const GGFiles &f)
         : arena(a), peer(d.peer ? &b : nullptr), gg(d.gg), other(d.peer), files(f) {}
     void open(File &f, const std::string &path) {
-        f.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        struct stat st{};
-        if (f.fd < 0 || fstat(f.fd, &st))
-            throw std::runtime_error("Cannot open " + path);
-        f.bytes = st.st_size;
+        f.fd = flrt::io::openRead(path);
+        const auto size = f.fd < 0 ? -1 : flrt::io::fileBytes(f.fd);
+        if (size < 0) throw std::runtime_error("Cannot open " + path);
+        f.bytes = size;
         uint64_t length = 0;
-        require(readAt(f.fd, &length, 8, 0) && length > 0 && length <= meta::MaxBytes && length + 8 <= f.bytes,
+        require(readExact(f.fd, &length, 8, 0) && length > 0 && length <= meta::MaxBytes && length + 8 <= f.bytes,
                 "Invalid safetensors header");
         f.header = length + 8;
         std::string header(length, 0);
-        require(readAt(f.fd, header.data(), length, 8), "Truncated header");
+        require(readExact(f.fd, header.data(), length, 8), "Truncated header");
         auto data = meta::parse(header);
         for (const auto &entry : data.GetObject()) {
             auto name = meta::text(entry.name);
@@ -597,110 +580,54 @@ struct Import {
         return count * 2;
     }
     void transfer(const Config &c) {
-        std::sort(jobs.begin(), jobs.end(),
-                  [](const Job &a, const Job &b) { return a.fd != b.fd ? a.fd < b.fd : a.offset < b.offset; });
-        // Balance the PCIe links even if whole tensors were stored consecutively by rank.
-        std::vector<const Job *> queue[2];
-        for (auto &job : jobs)
-            queue[job.rank].push_back(&job);
-        std::atomic<size_t> next[2]{};
-        const bool dual = !queue[1].empty();
-        std::atomic<bool> failed{false};
         // Mapped Q8 transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
         const bool mapped = gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
                             gg.projector == GGLayout::Q8Tiles;
         const int threads = files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
-        const size_t pinnedBytes = 2 * WindowBytes * threads;
-        char *mem = nullptr;
-        if (c.cpu)
-            mem = new char[pinnedBytes];
-        else
-            GPU(cudaHostAlloc((void **)&mem, pinnedBytes,
-                              cudaHostAllocPortable | (mapped ? cudaHostAllocMapped : 0)));
-        std::vector<std::jthread> workers;
-        for (int i = 0; i < threads; i++)
-            workers.emplace_back([&, i] {
-                cudaStream_t streams[2][2]{};
-                int previous[2] = {-1, -1};
-                auto select = [&](int r) { GPU(cudaSetDevice(r ? c.peer : c.device)); };
-                for (int b = 0; !failed; b ^= 1) {
-                    int r = dual ? (i & 1) : 0;
-                    size_t idx = next[r]++;
-                    if (idx >= queue[r].size()) {
-                        if (!dual)
-                            break;
-                        r ^= 1;
-                        idx = next[r]++;
-                        if (idx >= queue[r].size())
-                            break;
-                    }
-                    auto &j = *queue[r][idx];
-                    auto *buf = mem + (2 * i + b) * WindowBytes;
-                    if (!c.cpu) {
-                        if (previous[b] >= 0) {
-                            select(previous[b]);
-                            GPU(cudaStreamSynchronize(streams[previous[b]][b]));
-                        }
-                        select(j.rank);
-                        previous[b] = j.rank;
-                        if (!streams[j.rank][b])
-                            GPU(cudaStreamCreateWithFlags(&streams[j.rank][b], cudaStreamNonBlocking));
-                    } else if (!j.expand) {
-                        if (!readAt(j.fd, j.dst, j.bytes, j.offset))
-                            failed = true;
-                        continue;
-                    }
-                    bool convert =
-                        j.cols && (j.layout == GGLayout::None || (j.layout == GGLayout::Native && j.rope));
-                    auto *input = buf + (convert ? WindowBytes / 2 : 0);
-                    if (!readAt(j.fd, input, j.bytes, j.offset)) {
-                        failed = true;
-                        break;
-                    }
-                    if (j.expand) {
-                        // Only quantization scales and RMS coefficients are expanded.
-                        for (size_t k = j.bytes / 2; k-- > 0;) {
-                            uint16_t bits;
-                            memcpy(&bits, buf + 2 * k, 2);
-                            uint32_t raw = uint32_t(bits) << 16;
-                            float v;
-                            memcpy(&v, &raw, 4);
-                            if (j.bias)
-                                v += 1.f;
-                            memcpy(buf + 4 * k, &v, 4);
-                        }
-                    }
-#ifdef FASTMUSE_SM75
-                    if (j.layout == GGLayout::Q8Tiles) {
-                        loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, streams[j.rank][b]);
-                        continue;
-                    }
-#endif
-                    size_t bytes = convert ? prepareGG(j, buf) : j.bytes * (j.expand ? 2 : 1);
-                    if (c.cpu)
-                        memcpy(j.dst, buf, bytes);
-                    else if (j.outCols)
-                        GPU(cudaMemcpy2DAsync(j.dst, j.outCols * 2, buf, j.cols * 2, j.cols * 2,
-                                              bytes / (j.cols * 2), cudaMemcpyHostToDevice,
-                                              streams[j.rank][b]));
-                    else
-                        GPU(cudaMemcpyAsync(j.dst, buf, bytes, cudaMemcpyHostToDevice, streams[j.rank][b]));
+        auto device = [&](const Job &j) {
+            if (c.cpu) return -1;
+            const int rank = j.rank ? c.peer : c.device;
+            require(rank >= 0, "Missing CUDA weight destination");
+            return rank;
+        };
+        const unsigned flags = cudaHostAllocPortable | (mapped ? cudaHostAllocMapped : 0);
+        flrt::io::loadByDevice(jobs, threads, device, [&](const Job &j, flrt::io::UploadWindows *windows) {
+            // BF16 expansion runs backwards, including in the final CPU storage.
+            const bool convert = windows && j.cols &&
+                (j.layout == GGLayout::None || (j.layout == GGLayout::Native && j.rope));
+            const auto window = windows ? windows->acquire(j.bytes) : flrt::io::UploadWindows::Window{j.dst, nullptr};
+            char *buf = window.data;
+            auto *input = buf + (convert ? WindowBytes / 2 : 0);
+            require(readExact(j.fd, input, j.bytes, j.offset), "Weight read failed");
+            if (j.expand) {
+                // Only quantization scales and RMS coefficients are expanded.
+                for (size_t k = j.bytes / 2; k-- > 0;) {
+                    uint16_t bits;
+                    memcpy(&bits, buf + 2 * k, 2);
+                    uint32_t raw = uint32_t(bits) << 16;
+                    float v;
+                    memcpy(&v, &raw, 4);
+                    if (j.bias)
+                        v += 1.f;
+                    memcpy(buf + 4 * k, &v, 4);
                 }
-                for (int r = 0; r < 2; r++)
-                    for (auto stream : streams[r])
-                        if (stream) {
-                            select(r);
-                            GPU(cudaStreamSynchronize(stream));
-                            GPU(cudaStreamDestroy(stream));
-                        }
-            });
-        workers.clear();
-        if (c.cpu)
-            delete[] mem;
-        else
-            GPU(cudaFreeHost(mem));
-        require(!failed, "Weight read failed");
+            }
+            if (c.cpu) return;
+#ifdef FASTMUSE_SM75
+            if (j.layout == GGLayout::Q8Tiles) {
+                loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
+                return;
+            }
+#endif
+            size_t bytes = convert ? prepareGG(j, buf) : j.bytes * (j.expand ? 2 : 1);
+            if (j.outCols)
+                GPU(cudaMemcpy2DAsync(j.dst, j.outCols * 2, buf, j.cols * 2, j.cols * 2,
+                                      bytes / (j.cols * 2), cudaMemcpyHostToDevice,
+                                      window.stream));
+            else
+                GPU(cudaMemcpyAsync(j.dst, buf, bytes, cudaMemcpyHostToDevice, window.stream));
+        }, flags, WindowBytes);
     }
 };
 } // namespace

@@ -1,4 +1,5 @@
 #include "fastmuse.h"
+#include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
 #include "media.h"
 #include <chrono>
@@ -25,8 +26,9 @@ void usage() {
     puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15] [--context N] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
-         "    [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
-         "[--serve PORT] [--model-name ID]");
+         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
+         "[--serve PORT] [--model-name ID]\n"
+         "fastmuse --hub-help    Show FastLLM Hub CLI options and planning commands");
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -43,7 +45,7 @@ int main(int argc, char **argv) try {
     std::string prompt = "Write a Python function for the nth Fibonacci number.\n\ndef fib(n):\n";
     const char *mediaFile = nullptr;
     bool video = false;
-    bool chat = false, printIds = false, stop = true;
+    bool pathStats = false, chat = false, printIds = false, stop = true;
     int steps = 128, port = 0;
     std::string_view modelName = "fastmuse";
     for (int i = 2; i < argc; i++) {
@@ -99,6 +101,8 @@ int main(int argc, char **argv) try {
             c.graphs = false;
         else if (flag == "--full-kv")
             c.window = false;
+        else if (flag == "--path-stats")
+            pathStats = true;
         else if (flag == "--ids")
             printIds = true;
         else
@@ -106,6 +110,8 @@ int main(int argc, char **argv) try {
     }
     auto start = Clock::now();
     Tokenizer codec(c.model);
+    if (pathStats && port) throw std::runtime_error("--path-stats requires CLI inference");
+    if (pathStats) flrt_paths_configure(flrt::paths::Verification | flrt::paths::Projection);
     if (port)
         return serve(c, codec, port, modelName);
     auto codecDone = Clock::now();
@@ -156,6 +162,7 @@ int main(int argc, char **argv) try {
         ++total;
         return counts[b] < steps && (!stop || (id != 200001 && id != 200008));
     };
+    if (pathStats) flrt_paths_begin();
     seal();
     auto begin = Clock::now();
     for (int b = 0; b < c.batch;) {
@@ -201,6 +208,7 @@ int main(int argc, char **argv) try {
     }
     auto end = Clock::now();
     unseal();
+    if (pathStats) flrt_paths_end();
     for (int i = 0; i < counts[0]; i++) {
         int id = out[i];
         if (printIds)

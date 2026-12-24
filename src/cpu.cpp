@@ -1,3 +1,4 @@
+#include <fastllm_runtime/host.h>
 #include "core.h"
 #include <algorithm>
 #include <bit>
@@ -89,6 +90,14 @@ void attention(B *x, Layer &l, B *out, const Row &r, bool local) {
 void cpuInit(int threads) {
     omp_set_dynamic(0);
     omp_set_num_threads(threads);
+    // Bind only pool workers, never the calling application thread.
+    if (flrt::host::topology().nodes.size() > 1 && threads > 1) {
+#pragma omp parallel
+        {
+            int i = omp_get_thread_num();
+            if (i) flrt::host::pinTeamWorker(i, omp_get_num_threads());
+        }
+    }
 #pragma omp parallel for
     for (int i = 0; i < 256; i++) {
         int exp = (i >> 3) & 15, frac = i & 7;

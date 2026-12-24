@@ -9,8 +9,9 @@ vendored from the FastLLM snapshot, including its SM120 scale-tile changes,
 under third_party/cutlass/LICENSE.txt.
 Model weights and tokenizer files are provided separately by the user.
 Fixed-buffer HTTP JSON routines adapted from FastNano.
-FastHub Engine v1 and Launch v1 headers from FastHub 89db65e,
-with a shared RapidJSON reader, dense-model inspection and draft limits for Muse.
+FastLLM Hub Engine v1 from FastLLM Hub c603712. Launch v1 and CLI v1 adapted from
+the FastLLM Hub working tree based on c603712, with a shared RapidJSON reader,
+dense-model inspection and draft limits for Muse.
 
 GGUF quantization block layouts, IQ codebooks and scalar reconstruction
 adapted from FastLLM 78e1317, third_party/gguf (ggml / llama.cpp).

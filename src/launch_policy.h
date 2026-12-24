@@ -9,14 +9,16 @@ struct Muse {
     static constexpr int sm = FASTMUSE_SM, depth = 7;
     static inline const std::string description =
         R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":)" + std::to_string(sm) +
-        R"(,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"protocols":["chat/completions"]})";
+        R"(,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
     static Weights inspect(const Path &dir) {
         Weights w;
         w.maxContext = fastmuse::meta::validateConfig(dir, false);
         w.scan(dir, "model.safetensors.index.json");
-        const char *draft = std::getenv("FASTHUB_DFLASH_DIR");
-        if (draft && Path(draft).is_absolute() &&
-            std::filesystem::is_regular_file(Path(draft) / "model.safetensors")) {
+        const char *draft = std::getenv("FASTLLM_HUB_FASTMUSE_DFLASH_DIR");
+        if (draft && *draft) {
+            require(Path(draft).is_absolute() &&
+                        std::filesystem::is_regular_file(Path(draft) / "model.safetensors"),
+                    "Expected an absolute Muse draft directory with model.safetensors");
             require(fastmuse::meta::validateConfig(draft, true) >= w.maxContext, "Insufficient draft context");
             w.draft = mib(std::filesystem::file_size(Path(draft) / "model.safetensors"));
             w.draftDir = draft;

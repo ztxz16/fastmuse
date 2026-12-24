@@ -183,13 +183,15 @@ bool checkPrefill() {
 #endif
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    const bool projectionOnly = argc == 2 && std::strcmp(argv[1], "--projection-only") == 0;
+    if (argc > 1 && !projectionOnly) return 2;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count)
         return 77;
     Device d{};
 #ifndef FASTMUSE_SM75
-    if (!checkPrefill())
+    if (!projectionOnly && !checkPrefill())
         return 1;
 #endif
     if (!checkEmbedding())

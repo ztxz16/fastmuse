@@ -79,6 +79,6 @@ inline Span tensorSpan(const Value &v, size_t available) {
 
 bool isW8A8(const Value &quant);
 
-// Validate the same checkpoint contract for direct loads and FastHub plans.
+// Validate the same checkpoint contract for direct loads and FastLLM Hub plans.
 int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8 = nullptr);
 } // namespace fastmuse::meta

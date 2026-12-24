@@ -50,6 +50,8 @@ class Engine {
     // Two interleaved RGB24 frames resized to a multiple of 28. The
     // projected features remain in this slot until its prompt is consumed.
     void image(int slot, int offset, const unsigned char *pair, int height, int width);
+    // Whether the latest forward or step used a whole-step CUDA graph.
+    bool lastGraphReplay() const;
     bool supportsVideo() const;
     size_t bytes() const;
     struct Impl;

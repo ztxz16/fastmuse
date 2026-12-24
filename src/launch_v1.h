@@ -1,4 +1,4 @@
-// FastHub Launch v1. Vendored from spec/launch_v1.h. No CUDA context, weight
+// FastLLM Hub Launch v1. Vendored from spec/launch_v1.h. No CUDA context, weight
 // reads or allocator changes during planning. Each engine supplies its own policy.
 #pragma once
 #include <algorithm>
@@ -267,15 +267,71 @@ inline vector<Plan> search(const Request &r, const Weights &w, Size &gpuShort, S
         valid.resize(3);
     return valid;
 }
-// --config - reads the same intent as --plan-json. Only engine code builds argv.
-// Keep owned argument strings alive until the process exits (engine uses views).
+} // namespace fhlaunch
+
+#include "launch_cli.h"
+
+namespace fhlaunch {
+inline void printPlans(const vector<Plan> &plans, Size gpu, Size host) {
+    std::cout << R"(,"gpu_short_mib":)" << gpu << R"(,"host_short_mib":)" << host << R"(,"plans":[)";
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (i)
+            std::cout << ',';
+        plans[i].print();
+    }
+    std::cout << "]}\n";
+}
+
+// Keep the mapped native arguments alive until the engine exits.
 struct Args {
     vector<string> storage;
     vector<char *> pointers;
+    template <class Engine>
+    bool apply(int &argc, char **&argv, const string &model, const string &port, const string &id,
+               const vector<Plan> &plans, size_t index) {
+        require(index < plans.size(), "requested configuration cannot fit or candidate unavailable");
+        const auto &plan = plans[index];
+        storage = {argv[0], model, Engine::port, port};
+        if (Engine::modelId)
+            storage.insert(storage.end(), {"--model-name", id});
+        storage.insert(storage.end(), plan.args.begin(), plan.args.end());
+        pointers.clear();
+        for (auto &arg : storage)
+            pointers.push_back(arg.data());
+        argc = int(pointers.size());
+        pointers.push_back(nullptr);
+        argv = pointers.data();
+        return false;
+    }
     template <class Engine> bool prepare(int &argc, char **&argv) {
         if (argc < 2)
             return false;
         string op = argv[1];
+        if (op == "--hub-help") {
+            std::cout << Engine::name << " MODEL --hub [--dry-run] [--port 8000] [--candidate 0|1|2]\n"
+                "  --profile auto|chat|agent|api|long --context 8K --concurrency 2 --devices 0\n"
+                "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16\n"
+                "  --precision auto|fp8 --prefix-cache auto|on|off --chunk N --threads N\n"
+                "  --speculative auto|off|dflash2 --draft-tokens 1..7\n"
+                "Omit options for automatic planning. DFlash2 uses FASTLLM_HUB_FASTMUSE_DFLASH_DIR.\n";
+            return true;
+        }
+        if (cli::unified(argc, argv)) {
+            cli::Options opts(argc, argv, Engine::name);
+            auto w = Engine::inspect(Path(op));
+            auto result = cli::choose<Engine>(opts, w);
+            if (opts.dry) {
+                Request request(parse(result.input));
+                std::cout << R"({"schema":1,"engine":")" << Engine::name << R"(","devices":[)" << result.ids
+                          << R"(],"gpu_mib":)" << request.budget << R"(,"host_mib":)" << request.host;
+                w.print();
+                printPlans(result.plans, result.gpuShort, result.hostShort);
+                return true;
+            }
+            cli::bindDevices(result.mask);
+            return apply<Engine>(argc, argv, op, std::to_string(opts.port), Engine::name, result.plans,
+                                 opts.candidate);
+        }
         bool launch = op == "--config";
         if (op != "--describe-json" && op != "--inspect-json" && op != "--plan-json" && !launch)
             return false;
@@ -287,13 +343,14 @@ struct Args {
                 "expected MODEL or --config - MODEL PORT MODEL_ID");
         string model = argv[launch ? 3 : 2];
         auto w = Engine::inspect(Path(model));
-        if (!launch) {
+        auto printHeader = [&] {
             std::cout << R"({"schema":1,"engine":")" << Engine::name << '"';
             w.print();
-            if (op == "--inspect-json") {
-                std::cout << "}\n";
-                return true;
-            }
+        };
+        if (op == "--inspect-json") {
+            printHeader();
+            std::cout << "}\n";
+            return true;
         }
         string line;
         require(bool(std::getline(std::cin, line)) && line.size() <= 16384, "expected launch request on stdin");
@@ -303,28 +360,11 @@ struct Args {
         Size gpu = 0, host = 0;
         auto plans = search<Engine>(request, w, gpu, host);
         if (!launch) {
-            std::cout << R"(,"gpu_short_mib":)" << gpu << R"(,"host_short_mib":)" << host << R"(,"plans":[)";
-            for (size_t i = 0; i < plans.size(); ++i) {
-                if (i)
-                    std::cout << ',';
-                plans[i].print();
-            }
-            std::cout << "]}\n";
+            printHeader();
+            printPlans(plans, gpu, host);
             return true;
         }
-        int index = integer(doc, "candidate", 0, 2);
-        require(size_t(index) < plans.size(), "requested configuration cannot fit");
-        const auto &plan = plans[index];
-        storage = {argv[0], model, Engine::port, argv[4]};
-        if (Engine::modelId)
-            storage.insert(storage.end(), {"--model-name", argv[5]});
-        storage.insert(storage.end(), plan.args.begin(), plan.args.end());
-        for (auto &arg : storage)
-            pointers.push_back(arg.data());
-        argc = int(pointers.size());
-        pointers.push_back(nullptr);
-        argv = pointers.data();
-        return false;
+        return apply<Engine>(argc, argv, model, argv[4], argv[5], plans, integer(doc, "candidate", 0, 2));
     }
 };
 } // namespace fhlaunch

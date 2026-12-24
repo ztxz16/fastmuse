@@ -1,5 +1,5 @@
 #pragma once
-// FastHub Engine API / Metrics v1. Vendored from FastHub spec/fasthub_v1.h.
+// FastLLM Hub Engine API / Metrics v1. Vendored from FastLLM Hub spec/fastllm_hub_v1.h.
 // HTTP-side only. No JSON DOM, heap buffers, GPU queries or per-token locks.
 #include <charconv>
 #include <chrono>
@@ -7,7 +7,11 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace fhv1 {
 using View = std::string_view;
@@ -53,7 +57,11 @@ class Meter {
     Totals counts;
 public:
     // Construct after any fork and warmup.
+#ifdef _WIN32
+    const I pid = ::_getpid();
+#else
     const I pid = ::getpid();
+#endif
     const I born = Timing::us(std::chrono::system_clock::now().time_since_epoch());
     Totals read() {
         std::lock_guard<std::mutex> g(lock);

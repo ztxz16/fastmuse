@@ -1,3 +1,6 @@
+#include <fastllm_runtime/paths.h>
+#include <fastllm_runtime/host.h>
+#include <fastllm_runtime/memory/budget.h>
 #include "core.h"
 #include "metadata.h"
 #include "gguf.h"
@@ -6,6 +9,13 @@
 #include <cstring>
 #include <chrono>
 namespace fastmuse {
+void *allocateCpu(size_t bytes) {
+    void *ptr = flrt::host::allocate(bytes);
+    if (ptr) flrt::host::distribute(ptr, bytes);
+    return ptr;
+}
+void releaseCpu(void *ptr, size_t bytes) { flrt::host::release(ptr, bytes); }
+
 int sample(Sampling &, Result *, int);
 using Clock = std::chrono::steady_clock;
 struct Engine::Impl {
@@ -25,7 +35,8 @@ struct Engine::Impl {
     } host;
     cudaGraphExec_t graph[MaxBatch + 1]{};
     cudaGraphExec_t verify[MaxBatch + 1]{};
-    bool ready = false;
+    flrt::paths::Recipe forwardPaths[MaxBatch + 1]{}, verifyPaths[MaxBatch + 1]{};
+    bool ready = false, replayed = false;
     Result work[Vocab];
     static bool stochastic(int n, Sampling **s) {
         if (s)
@@ -91,7 +102,7 @@ struct Engine::Impl {
         target(d, batch * w, batch * w);
     }
     // Run once eagerly so lazy CUDA initialization is complete before capture.
-    template <class Run> void warmStep(cudaGraphExec_t *exec, Run run) {
+    template <class Run> void warmStep(cudaGraphExec_t *exec, flrt::paths::Recipe *paths, Run run) {
         auto stream = d.stream;
         run();
         GPU(cudaStreamSynchronize(stream));
@@ -99,7 +110,10 @@ struct Engine::Impl {
             return;
         cudaGraph_t g = nullptr;
         GPU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        run();
+        {
+            flrt::paths::Capture capture(*paths);
+            run();
+        }
         GPU(cudaStreamEndCapture(stream, &g));
         GPU(cudaGraphInstantiate(exec, g, 0));
         GPU(cudaGraphDestroy(g));
@@ -115,7 +129,7 @@ struct Engine::Impl {
             host.indices[i] = i;
         GPU(cudaMemcpyAsync(d.draft.anchors, host.rows, n * sizeof(Row), cudaMemcpyHostToDevice, stream));
         GPU(cudaMemcpyAsync(d.t.indices, host.indices, total * sizeof(int), cudaMemcpyHostToDevice, stream));
-        warmStep(capture ? &verify[n] : nullptr, [&] { draft(n); });
+        warmStep(capture ? &verify[n] : nullptr, capture ? &verifyPaths[n] : nullptr, [&] { draft(n); });
     }
     void plan() {
         auto &c = config;
@@ -197,7 +211,11 @@ struct Engine::Impl {
     void initCpu(const GGFiles &files) {
         weights.cpu = space.cpu = true;
         cpuInit(config.threads);
+        const auto t = Clock::now();
         load(config, files, d, weights, peerWeights);
+        fprintf(stderr, "load_ms=%.2f weights_bytes=%zu host_nodes=%zu\n",
+                std::chrono::duration<double, std::milli>(Clock::now() - t).count(),
+                weights.used, flrt::host::topology().nodes.size());
         plan();
         space.reserve();
         plan();
@@ -367,7 +385,7 @@ struct Engine::Impl {
         plan();
         size_t free = 0, total = 0;
         GPU(cudaMemGetInfo(&free, &total));
-        require(space.used + (256u << 20) < free, "Insufficient GPU memory. Reduce batch, context or chunk");
+        require(flrt::memory::DeviceBudget{free, 256u << 20}.available() > space.used, "Insufficient GPU memory. Reduce batch, context or chunk");
         space.reserve();
         plan();
 #ifdef FASTMUSE_SM75
@@ -474,13 +492,16 @@ struct Engine::Impl {
             for (int i = 0; i < n; i++)
                 host.rows[i] = {200000, i / config.context, i % config.context};
         send(n, count);
-        warmStep(capture ? &graph[n] : nullptr, [&] { target(d, n, count); });
+        warmStep(capture ? &graph[n] : nullptr, capture ? &forwardPaths[n] : nullptr, [&] { target(d, n, count); });
     }
 };
 Engine::Engine(const Config &c) : p(std::make_unique<Impl>()) {
     p->init(c);
 }
 Engine::~Engine() = default;
+bool Engine::lastGraphReplay() const {
+    return p->replayed;
+}
 size_t Engine::bytes() const {
     return p->space.used + p->weights.used + p->peerSpace.used + p->peerWeights.used;
 }
@@ -581,6 +602,7 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
             s.host.indices[runs++] = i;
     }
     require(!count || count == runs, "One result is returned per slot");
+    s.replayed = n == count && s.graph[n];
     if (s.config.cpu) {
         cpuTarget(s.d, rows, n, s.host.indices, count, s.host.results, s.host.logits, logits);
         if (sampling)
@@ -590,9 +612,10 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
     }
     s.send(n, count);
     auto stream = s.d.stream;
-    if (n == count && s.graph[n])
+    if (s.replayed) {
         GPU(cudaGraphLaunch(s.graph[n], stream));
-    else
+        flrt::paths::replay(s.forwardPaths[n]);
+    } else
         target(s.d, n, count);
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
@@ -635,10 +658,13 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         s.host.indices[i] = i;
     GPU(cudaMemcpyAsync(s.d.draft.anchors, s.host.rows, batch * sizeof(Row), cudaMemcpyHostToDevice, stream));
     GPU(cudaMemcpyAsync(s.d.t.indices, s.host.indices, m * sizeof(int), cudaMemcpyHostToDevice, stream));
-    if (s.verify[batch])
+    s.replayed = s.verify[batch] != nullptr;
+    if (s.replayed) {
         GPU(cudaGraphLaunch(s.verify[batch], stream));
-    else
+        flrt::paths::replay(s.verifyPaths[batch]);
+    } else
         s.draft(batch);
+    flrt::paths::verification(m, s.replayed);
     bool compact = s.fetchScores(batch, m, sampling);
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));

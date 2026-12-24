@@ -143,18 +143,20 @@ struct Device {
     B *stage = nullptr;
     cudaEvent_t sent = nullptr, received = nullptr;
 };
+void *allocateCpu(size_t bytes);
+void releaseCpu(void *ptr, size_t bytes);
 struct Allocation {
     void *ptr = nullptr;
     bool cpu = false;
     int device = 0;
-    size_t used = 0;
+    size_t used = 0, hostBytes = 0;
     static constexpr size_t aligned(size_t bytes) { return (bytes + 255) & ~size_t(255); }
     Allocation() = default;
     ~Allocation() {
         if (!ptr)
             return;
         if (cpu)
-            free(ptr);
+            releaseCpu(ptr, hostBytes);
         else {
             int previous = 0;
             cudaGetDevice(&previous);
@@ -171,7 +173,8 @@ struct Allocation {
     }
     void reserve() {
         if (cpu) {
-            ptr = std::aligned_alloc(256, used);
+            hostBytes = used;
+            ptr = allocateCpu(hostBytes);
             if (!ptr)
                 throw std::bad_alloc();
         } else {

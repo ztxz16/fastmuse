@@ -1,5 +1,5 @@
 #include "layout.h"
-#include "fasthub_v1.h"
+#include "fastllm_hub_v1.h"
 #include "chat.h"
 #include <algorithm>
 #include <array>
@@ -185,7 +185,8 @@ struct Server {
         args.allocate(2 * MiB);
         calls.allocate(2 * MiB);
         metrics.capacity = int64_t(c.context) * c.batch;
-        metrics.active = metrics.retained = metrics.prefillRows = metrics.lastBatch = 0;
+        metrics.active = metrics.retained = 0;
+        metrics.prefillRows = metrics.batchReplays = 0;
         if (c.draft)
             metrics.accepted = metrics.proposed = 0;
     }
@@ -324,10 +325,6 @@ struct Server {
                 x.error(400);
                 return;
             }
-            if (!meter.begin(c.batch)) {
-                x.error(503);
-                return;
-            }
             x.timing.start = Clock::now();
             int *dst = incoming.data();
             dst[0] = 200000;
@@ -336,8 +333,12 @@ struct Server {
             for (int i = 0; i < x.prompt; i++)
                 features += dst[i] == 200092 || dst[i] == 200091;
             if (features != media.used || x.prompt < 2 || x.prompt + x.limit > c.context) {
-                meter.fail();
                 x.error(400);
+                return;
+            }
+            // Count only admitted requests. Invalid input has not started inference.
+            if (!meter.begin(c.batch)) {
+                x.error(503);
                 return;
             }
             x.visual = media.used > 0;
@@ -530,6 +531,8 @@ struct Server {
             if (n) {
                 int width = engine.step(anchors, n, steps, params);
                 metrics.lastBatch = n;
+                if (n > 1 && engine.lastGraphReplay())
+                    ++metrics.batchReplays;
                 for (int i = 0; i < n; i++) {
                     auto &x = *active[i];
                     auto &g = steps[i];
@@ -560,7 +563,8 @@ struct Server {
                 }
             if (m) {
                 auto *result = engine.forward(rows.data(), m, needsOutput ? n : 0, nullptr, params);
-                metrics.prefillRows += m;
+                if (engine.lastGraphReplay())
+                    metrics.prefillRows += m;
                 for (int i = 0; i < n; i++)
                     if (active[i]->offset == active[i]->prompt) {
                         active[i]->phase = Decode;

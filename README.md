@@ -4,6 +4,14 @@ FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 多种 GGUF 量化 编写�
 
 当前版本面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`，每个架构使用独立构建目录。其他架构在同一硬件上使用兼容代码测试，原有 SM75 文本后端另有两张 22 GiB RTX 2080 Ti、CUDA 12.8 的测试记录。请在目标机器构建，CPU 路径使用 `-march=native`。暂不支持 Windows。
 
+## 公共运行时与验收
+
+构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+
+`--cpu` 选用纯 CPU 推理。多节点主机的加载线程、OpenMP 工作线程和权重页自动按节点布置。单节点或策略受限时按普通 CPU 执行。没有新增 CPU/GPU 专家拆分模式。
+
+[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+
 ## 构建和运行
 
 需要 CMake 3.24+、Ninja、GCC、GNU ld、CUDA Toolkit、cuBLASLt、NVIDIA 驱动、OpenMP、PCRE2 和 RapidJSON。仓库随附 CUTLASS。安装好 CUDA 后，Ubuntu 用户可以按下面的步骤构建。
@@ -38,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --chunk 4096 --tokens 12
 CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --chunk 4096 --draft "$D" --lookahead 7 --tokens 128
 ```
 
-SM75 双向 P2P 双卡还可直接加载 [AMD Muse Glimmer 30B W8A8](https://huggingface.co/amd/Muse-Glimmer-30B-w8a8-llmcompressor) 的两个 safetensors 分片。用下列命令运行单流文本推理。关闭推测时去掉最后两个选项及其参数。W8A8 限这个双卡后端。CPU 和 FastHub 受管规划仍使用 FP8-block。
+SM75 双向 P2P 双卡还可直接加载 [AMD Muse Glimmer 30B W8A8](https://huggingface.co/amd/Muse-Glimmer-30B-w8a8-llmcompressor) 的两个 safetensors 分片。用下列命令运行单流文本推理。关闭推测时去掉最后两个选项及其参数。W8A8 限这个双卡后端。CPU 和 FastLLM Hub 受管规划仍使用 FP8-block。
 
 ```bash
 I=/data/models/Muse-Glimmer-30B-w8a8-llmcompressor
@@ -131,14 +139,28 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 推理前分配固定工作区并预热图和形状。调用 `seal()` 后，进程内受拦截的分配会导致退出码 86。拦截覆盖 glibc 常用分配、内存映射以及链接的 CUDA 分配入口。NVIDIA 驱动内部记账与独立 FFmpeg 子进程不在此保证内。CUPTI 审计独立运行。CPU 模式支持文本，构建与动态链接仍需要 CUDA 库。
 
-## C++ 和 FastHub
+## C++ 和 FastLLM Hub
 
 在父项目中使用 `add_subdirectory(fastmuse)` 并链接 `FastMuse::runtime`。公开接口见 [include/fastmuse.h](include/fastmuse.h)。创建 Engine 后先 `warm()`，由同一个调度线程调用 `forward()` 与 `step()`。同一槽位的行必须相邻且位置连续。`forward` 每路取最后一行结果，输出数量传 0 可跳过词表计算。调用者按各路的 `Step::count` 独立更新游标。返回的内部结果仅在下次推理前有效。`seal()` 作用于整个进程，所有宿主侧缓冲也要提前分配，析构前调用 `unseal()`。
 
-引擎提供 FastHub Engine v1 和 Launch v1 入口。受管启动的资源规划仅适用于默认 SM120a 单卡，草稿上限 7。SM75 请直接用 CLI 或 C++ 接口。直接调用 CLI 可以使用 TP2 和更长的草稿。FastHub 的引擎注册表和发行目录需要另行维护。
+`Engine::lastGraphReplay()` 反映最近一次 `forward` 或 `step` 是否回放了整步图。服务仅累计命中整步图的预填充行和多请求解码批次，单算子图不计入。
+
+引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重、BF16 KV 和严格内存模式，草稿上限为 7。SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2 和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
+
+在节点上设置下列绝对路径，再启动 FastLLM Hub。没有兼容的 Muse 草稿时省略 `FASTLLM_HUB_FASTMUSE_DFLASH_DIR`。引擎独立运行和受管运行都只读取 Muse 专属的草稿目录，显式配置的目录无效时会拒绝规划。统一 CLI 依赖 `nvidia-smi` 检查可用设备，`--dry-run` 只生成计划。仅使用与原生命令重名的选项时，加 `--hub` 进入规划模式。
 
 ```bash
-export FASTHUB_DFLASH_DIR="$D"
+export FASTLLM_HUB_FASTMUSE="$PWD/dist/bin/fastmuse"
+export FASTLLM_HUB_FASTMUSE_DIR="$M"
+"$FASTLLM_HUB_FASTMUSE" --hub-help
+"$FASTLLM_HUB_FASTMUSE" "$M" --context 8K --concurrency 2 --dry-run
+fastllm-hub serve muse-glimmer --context 8K --concurrency 2 --dry-run
+```
+
+以下示例使用匹配的 DFlash2 草稿，最后一条命令会实际启动本地服务。
+
+```bash
+export FASTLLM_HUB_FASTMUSE_DFLASH_DIR="$D"
 "$F" --describe-json
 "$F" --inspect-json "$M"
 request='{"schema":1,"sm":120,"gpu_mib":70500,"host_mib":65536,"profile":"chat","offload":"deny","speculative":"dflash2","context":8192,"concurrency":4,"prefix_cache":"on","draft_tokens":7}'

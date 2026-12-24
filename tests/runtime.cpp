@@ -28,6 +28,11 @@ size_t run(Config config, float *logits, Step *steps) {
             for (int j = 0; j < n; j++)
                 rows[j] = {i + j ? 500 + ((i + j) * 97 + slot * 1531) % 31000 : 200000, slot, i + j};
             auto result = engine.forward(rows.data(), n, i + n == length ? 1 : 0);
+            if (config.peer < 0 && engine.lastGraphReplay() != (config.graphs && n == 1 && i + n == length)) {
+                unseal();
+                std::fprintf(stderr, "Incorrect prefill replay marker at %d, rows=%d\n", i, n);
+                return 0;
+            }
             i += n;
             if (i == length)
                 id[slot] = result[0].token;
@@ -63,6 +68,11 @@ size_t run(Config config, float *logits, Step *steps) {
             }
         }
         auto y = engine.forward(rows.data(), batch, batch, scores, sample ? samplers : nullptr);
+        if (config.peer < 0 && engine.lastGraphReplay() != config.graphs) {
+            unseal();
+            std::fprintf(stderr, "Incorrect decode replay marker\n");
+            return 0;
+        }
         for (int b = 0; b < batch; b++) {
             id[b] = y[b].token;
             if (unsigned(id[b]) >= Vocab || (sample && y[b].score != scores[b * Vocab + id[b]])) {

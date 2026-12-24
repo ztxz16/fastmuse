@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "engine": "fastmuse",
+  "family": "muse_glimmer",
+  "models": [
+    "Muse Glimmer 30B"
+  ],
+  "windows": "unsupported",
+  "sm_key": "FASTMUSE_ARCH",
+  "targets": {
+    "75": "turing",
+    "80": "portable",
+    "86": "portable",
+    "89": "portable",
+    "90": "portable",
+    "120": "native"
+  },
+  "profiles": {
+    "turing": "FP8 input converted for SM75, W8A8 TP2, Q8 and generic GGUF",
+    "portable": "portable projection / GGUF, BF16 GEMM for long Q4_K or Q8_0 prefill",
+    "native": "FP8 block GEMM and decode, generic GGUF"
+  },
+  "features": {
+    "host": "cpu-only-fp8",
+    "hybrid": "unsupported, separate CPU inference only",
+    "kv": "BF16, no tiered KV",
+    "draft": "DFlash2 on CUDA",
+    "parallel": "CLI TP2 subject to P2P and format, single GPU Hub",
+    "loading": "in-place CPU conversion, double-buffered CUDA DMA"
+  },
+  "kernels": {
+    "attention": "groupedAttention",
+    "gguf": "packedDot"
+  },
+  "specialized": {
+    "native": {
+      "fp8": "Fp8DecodeNoSmemPrefetchKernel",
+      "draft": "draftAttention"
+    },
+    "turing": {
+      "q8": "mmq8ILi"
+    }
+  },
+  "tests": {
+    "contracts": "contracts",
+    "planning": "launch",
+    "projection": "gglinear",
+    "runtime": "runtime",
+    "memory": "guard",
+    "driver": "driver_guard",
+    "portable": "projection"
+  },
+  "required": [
+    "contracts",
+    "planning",
+    "projection"
+  ],
+  "release": [
+    "runtime",
+    "memory",
+    "driver"
+  ],
+  "smoke": [
+    "--prompt",
+    "@prompt",
+    "--tokens",
+    "16",
+    "--ids"
+  ],
+  "cpu_compare": [
+    "--cpu",
+    "--threads",
+    "32"
+  ],
+  "metrics": {
+    "load_ms": "load_ms=([0-9.]+)",
+    "decode_tps": "decode_tps=([0-9.]+)",
+    "tokens": " tokens=([0-9]+)",
+    "ttft_ms": "ttft_ms=([0-9.]+)"
+  },
+  "proof": [
+    "ready_ms=",
+    "weights_bytes="
+  ],
+  "trace": {
+    "test": "test_gglinear",
+    "args": [
+      "--projection-only"
+    ],
+    "symbols": {
+      "gguf": "packedDot"
+    }
+  },
+  "extra": {
+    "portable": [
+      "portable"
+    ]
+  }
+}
