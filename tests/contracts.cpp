@@ -1,6 +1,9 @@
 #include "layout.h"
+#include "gguf.h"
 #include "metadata.h"
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 using namespace fastmuse;
 
 namespace {
@@ -49,6 +52,79 @@ bool testMetadata() {
     return true;
 }
 
+// Exercise the file reader without downloading weights or requiring a GPU.
+bool testGGUF() {
+    namespace fs = std::filesystem;
+    char path[] = "/tmp/fastmuse-gguf-XXXXXX";
+    if (!mkdtemp(path))
+        return false;
+    struct Files {
+        fs::path dir;
+        fs::path a = dir / "tiny-00001-of-00002.gguf", b = dir / "tiny-00002-of-00002.gguf";
+        fs::path single = dir / "mixture-of-experts.gguf", draft = dir / "dflash-tiny.gguf";
+        ~Files() {
+            fs::remove(a);
+            fs::remove(b);
+            fs::remove(single);
+            fs::remove(draft);
+            fs::remove(dir);
+        }
+    } files{path};
+    auto shard = [&](int part, uint32_t type = 8, uint64_t width = 32, uint64_t offset = 0) {
+        std::ofstream out(part ? files.b : files.a, std::ios::binary);
+        auto put = [&](auto value) { out.write(reinterpret_cast<const char *>(&value), sizeof(value)); };
+        auto text = [&](std::string_view key) {
+            put(uint64_t(key.size()));
+            out << key;
+        };
+        out << "GGUF";
+        put(3u);
+        put(uint64_t(1));
+        put(uint64_t(2));
+        text("split.count");
+        put(2u);
+        put(uint16_t(2));
+        text("split.no");
+        put(2u);
+        put(uint16_t(part));
+        text(part ? "b" : "a");
+        put(2u);
+        put(width);
+        put(uint64_t(16));
+        put(type);
+        put(offset);
+        while (out && out.tellp() % 32)
+            out.put(0);
+        out << std::string(16 * 34, 'x');
+    };
+    std::ofstream(files.single).put('x');
+    std::ofstream(files.draft).put('x');
+    if (!gguf::modelFile(files.dir) || gguf::resolve(files.dir) != files.single ||
+        gguf::resolve(files.dir, "dflash") != files.draft)
+        return false;
+    shard(0);
+    shard(1);
+    if (!rejects([&] { gguf::resolve(files.dir); }))
+        return false;
+    fs::remove(files.single);
+    gguf::Reader reader(gguf::resolve(files.dir));
+    const auto &a = reader.tensor("a", {16, 32}), &b = reader.tensor("b", {16, 32});
+    if (a.fd == b.fd || a.type != gguf::Q8_0 || b.bytes != 16 * 34 || b.offset % 32 ||
+        !rejects([&] { reader.tensor("a", {32, 16}); }) || !rejects([&] { gguf::Reader wrong(files.b); }))
+        return false;
+    auto bad = [&] { return rejects([&] { gguf::Reader invalid(files.a); }); };
+    fs::resize_file(files.b, fs::file_size(files.b) - 1);
+    if (!bad())
+        return false;
+    shard(1, 8, 31);
+    if (!bad())
+        return false;
+    shard(1, 8, 32, 1);
+    if (!bad())
+        return false;
+    shard(1, 99);
+    return bad();
+}
 bool testLayout() {
     for (int context : {2, 17, 2048, 2049, 8192, MaxContext}) {
         for (int batch = 1; batch <= MaxBatch; batch++) {
@@ -81,6 +157,10 @@ bool testLayout() {
 int main() {
     if (!testMetadata()) {
         std::fprintf(stderr, "Metadata checks failed\n");
+        return 1;
+    }
+    if (!testGGUF()) {
+        std::fprintf(stderr, "GGUF checks failed\n");
         return 1;
     }
     if (!testLayout()) {

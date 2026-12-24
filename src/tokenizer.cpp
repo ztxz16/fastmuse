@@ -1,5 +1,6 @@
 #include "fastmuse.h"
 #include "metadata.h"
+#include "gguf.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -66,52 +67,84 @@ struct Tokenizer::Impl {
     }
     void load(const char *dir) {
         using meta::field;
-        auto root = meta::load(std::filesystem::path(dir) / "tokenizer.json");
-        const auto &model = field(root, "model");
-        const auto &tokens = field(model, "vocab");
-        if (meta::text(field(model, "type")) != "BPE" || !tokens.IsObject() || tokens.MemberCount() != 200000)
-            throw std::runtime_error("Expected Muse Glimmer BPE vocabulary");
         std::unordered_map<View, int> vocab;
-        vocab.reserve(tokens.MemberCount());
+        vocab.reserve(200000);
         std::fill_n(bytes, 256, -1);
-        for (const auto &entry : tokens.GetObject()) {
-            int id = meta::integer(entry.value);
-            auto key = meta::text(entry.name);
-            if (key.empty() || unsigned(id) >= 200000 || !pieces[id].empty() || !vocab.emplace(key, id).second)
+        auto add = [&](int id, View key) {
+            if (key.empty() || unsigned(id) >= Vocab || !pieces[id].empty())
                 throw std::runtime_error("Invalid vocabulary entry");
-            auto &v = pieces[id];
-            v = fromByteLevel(key);
-            if (v.size() == 1)
-                bytes[(unsigned char)v[0]] = id;
+            if (id >= 200000) {
+                pieces[id] = key;
+                if (!special.emplace(pieces[id], id).second)
+                    throw std::runtime_error("Duplicate special token");
+            } else {
+                if (!vocab.emplace(key, id).second)
+                    throw std::runtime_error("Duplicate BPE token");
+                auto &v = pieces[id];
+                v = fromByteLevel(key);
+                if (v.size() == 1)
+                    bytes[(unsigned char)v[0]] = id;
+            }
+        };
+        int rank = 0;
+        std::string joined, pattern;
+        auto merge = [&](View a, View b) {
+            joined.assign(a).append(b);
+            merges.emplace(pairId(vocab.at(a), vocab.at(b)), Merge{rank++, vocab.at(joined)});
+        };
+        if (gguf::modelFile(dir)) {
+            gguf::Reader reader(gguf::resolve(dir), true);
+            if (reader.strings.at("general.architecture") != "muse-glimmer" ||
+                reader.strings.at("tokenizer.ggml.model") != "gpt2" ||
+                reader.strings.at("tokenizer.ggml.pre") != "llama4" || reader.tokens.size() != Vocab ||
+                reader.merges.empty())
+                throw std::runtime_error("Expected Muse Glimmer GGUF BPE vocabulary");
+            for (int i = 0; i < Vocab; i++)
+                add(i, reader.tokens[i]);
+            merges.reserve(reader.merges.size());
+            for (View pair : reader.merges) {
+                auto pos = pair.find(' ');
+                if (pos == View::npos)
+                    throw std::runtime_error("Invalid GGUF merge");
+                merge(pair.substr(0, pos), pair.substr(pos + 1));
+            }
+            pattern =
+                R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+        } else {
+            auto root = meta::load(std::filesystem::path(dir) / "tokenizer.json");
+            auto &model = field(root, "model");
+            auto &tokens = field(model, "vocab");
+            if (meta::text(field(model, "type")) != "BPE" || !tokens.IsObject() ||
+                tokens.MemberCount() != 200000)
+                throw std::runtime_error("Expected Muse Glimmer BPE vocabulary");
+            for (const auto &entry : tokens.GetObject()) {
+                int id = meta::integer(entry.value);
+                if (unsigned(id) >= 200000)
+                    throw std::runtime_error("Invalid vocabulary entry");
+                add(id, meta::text(entry.name));
+            }
+            for (const auto &entry : meta::array(field(root, "added_tokens"))) {
+                int id = meta::integer(field(entry, "id"));
+                if (id < 200000)
+                    throw std::runtime_error("Invalid special token");
+                add(id, meta::text(field(entry, "content")));
+            }
+            auto pairs = meta::array(field(model, "merges"));
+            merges.reserve(pairs.Size());
+            for (const auto &entry : pairs) {
+                auto pair = meta::array(entry);
+                if (pair.Size() != 2)
+                    throw std::runtime_error("Invalid BPE merge");
+                merge(meta::text(pair[0]), meta::text(pair[1]));
+            }
+            auto split = meta::array(field(field(root, "pre_tokenizer"), "pretokenizers"));
+            if (split.Empty())
+                throw std::runtime_error("Missing Muse pre-tokenizer");
+            pattern = meta::text(field(field(split[0], "pattern"), "Regex"));
         }
         for (int id : bytes)
             if (id < 0)
                 throw std::runtime_error("Incomplete byte alphabet");
-        for (const auto &entry : meta::array(field(root, "added_tokens"))) {
-            int id = meta::integer(field(entry, "id"));
-            auto token = meta::text(field(entry, "content"));
-            if (id < 200000 || id >= Vocab || token.empty() || !pieces[id].empty())
-                throw std::runtime_error("Invalid special token");
-            pieces[id] = token;
-            if (!special.emplace(pieces[id], id).second)
-                throw std::runtime_error("Duplicate special token");
-        }
-        int rank = 0;
-        auto pairs = meta::array(field(model, "merges"));
-        merges.reserve(pairs.Size());
-        std::string joined;
-        for (const auto &entry : pairs) {
-            auto pair = meta::array(entry);
-            if (pair.Size() != 2)
-                throw std::runtime_error("Invalid BPE merge");
-            auto a = meta::text(pair[0]), b = meta::text(pair[1]);
-            joined.assign(a).append(b);
-            merges.emplace(pairId(vocab.at(a), vocab.at(b)), Merge{rank++, vocab.at(joined)});
-        }
-        auto split = meta::array(field(field(root, "pre_tokenizer"), "pretokenizers"));
-        if (split.Empty())
-            throw std::runtime_error("Missing Muse pre-tokenizer");
-        auto pattern = meta::text(field(field(split[0], "pattern"), "Regex"));
         int error = 0;
         size_t where = 0;
         regex = pcre2_compile_8((const unsigned char *)pattern.data(), pattern.size(), PCRE2_UTF | PCRE2_UCP,

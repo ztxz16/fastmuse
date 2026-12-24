@@ -46,7 +46,7 @@ foreach(call IN LISTS guarded)
 endforeach()
 target_link_options(firewall INTERFACE -Wl,-z,now)
 add_library(fastmuse_core STATIC
-    src/engine.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
+    src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
     src/cpu.cpp ${linear}
     src/attention.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
 )
@@ -77,7 +77,7 @@ if(BUILD_TESTING)
     target_link_libraries(probe PRIVATE FastMuse::runtime)
     add_executable(concurrent tests/concurrent.cpp)
     target_link_libraries(concurrent PRIVATE FastMuse::runtime)
-    add_executable(test_contracts tests/contracts.cpp src/model_config.cpp)
+    add_executable(test_contracts tests/contracts.cpp src/model_config.cpp src/gguf.cpp)
     target_include_directories(test_contracts PRIVATE src include)
     target_include_directories(test_contracts SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
     add_test(NAME contracts COMMAND test_contracts)
