@@ -1,6 +1,6 @@
 # FastMuse
 
-FastMuse 是为 Muse Glimmer 30B FP8-block 和 W8A8 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
+FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 GGUF Q8_0 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
 当前版本支持 **Linux x86-64、glibc、SM120a 和 SM75**。默认构建面向 SM120a。SM75 文本推理在两张 22 GiB RTX 2080 Ti、CUDA 12.8 上验证。请在目标机器构建，CPU 路径使用 `-march=native`。其他 GPU 架构和 Windows 没有实现。
 
@@ -47,6 +47,22 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 默认续写一段 Fibonacci 代码。`--chat` 加入关闭思考的单轮模板，`--ids` 输出首路 token ID，`--no-eos` 固定输出长度。`--batch N` 在命令行重复同一提示词，适合微基准。测试不同请求请使用 HTTP 或 `build/concurrent`。
 
+### GGUF 直接加载
+
+支持双向 P2P 的 SM75 双卡可运行 [ggml-org 的 Muse Glimmer 30B Q8_0](https://huggingface.co/ggml-org/Muse-Glimmer-30B-GGUF)。主模型内置分词器。目录里只有一套主模型时可以直接传目录。多套量化放在同一目录时，指定文件名，分片模型指定 `-00001-of-XXXXX.gguf`。混合目录里有 `config.json` 或 `tokenizer.json` 时也请显式传 GGUF 文件。
+
+```bash
+G="$HOME/models/Muse-Glimmer-30B-GGUF"
+F=./build75/fastmuse
+"$F" "$G" --tp 1 --chunk 4096 --chat --prompt '给出归并排序的时间复杂度。'
+"$F" "$G" --tp 1 --chunk 4096 --draft "$G" --lookahead 7 --tokens 256
+"$F" "$G" --tp 1 --chunk 4096 --draft "$D" --lookahead 7 --serve 8000
+```
+
+- `--draft "$G"` 选择目录中以 `dflash` 开头的 Q8_0 DFlash 文件。这份助理模型没有 DFlash2 的动态卷积和候选选择器。使用上文的 `--draft "$D"` 则加载原版 BF16 DFlash2。两者共用主模型的词表和验证逻辑。
+- 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。当前下载版合并了时间维度的 patch 权重，只支持静态图片。纯文本不加载视觉权重。
+- 文件读取层支持小端 GGUF v2/v3、标准分片和 F32、F16、BF16、Q8_0 张量。当前 Muse 后端要求文本矩阵和词嵌入为 Q8_0。其他量化格式在规划阶段报错。
+
 ## 本地服务
 
 ```bash
@@ -84,7 +100,11 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 SM120a 上，残差、KV 和常规中间结果使用 BF16。小于 8 行的目标投影直接读取 BF16 激活，大矩阵按检查点的配置对每 128 个输入动态量化至 FP8。
 
-SM75 在预热前分块重排权重，每张矩阵只保留一份。FP8 与 BF16 线性层使用 FP16 乘法和 FP32 累加。W8A8 的 416 张文本投影矩阵按输出通道缩放，激活逐 token 动态对称量化，使用 INT8 乘法和 INT32 累加。预填充和解码共用权重，量化缓冲区与重排工作区复用。残差保持 BF16，目标 KV 按注意力使用的 FP16 存放。
+GGUF 加载时两卡并行读文件。每个读取线程交替使用两块 8 MiB 锁页缓冲，最多 8 个线程。GPU 从映射窗口读取 Q8_0 数据，在一次写入中完成 Q/K 行置换、张量合并和分卡布局。每组 32 个有符号字节及对应的 FP16 缩放值原样保留，词嵌入按 token 解包。加载完成即释放主机窗口，无需中间模型文件或完整的解量化权重副本。
+
+SM75 双卡 Q8_0 在一次预填充有至少 192 行时，主模型的 QKV、O、GateUp 和 Down 投影按 32 个激活值一组动态量化。INT8 Tensor Core 在组内用 INT32 点积，按各组缩放后使用 FP32 累加。SwiGLU 输出在同一个核函数内量化并写入两卡，Down 直接使用这份结果。较短分块、推测验证、解码及草稿网络保持原计算路径。激活量化会引入小幅数值偏差，不同分块可能得到不同的采样结果。
+
+SM75 对 safetensors 在预热前分块重排权重，每张矩阵只保留一份。FP8 与 BF16 线性层使用 FP16 乘法和 FP32 累加。W8A8 的 416 张文本投影矩阵按输出通道缩放，激活逐 token 动态对称量化，使用 INT8 乘法和 INT32 累加。预填充和解码共用权重，量化缓冲区与重排工作区复用。残差保持 BF16，目标 KV 按注意力使用的 FP16 存放。
 
 双向 P2P 可用时，两卡各持一半目标和草稿 KV、一半词表头，并行计算注意力和主要投影。解码和验证在满足图捕获条件时跨卡回放。超过 16 行时，主模型改用分块矩阵乘，直接读取 FP8 或 INT8 权重，在计算中合并激活及跨卡写入。单卡和无双向 P2P 的路径仍为大矩阵乘预留展开区。
 
