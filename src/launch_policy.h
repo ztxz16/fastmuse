@@ -6,9 +6,10 @@ namespace fhlaunch {
 struct Muse {
     static constexpr const char *name = "fastmuse", *method = "dflash2", *port = "--serve";
     static constexpr bool modelId = true;
-    static constexpr int sm = 120, depth = 7;
-    static constexpr const char *description =
-        R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":120,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"protocols":["chat/completions"]})";
+    static constexpr int sm = FASTMUSE_SM, depth = 7;
+    static inline const std::string description =
+        R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":)" + std::to_string(sm) +
+        R"(,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"protocols":["chat/completions"]})";
     static Weights inspect(const Path &dir) {
         Weights w;
         w.maxContext = fastmuse::meta::validateConfig(dir, false);

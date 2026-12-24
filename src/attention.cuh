@@ -1,5 +1,5 @@
 __device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, float v3) {
-#ifdef FASTMUSE_SM75
+#if defined(FASTMUSE_SM75) || __CUDA_ARCH__ < 890
     return __nv_fp8x4_e4m3(make_float4(v0, v1, v2, v3)).__x;
 #else
     uint16_t lo, hi;

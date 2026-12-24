@@ -3,7 +3,7 @@ __device__ __forceinline__ float2 GemvDecodeFp8Pair(uint32_t bytes) {
     __half2 pair = __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
     return __half22float2(__hmul2(pair, __float2half2_rn(256.f)));
 }
-// SM120 128-bit .cs prefetched BF16xFP8 GEMV for B=1, 2, 3, 4, 8 on 128-column scale blocks.
+// 128-bit .cs prefetched BF16xFP8 GEMV for B=1, 2, 3, 4, 8 on 128-column scale blocks.
 template <int B, int ROWS>
 __global__ __launch_bounds__(128, 4) void GemvBF16FP8Cs128Kernel(const __nv_bfloat16 *__restrict__ x,
                                                                  const uint8_t *__restrict__ w,
@@ -104,6 +104,48 @@ __global__ __launch_bounds__(128, 4) void GemvBF16FP8Cs128Kernel(const __nv_bflo
     }
 }
 
+// Expand two adjacent E4M3 values to half at 1/256 of their value, including
+// subnormals. Restore the combined exponent bias once per 128-wide dot product.
+constexpr float ScaleCorrection = FASTMUSE_SM < 89 ? 256.f * 256.f : 1.f;
+#if __CUDA_ARCH__ < 890
+template <int Offset> __device__ __forceinline__ unsigned expandPair(unsigned word) {
+    unsigned u = __byte_perm(word, 0, Offset ? 0x4342 : 0x4140);
+    return ((u & 0x007f007fu) << 7) | ((u & 0x00800080u) << 8);
+}
+__device__ __forceinline__ void mmaHalf(float4 &d, unsigned a, unsigned b, unsigned x) {
+    unsigned lo = expandPair<0>(a), hi = expandPair<1>(a);
+    unsigned lo8 = expandPair<0>(b), hi8 = expandPair<1>(b);
+    unsigned xl = expandPair<0>(x), xh = expandPair<1>(x);
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                 : "r"(lo), "r"(lo8), "r"(hi), "r"(hi8), "r"(xl), "r"(xh));
+#else
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                 : "r"(lo), "r"(lo8), "r"(xl));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                 : "r"(hi), "r"(hi8), "r"(xh));
+#endif
+}
+#endif
+__device__ __forceinline__ void mma32(float4 &d, unsigned a, unsigned b, unsigned c, unsigned e, unsigned x,
+                                      unsigned y) {
+#if __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                 : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
+#else
+    mmaHalf(d, a, b, x);
+    mmaHalf(d, c, e, y);
+#endif
+}
+
 // FP8 tensor core decode for a single tile of 8 to 16 rows.
 template <int BT, int WARPS>
 __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
@@ -140,7 +182,7 @@ __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
 
 #pragma unroll 1
     for (int g = warp; g < groups; g += WARPS) {
-        const float wScale = __ldg(swRow + g);
+        const float wScale = __ldg(swRow + g) * ScaleCorrection;
         const int nextG = g + WARPS;
         uint4 nw0a, nw1a, nw0b, nw1b;
         if (nextG < groups) {
@@ -156,22 +198,10 @@ __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
             float4 d = {0.f, 0.f, 0.f, 0.f};
             uint4 lxa = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0);
             uint4 lxb = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0 + 64);
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                         : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                         : "r"(lw0a.x), "r"(lw1a.x), "r"(lw0a.y), "r"(lw1a.y), "r"(lxa.x), "r"(lxa.y));
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                         : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                         : "r"(lw0a.z), "r"(lw1a.z), "r"(lw0a.w), "r"(lw1a.w), "r"(lxa.z), "r"(lxa.w));
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                         : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                         : "r"(lw0b.x), "r"(lw1b.x), "r"(lw0b.y), "r"(lw1b.y), "r"(lxb.x), "r"(lxb.y));
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                         : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                         : "r"(lw0b.z), "r"(lw1b.z), "r"(lw0b.w), "r"(lw1b.w), "r"(lxb.z), "r"(lxb.w));
+            mma32(d, lw0a.x, lw1a.x, lw0a.y, lw1a.y, lxa.x, lxa.y);
+            mma32(d, lw0a.z, lw1a.z, lw0a.w, lw1a.w, lxa.z, lxa.w);
+            mma32(d, lw0b.x, lw1b.x, lw0b.y, lw1b.y, lxb.x, lxb.y);
+            mma32(d, lw0b.z, lw1b.z, lw0b.w, lw1b.w, lxb.z, lxb.w);
             int t0 = min(bt * 8 + quad * 2, B - 1);
             int t1 = min(bt * 8 + quad * 2 + 1, B - 1);
             float s0 = __ldg(sx + size_t(g) * B + t0) * wScale;

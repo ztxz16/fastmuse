@@ -3,6 +3,9 @@
 namespace fastmuse {
 #ifndef FASTMUSE_SM75
 #include "gemv.cuh"
+#ifdef FASTMUSE_PORTABLE
+#include "portable.cuh"
+#else
 // Independent instantiations let Ninja compile the three tile sizes in parallel.
 template <int Rows> bool tile(void *, void *, float *, float *, void *, int, int, int, cudaStream_t);
 static bool blockGemm(void *x, void *w, float *sx, float *sw, void *y, int m, int n, int k,
@@ -10,6 +13,7 @@ static bool blockGemm(void *x, void *w, float *sx, float *sw, void *y, int m, in
     auto run = m > 256 ? tile<128> : (m >= 192 ? tile<64> : tile<32>);
     return run(x, w, sx, sw, y, m, n, k, stream);
 }
+#endif
 #endif
 __device__ __forceinline__ B swiglu(const B *input, int i) {
     int src = i + i / F * F;
@@ -76,9 +80,16 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
         else if (m <= 16)
             Fp8DecodeNoSmemPrefetchKernel<2, 4>
                 <<<w.n / 16, 128, 0, d.stream>>>(a.quant, w.w, a.scales, w.s, y, m, w.k, w.n);
+#ifdef FASTMUSE_PORTABLE
+        else if (m <= 32)
+            portable::launch<32, 64>(d, w, y, m);
+        else
+            portable::launch<64, 64>(d, w, y, m);
+#else
         else
             require(blockGemm(a.quant, w.w, a.scales, w.s, y, m, w.n, w.k, d.stream),
                     "Block GEMM not supported");
+#endif
     }
 #endif
 }
