@@ -1,28 +1,109 @@
 __device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, float v3) {
+#ifdef FASTMUSE_SM75
+    return __nv_fp8x4_e4m3(make_float4(v0, v1, v2, v3)).__x;
+#else
     uint16_t lo, hi;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v1), "f"(v0));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v3), "f"(v2));
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+#endif
 }
 __device__ __forceinline__ void MuseAttnMmaBf16F32(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+#ifdef FASTMUSE_SM75
+    // Q, cached K/V and the probability fragment were converted once
+    // at their producers. Accumulate with the same two FP32 MMA steps.
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[i * 2]), "r"(a[i * 2 + 1]), "r"(i ? b1 : b0));
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t MuseAttnPackBf16x2(float a, float b) {
     __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+#ifdef FASTMUSE_SM75
+    __half2 h = __float22half2_rn(__bfloat1622float2(v));
+    return *reinterpret_cast<const uint32_t *>(&h);
+#else
     return *reinterpret_cast<const uint32_t *>(&v);
+#endif
 }
 
+// The split and unsplit paths round the gate and product identically.
 template <bool FUSE_FP8_QUANT>
+__device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8,
+                                          float *outScales, int qkvStride, int gateOffset, int qHeadBase,
+                                          int qHeads, int batch, int b, int h, float4 oTot, float lTot) {
+    const int lane = threadIdx.x & 31;
+    float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
+    const __nv_bfloat16 *gPtr =
+        qkv + size_t(b) * qkvStride + gateOffset + size_t(qHeadBase + h) * 128 + lane * 4;
+    uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
+    float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
+    float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
+    float oArr[4] = {oTot.x * invL, oTot.y * invL, oTot.z * invL, oTot.w * invL};
+    float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
+    float vals[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
+        float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
+        vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
+    }
+    if constexpr (FUSE_FP8_QUANT) {
+        float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        mx = __shfl_sync(0xffffffffu, mx, 0);
+        float qScale = fmaxf(mx, 1.0e-10f) * (1.0f / 448.0f);
+        if (lane == 0)
+            outScales[size_t(qHeadBase + h) * batch + b] = qScale;
+        float invS = 1.0f / qScale;
+        reinterpret_cast<uint32_t *>(outFp8 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128)[lane] =
+            MusePackFp8x4(vals[0] * invS, vals[1] * invS, vals[2] * invS, vals[3] * invS);
+    } else {
+        uint2 packed;
+        __nv_bfloat162 p0 = __floats2bfloat162_rn(vals[0], vals[1]);
+        __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
+        packed.x = *reinterpret_cast<const uint32_t *>(&p0);
+        packed.y = *reinterpret_cast<const uint32_t *>(&p1);
+        size_t pos = size_t(b) * Q + size_t(qHeadBase + h) * 128 + lane * 4;
+#ifdef FASTMUSE_SM75
+        if (mirror) {
+            if (batch > 16) {
+                __half2 h0 = __float22half2_rn(make_float2(vals[0], vals[1]));
+                __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
+                packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+                packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+            }
+            *reinterpret_cast<uint2 *>(mirror + pos) = packed;
+        }
+#endif
+        *reinterpret_cast<uint2 *>(outBf16 + pos) = packed;
+    }
+}
+
+template <bool FUSE_FP8_QUANT, bool SHARD = false>
 __global__ __launch_bounds__(128, 2) void groupedAttention(
     const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
     const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
     __nv_bfloat16 *__restrict__ outBf16, uint8_t *__restrict__ outFp8, float *__restrict__ outScales,
     float *__restrict__ partialO, float2 *__restrict__ partialML, int *__restrict__ doneCnt, int batch,
-    int kvHeads, int qkvStride, int gateOffset, int windowLeft, float scale, int numSplits) {
+    int headCount, int qkvStride, int gateOffset, int windowLeft, float scale, int numSplits,
+    __nv_bfloat16 *mirror = nullptr) {
+#ifdef FASTMUSE_SM75
+    constexpr int kvHeads = SHARD ? 1 : 2;
+#else
+    const int kvHeads = headCount;
+#endif
     const int pairIdx = blockIdx.x;
     const int splitIdx = blockIdx.y;
     const int b = pairIdx / kvHeads;
@@ -47,7 +128,12 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     __shared__ union {
         __nv_bfloat16 vTile[4][16][136];
         struct {
+#ifdef FASTMUSE_SM75
+            // Avoid bank conflicts in the inter-warp reduction.
+            float o[2][16][136];
+#else
             float o[2][16][128];
+#endif
             float m[4][16];
             float l[4][16];
         } red;
@@ -93,33 +179,67 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             qReg[idx + 3][2] = q0b.w;
             qReg[idx + 3][3] = q1b.w;
         }
+#ifdef FASTMUSE_SM75
+        int ringStart = kvStart % capacity;
+        auto getKvOffset = [&](int tok) -> size_t {
+            int rel = tok - kvStart + ringStart;
+            if (rel >= capacity)
+                rel -= capacity;
+            return (slotOffset + rel) * tokElemStride + kvhOff;
+        };
+#else
         auto getKvOffset = [&](int tok) -> size_t {
             return (slotOffset + tok % capacity) * tokElemStride + kvhOff;
         };
+#endif
         const int vRow = lane & 15;
         for (int tile = tileStart + warp; tile < tileEnd; tile += 4) {
             const int baseTok = kvStart + tile * 16;
             float sA[4] = {}, sB[4] = {};
             int tokA = baseTok + g, tokB = baseTok + 8 + g;
+#ifdef FASTMUSE_SM75
+            size_t offA = getKvOffset(min(tokA, kvLen - 1));
+            size_t offB = getKvOffset(min(tokB, kvLen - 1));
+#else
             size_t offA = (tokA < kvLen) ? getKvOffset(tokA) : 0;
             size_t offB = (tokB < kvLen) ? getKvOffset(tokB) : 0;
+#endif
 #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
                 int kOff = kh * 64 + t * 16;
+#ifdef FASTMUSE_SM75
+                uint4 k0a = loadStreaming(pagedK + offA + kOff);
+                uint4 k0b = loadStreaming(pagedK + offA + kOff + 8);
+#else
                 uint4 k0a = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff) : make_uint4(0, 0, 0, 0);
                 uint4 k0b = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff + 8) : make_uint4(0, 0, 0, 0);
+#endif
                 int idx = kh * 4;
                 MuseAttnMmaBf16F32(sA, qReg[idx + 0], k0a.x, k0a.y);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 1], k0a.z, k0a.w);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 2], k0b.x, k0b.y);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 3], k0b.z, k0b.w);
+#ifdef FASTMUSE_SM75
+                uint4 k1a = loadStreaming(pagedK + offB + kOff);
+                uint4 k1b = loadStreaming(pagedK + offB + kOff + 8);
+#else
                 uint4 k1a = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff) : make_uint4(0, 0, 0, 0);
                 uint4 k1b = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff + 8) : make_uint4(0, 0, 0, 0);
+#endif
                 MuseAttnMmaBf16F32(sB, qReg[idx + 0], k1a.x, k1a.y);
                 MuseAttnMmaBf16F32(sB, qReg[idx + 1], k1a.z, k1a.w);
                 MuseAttnMmaBf16F32(sB, qReg[idx + 2], k1b.x, k1b.y);
                 MuseAttnMmaBf16F32(sB, qReg[idx + 3], k1b.z, k1b.w);
             }
+#ifdef FASTMUSE_SM75
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int v = c * 2 + (lane >> 4), col = (lane & 15) * 8;
+                int tok = baseTok + v;
+                size_t pos = getKvOffset(min(tok, kvLen - 1));
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][v][col]) = loadStreaming(pagedV + pos + col);
+            }
+#endif
             if (baseTok + 2 * t >= kvLen) {
                 sA[0] = -INFINITY;
                 sA[2] = -INFINITY;
@@ -144,6 +264,20 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 2));
             float newM0 = fmaxf(m0, rMax0 * scaleLog2);
             float newM1 = fmaxf(m1, rMax1 * scaleLog2);
+#ifdef FASTMUSE_SM75
+            // Each participating warp has at least one valid score.
+            // Masked lanes and the initial -inf exponentiate to zero.
+            float alpha0 = exp2f(m0 - newM0);
+            float alpha1 = exp2f(m1 - newM1);
+            float pA0 = exp2f(sA[0] * scaleLog2 - newM0);
+            float pA1 = exp2f(sA[1] * scaleLog2 - newM0);
+            float pB0 = exp2f(sB[0] * scaleLog2 - newM0);
+            float pB1 = exp2f(sB[1] * scaleLog2 - newM0);
+            float pA2 = exp2f(sA[2] * scaleLog2 - newM1);
+            float pA3 = exp2f(sA[3] * scaleLog2 - newM1);
+            float pB2 = exp2f(sB[2] * scaleLog2 - newM1);
+            float pB3 = exp2f(sB[3] * scaleLog2 - newM1);
+#else
             float alpha0 = isinf(m0) ? 0.0f : exp2f(m0 - newM0);
             float alpha1 = isinf(m1) ? 0.0f : exp2f(m1 - newM1);
             float pA0 = isinf(sA[0]) ? 0.0f : exp2f(sA[0] * scaleLog2 - newM0);
@@ -154,14 +288,20 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             float pA3 = isinf(sA[3]) ? 0.0f : exp2f(sA[3] * scaleLog2 - newM1);
             float pB2 = isinf(sB[2]) ? 0.0f : exp2f(sB[2] * scaleLog2 - newM1);
             float pB3 = isinf(sB[3]) ? 0.0f : exp2f(sB[3] * scaleLog2 - newM1);
+#endif
             float rowL0 = (pA0 + pA1) + (pB0 + pB1);
             float rowL1 = (pA2 + pA3) + (pB2 + pB3);
             rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 1);
             rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 2);
             rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 1);
             rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 2);
+#ifdef FASTMUSE_SM75
+            l0 = __fmul_rn(l0, alpha0) + rowL0;
+            l1 = __fmul_rn(l1, alpha1) + rowL1;
+#else
             l0 = l0 * alpha0 + rowL0;
             l1 = l1 * alpha1 + rowL1;
+#endif
             m0 = newM0;
             m1 = newM1;
 #pragma unroll
@@ -171,6 +311,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                 oAcc[d][2] *= alpha1;
                 oAcc[d][3] *= alpha1;
             }
+#ifndef FASTMUSE_SM75
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int col = t * 32 + c * 8;
@@ -179,9 +320,23 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                 *reinterpret_cast<uint4 *>(&smem.vTile[warp][g + 8][col]) =
                     (tokB < kvLen) ? loadStreaming(pagedV + offB + col) : make_uint4(0, 0, 0, 0);
             }
+#endif
             __syncwarp();
             uint32_t pFrag[4] = {MuseAttnPackBf16x2(pA0, pA1), MuseAttnPackBf16x2(pA2, pA3),
                                  MuseAttnPackBf16x2(pB0, pB1), MuseAttnPackBf16x2(pB2, pB3)};
+#ifdef FASTMUSE_SM75
+#pragma unroll
+            for (int d = 0; d < 16; d += 2) {
+                uint32_t sAddr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&smem.vTile[warp][vRow][(d + (lane >> 4)) * 8]));
+                uint32_t b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"(sAddr));
+                MuseAttnMmaBf16F32(oAcc[d], pFrag, b0, b1);
+                MuseAttnMmaBf16F32(oAcc[d + 1], pFrag, b2, b3);
+            }
+#else
 #pragma unroll
             for (int d = 0; d < 16; ++d) {
                 uint32_t sAddr =
@@ -192,6 +347,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                              : "r"(sAddr));
                 MuseAttnMmaBf16F32(oAcc[d], pFrag, b0, b1);
             }
+#endif
             __syncwarp();
         }
     }
@@ -243,47 +399,6 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     }
     __syncthreads();
 
-    // Split and unsplit attention must round the gate and product identically.
-    auto storeHead = [&](int h, float4 oTot, float lTot) {
-        float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
-        const __nv_bfloat16 *gPtr =
-            qkv + size_t(b) * qkvStride + gateOffset + size_t(qHeadBase + h) * 128 + lane * 4;
-        uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
-        float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
-        float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
-        float oArr[4] = {oTot.x * invL, oTot.y * invL, oTot.z * invL, oTot.w * invL};
-        float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
-        float vals[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
-            float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
-            vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
-        }
-        if constexpr (FUSE_FP8_QUANT) {
-            float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
-            mx = __shfl_sync(0xffffffffu, mx, 0);
-            float qScale = fmaxf(mx, 1.0e-10f) * (1.0f / 448.0f);
-            if (lane == 0)
-                outScales[size_t(qHeadBase + h) * batch + b] = qScale;
-            float invS = 1.0f / qScale;
-            reinterpret_cast<uint32_t *>(outFp8 + size_t(b) * qHeads * 128 +
-                                         size_t(qHeadBase + h) * 128)[lane] =
-                MusePackFp8x4(vals[0] * invS, vals[1] * invS, vals[2] * invS, vals[3] * invS);
-        } else {
-            uint2 packed;
-            __nv_bfloat162 p0 = __floats2bfloat162_rn(vals[0], vals[1]);
-            __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
-            packed.x = *reinterpret_cast<const uint32_t *>(&p0);
-            packed.y = *reinterpret_cast<const uint32_t *>(&p1);
-            *reinterpret_cast<uint2 *>(outBf16 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128 +
-                                       lane * 4) = packed;
-        }
-    };
-
     const size_t pairSplitBase = size_t(pairIdx) * numSplits + splitIdx;
     for (int hi = 0; hi < 4; ++hi) {
         int h = warp * 4 + hi;
@@ -298,13 +413,18 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                      v0.w * e0 + v1.w * e1};
 
         if (numSplits == 1) {
-            storeHead(h, ov, lSum);
+            storeHead<FUSE_FP8_QUANT>(qkv, outBf16, mirror, outFp8, outScales, qkvStride, gateOffset, qHeadBase,
+                                      qHeads, batch, b, h, ov, lSum);
         } else {
             if (lane == 0)
                 partialML[pairSplitBase * 16 + h] = {mMax, lSum};
             *reinterpret_cast<float4 *>(partialO + (pairSplitBase * 16 + h) * 128 + lane * 4) = ov;
         }
     }
+#ifdef FASTMUSE_SM75
+    // Splits are read by a separate kernel, no device-wide last-CTA fence.
+    return;
+#else
     if (numSplits == 1)
         return;
 
@@ -342,6 +462,41 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             oTot.z = fmaf(os.z, w, oTot.z);
             oTot.w = fmaf(os.w, w, oTot.w);
         }
-        storeHead(h, oTot, lTot);
+        storeHead<FUSE_FP8_QUANT>(qkv, outBf16, mirror, outFp8, outScales, qkvStride, gateOffset, qHeadBase,
+                                  qHeads, batch, b, h, oTot, lTot);
+    }
+#endif
+}
+
+#ifdef FASTMUSE_SM75
+template <int numSplits, int Heads>
+__global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float *partialO,
+                               const float2 *partialML, int batch) {
+    const int lane = threadIdx.x & 31;
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int pairIdx = i / 16, b = pairIdx / Heads, h = i % 16, qHeadBase = (pairIdx % Heads) * 16;
+    const size_t pairBase = size_t(pairIdx) * numSplits;
+    {
+        float mMax = -INFINITY;
+        for (int s = 0; s < numSplits; ++s)
+            mMax = fmaxf(mMax, partialML[(pairBase + s) * 16 + h].x);
+        float lTot = 0.0f;
+        float4 oTot = {0.f, 0.f, 0.f, 0.f};
+        for (int s = 0; s < numSplits; ++s) {
+            float2 ml = partialML[(pairBase + s) * 16 + h];
+            if (isinf(ml.x) || ml.y == 0.0f)
+                continue;
+            float w = exp2f(ml.x - mMax);
+            lTot += ml.y * w;
+            float4 os =
+                *reinterpret_cast<const float4 *>(partialO + ((pairBase + s) * 16 + h) * 128 + lane * 4);
+            oTot.x = fmaf(os.x, w, oTot.x);
+            oTot.y = fmaf(os.y, w, oTot.y);
+            oTot.z = fmaf(os.z, w, oTot.z);
+            oTot.w = fmaf(os.w, w, oTot.w);
+        }
+        storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, Heads * (Packed / 2), Heads * (Q / 2 + KV),
+                         qHeadBase, 16 * Heads, batch, b, h, oTot, lTot);
     }
 }
+#endif

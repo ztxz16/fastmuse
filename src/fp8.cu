@@ -1,6 +1,7 @@
 #include "device.cuh"
 #include <cuda_fp8.h>
 namespace fastmuse {
+#ifndef FASTMUSE_SM75
 #include "gemv.cuh"
 // Independent instantiations let Ninja compile the three tile sizes in parallel.
 template <int Rows> bool tile(void *, void *, float *, float *, void *, int, int, int, cudaStream_t);
@@ -9,6 +10,7 @@ static bool blockGemm(void *x, void *w, float *sx, float *sw, void *y, int m, in
     auto run = m > 256 ? tile<128> : (m >= 192 ? tile<64> : tile<32>);
     return run(x, w, sx, sw, y, m, n, k, stream);
 }
+#endif
 __device__ __forceinline__ B swiglu(const B *input, int i) {
     int src = i + i / F * F;
     float g = float(input[src]);
@@ -48,6 +50,9 @@ void activate(Device &d, int m, bool pack) {
         gateProduct<<<m * F / 256, 256, 0, d.stream>>>(a.gateup, a.mid);
 }
 static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
+#ifdef FASTMUSE_SM75
+    projectTuring(d, w, x, y, m);
+#else
     auto &a = d.t;
     if (m == 1)
         GemvBF16FP8Cs128Kernel<1, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
@@ -75,6 +80,7 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
             require(blockGemm(a.quant, w.w, a.scales, w.s, y, m, w.n, w.k, d.stream),
                     "Block GEMM not supported");
     }
+#endif
 }
 
 // Split every output projection on 128-row boundaries. With PCIe-only

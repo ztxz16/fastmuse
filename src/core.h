@@ -140,6 +140,12 @@ __host__ __device__ inline float softcap(float score) {
 }
 void project(Device &, Matrix, B *, B *, int);
 void createPlans(Device &);
+#ifdef FASTMUSE_SM75
+constexpr int TuringSmallRows = 16;
+void packTuring(Device &);
+void planTuring(Device &, Allocation &, int, bool peer);
+void projectTuring(Device &, Matrix, B *, B *, int);
+#endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);
 void dense(Device &, B *x, B *w, B *y, int rows, int n, int k);

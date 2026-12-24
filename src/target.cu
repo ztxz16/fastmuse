@@ -67,7 +67,11 @@ void target(Device &d, int m, int outputs) {
         auto &l = model.layer[i];
         project(d, l.qkv, t.x, t.packed, m);
         attend(d, l, m, localLayer(i));
+#ifdef FASTMUSE_SM75
+        bool packed = false;
+#else
         bool packed = m >= 8 && !d.peer;
+#endif
         project(d, l.o, packed ? nullptr : t.attention, t.proj, m);
         finish(l.post, l.ff);
         project(d, l.gateup, t.x, t.gateup, m);

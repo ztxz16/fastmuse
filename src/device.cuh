@@ -1,8 +1,10 @@
 #pragma once
 #include "core.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1200
-#error "FastMuse requires the SM120a kernels"
+#if defined(__CUDA_ARCH__) && defined(FASTMUSE_SM75) && __CUDA_ARCH__ != 750
+#error "The Turing backend requires SM75"
+#elif defined(__CUDA_ARCH__) && !defined(FASTMUSE_SM75) && __CUDA_ARCH__ != 1200
+#error "The blockwise FP8 backend requires SM120a"
 #endif
 
 namespace fastmuse {

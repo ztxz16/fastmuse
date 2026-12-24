@@ -20,6 +20,25 @@ __global__ void multiply(const B *x, const B *weight, const B *bias, B *out, int
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int row = blockIdx.y * 16, col = blockIdx.x * 64 + warp * 16;
     __shared__ float product[4][256];
+#ifdef FASTMUSE_SM75
+    __shared__ __half tail[16 * 16], tiles[4][16 * 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.f);
+    int full = k / 16 * 16;
+    for (int i = 0; i < full; i += 16) {
+        for (int j = threadIdx.x; j < 256; j += 128)
+            tail[j] = __float2half(row + j / 16 < rows ? float(x[(row + j / 16) * k + i + j % 16]) : 0.f);
+        for (int j = lane; j < 256; j += 32)
+            tiles[warp][j] = __float2half(float(weight[(col + j / 16) * k + i + j % 16]));
+        __syncthreads();
+        wmma::load_matrix_sync(a, tail, 16);
+        wmma::load_matrix_sync(b, tiles[warp], 16);
+        __syncthreads();
+        wmma::mma_sync(acc, a, b, acc);
+    }
+#else
     __shared__ B tail[16 * 16];
     wmma::fragment<wmma::matrix_a, 16, 16, 16, B, wmma::row_major> a;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, B, wmma::col_major> b;
@@ -38,6 +57,7 @@ __global__ void multiply(const B *x, const B *weight, const B *bias, B *out, int
         wmma::load_matrix_sync(b, weight + col * k + i, k);
         wmma::mma_sync(acc, a, b, acc);
     }
+#endif
     wmma::store_matrix_sync(product[warp], acc, 16, wmma::mem_row_major);
     __syncwarp();
     for (int i = lane; i < 256; i += 32) {

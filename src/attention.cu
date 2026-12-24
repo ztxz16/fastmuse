@@ -1,28 +1,57 @@
 #include "device.cuh"
+#include <cuda_fp8.h>
 
 namespace fastmuse {
 #include "attention.cuh"
 
-__global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary) {
+template <int Heads, bool Prefill = false>
+__global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary,
+                           const float *raw = nullptr) {
     int r = blockIdx.x, head = blockIdx.y * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (head >= (Prefill ? 34 : 18) * Heads)
+        return;
     const Row row = rows[r];
-    const auto offset = (size_t(row.slot) * cap + row.pos % cap) * KV + (head & 1) * D;
+    const auto offset = (size_t(row.slot) * cap + row.pos % cap) * (Heads * D) + (head % Heads) * D;
     using Pair = __nv_bfloat162;
-    Pair *src = reinterpret_cast<Pair *>(packed + size_t(r) * Packed + head * D) + lane;
-    if (head >= 34) {
+    Pair *src = reinterpret_cast<Pair *>(packed + size_t(r) * (17 * 2 * D * Heads) + head * D) + lane;
+    auto read = [&](int index) {
+        if constexpr (Prefill) {
+            int pos = r * (17 * 2 * D * Heads) + head * D + 2 * (lane + index);
+            return __float22bfloat162_rn(*reinterpret_cast<const float2 *>(raw + pos));
+        }
+        return src[index];
+    };
+    if constexpr (Prefill) {
+        if (head >= 18 * Heads) {
+            src[0] = read(0);
+            src[32] = read(32);
+            return;
+        }
+    }
+    // Store the operands exactly as consumed by the MMA. On SM75 a
+    // cached operand used to be converted on every access, for every Q.
+    auto operand = [](Pair pair) {
+#ifdef FASTMUSE_SM75
+        auto value = __float22half2_rn(__bfloat1622float2(pair));
+        return *reinterpret_cast<Pair *>(&value);
+#else
+        return pair;
+#endif
+    };
+    if (head >= 17 * Heads) {
         auto *dst = reinterpret_cast<Pair *>(v + offset) + lane;
-        dst[0] = src[0];
-        dst[32] = src[32];
+        dst[0] = operand(read(0));
+        dst[32] = operand(read(32));
         return;
     }
-    float2 a = __bfloat1622float2(src[0]), b = __bfloat1622float2(src[32]);
+    float2 a = __bfloat1622float2(read(0)), b = __bfloat1622float2(read(32));
     float l = a.x * a.x + a.y * a.y, h = b.x * b.x + b.y * b.y;
     for (int d = 16; d; d >>= 1) {
         l += __shfl_down_sync(0xffffffff, l, d);
         h += __shfl_down_sync(0xffffffff, h, d);
     }
     float scale = rsqrtf(__shfl_sync(0xffffffff, l + h, 0) / 128.f + 1.e-5f);
-    float w = head < 32 ? 3.87f : 1.f;
+    float w = head < 16 * Heads ? 3.87f : 1.f;
     Pair left = __floats2bfloat162_rn(a.x * scale * w, a.y * scale * w);
     Pair right = __floats2bfloat162_rn(b.x * scale * w, b.y * scale * w);
     if (rotary) {
@@ -35,27 +64,52 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         rotate(left.x, right.x, 2 * lane);
         rotate(left.y, right.y, 2 * lane + 1);
     }
-    Pair *dst = head < 32 ? src : reinterpret_cast<Pair *>(k + offset) + lane;
-    dst[0] = left;
-    dst[32] = right;
+    Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
+    dst[0] = operand(left);
+    dst[32] = operand(right);
 }
-void attend(Device &d, Layer &l, int m, bool local) {
+template <int Heads>
+static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror = nullptr,
+                         const float *raw = nullptr) {
     auto &a = d.t;
-    auto *k = l.cache, *v = k + size_t(d.batch) * l.cap * KV;
-    scatterQkv<<<dim3(m, 9), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
+    auto *k = l.cache, *v = k + size_t(d.batch) * l.cap * (Heads * D);
+    if (raw)
+        scatterQkv<Heads, true>
+            <<<dim3(m, (34 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, raw);
+    else
+        scatterQkv<Heads>
+            <<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
     const int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
-    const size_t heads = size_t(m) * 32 * splits;
+    const size_t heads = size_t(m) * (Heads * 16) * splits;
     auto *ml = reinterpret_cast<float2 *>(a.partial + heads * 128);
     auto *done = reinterpret_cast<int *>(ml + heads);
+#ifndef FASTMUSE_SM75
     if (splits > 1)
-        GPU(cudaMemsetAsync(done, 0, 2 * m * sizeof(int), d.stream));
+        GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
     if (m >= 8 && !d.peer)
-        groupedAttention<true><<<dim3(2 * m, splits), 128, 0, d.stream>>>(
-            a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, a.partial, ml, done, m, 2, Packed,
-            Q + 2 * KV, local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
+        groupedAttention<true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+            a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, a.partial, ml, done, m, Heads,
+            Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
     else
-        groupedAttention<false><<<dim3(2 * m, splits), 128, 0, d.stream>>>(
-            a.packed, k, v, a.row, l.cap, a.attention, nullptr, nullptr, a.partial, ml, done, m, 2, Packed,
-            Q + 2 * KV, local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
+#endif
+    groupedAttention<false, Heads == 1><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+        a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+        Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
+        mirror);
+#ifdef FASTMUSE_SM75
+    if (splits == 1)
+        return;
+    const int Threads = (m <= 2) ? 32 : 128;
+    int blocks = Heads * m * 16 * 32 / Threads;
+    if (splits == 8)
+        mergeAttention<8, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+    else if (splits == 4)
+        mergeAttention<4, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+    else
+        mergeAttention<2, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+#endif
+}
+void attend(Device &d, Layer &l, int m, bool local) {
+    runAttention<2>(d, l, m, local, d.t.attention);
 }
 } // namespace fastmuse

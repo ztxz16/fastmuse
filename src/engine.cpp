@@ -109,12 +109,18 @@ struct Engine::Impl {
         a.selected = space.take<B>(outputs * H);
         a.scores = space.take<B>(outputs * Vocab);
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
+#ifndef FASTMUSE_SM75
         a.scales = space.take<float>(m * F / 128);
         a.quant = space.take<uint8_t>(m * F);
+#endif
         a.results = space.take<Result>(outputs);
         a.row = space.take<Row>(m);
         a.indices = space.take<int>(outputs);
         a.blasSpace = space.take<char>(BlasBytes);
+#ifdef FASTMUSE_SM75
+        if (!c.cpu)
+            planTuring(d, space, m, d.peer != nullptr);
+#endif
     }
     void initCpu() {
         weights.cpu = space.cpu = true;
@@ -133,11 +139,19 @@ struct Engine::Impl {
         GPU(cudaSetDevice(config.peer));
         GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
         peer.device = config.peer;
+#ifdef FASTMUSE_SM75
+        createPlans(peer);
+#endif
         auto allocate = [&] {
             peer.t.x = peerSpace.take<B>(m * F);
             peer.t.proj = peerSpace.take<B>(m * F);
+#ifdef FASTMUSE_SM75
+            peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
+            planTuring(peer, peerSpace, m, true);
+#else
             peer.t.quant = peerSpace.take<uint8_t>(m * F);
             peer.t.scales = peerSpace.take<float>(m * F / 128);
+#endif
         };
         allocate();
         peerSpace.reserve();
@@ -180,6 +194,9 @@ struct Engine::Impl {
         require(space.used + (256u << 20) < free, "Insufficient GPU memory. Reduce batch, context or chunk");
         space.reserve();
         plan();
+#ifdef FASTMUSE_SM75
+        packTuring(d);
+#endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
         GPU(cudaMallocHost((void **)&host.rows, sizeof(Row) * std::max(c.chunk, layout.outputs)));
         GPU(cudaMallocHost((void **)&host.indices, sizeof(int) * layout.outputs));
@@ -191,6 +208,9 @@ struct Engine::Impl {
             return;
         if (peer.stream) {
             GPU(cudaSetDevice(peer.device));
+#ifdef FASTMUSE_SM75
+            freePlans(peer);
+#endif
             GPU(cudaStreamDestroy(peer.stream));
             GPU(cudaSetDevice(config.device));
         }
@@ -270,9 +290,19 @@ void Engine::warm() {
     for (int n = 1; n <= s.config.batch; ++n) {
         if (n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
-        s.prepare(n, n, s.config.graphs && !s.d.peer);
-        if (s.config.draft)
-            s.prepareDraft(n, s.config.graphs);
+#ifdef FASTMUSE_SM75
+        // Larger batches dispatch tiled prefill kernels or individual GEMM plans.
+        bool capture = s.config.graphs && !s.d.peer && n <= TuringSmallRows;
+#else
+        bool capture = s.config.graphs && !s.d.peer;
+#endif
+        s.prepare(n, n, capture);
+        if (s.config.draft) {
+#ifdef FASTMUSE_SM75
+            capture = capture && n * s.layout.width(n) <= TuringSmallRows;
+#endif
+            s.prepareDraft(n, capture);
+        }
     }
     // CUDA may lazily load a kernel on its first launch. Exercise each
     // dispatch boundary, including small tail chunks and packed verification.
