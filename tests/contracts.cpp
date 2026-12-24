@@ -14,6 +14,28 @@ template <class F> bool rejects(F f) {
 }
 bool testMetadata() {
     using namespace fastmuse::meta;
+    auto fp8 = parse(R"({"config_groups":{"FP8_BLOCK":{"weights":{"block_structure":[128,128]},
+        "input_activations":{"group_size":128}}}})");
+    auto i8 = parse(R"({"format":"int-quantized","config_groups":{"group_0":{
+        "weights":{"num_bits":8,"type":"int","symmetric":true,"dynamic":false,"strategy":"channel"},
+        "input_activations":{"num_bits":8,"type":"int","symmetric":true,"dynamic":true,"strategy":"token"}}}})");
+    if (isW8A8(fp8) || !isW8A8(i8))
+        return false;
+    auto &group = i8["config_groups"]["group_0"];
+    group.AddMember("output_activations", Value(), i8.GetAllocator());
+    if (!isW8A8(i8))
+        return false;
+    group["output_activations"].SetObject();
+    if (!rejects([&] { isW8A8(i8); }))
+        return false;
+    group["output_activations"].SetNull();
+    group["input_activations"]["dynamic"].SetBool(false);
+    if (!rejects([&] { isW8A8(i8); }))
+        return false;
+    group["input_activations"]["dynamic"].SetBool(true);
+    group["weights"]["symmetric"].SetBool(false);
+    if (!rejects([&] { isW8A8(i8); }))
+        return false;
     auto doc = parse(R"({"data_offsets":[4294967296,4294968319],"multiplier":0.19611613513818404})");
     auto span = tensorSpan(doc, 4294968319);
     if (span.offset != 4294967296 || span.size != 1023 ||

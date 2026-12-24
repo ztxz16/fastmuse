@@ -17,9 +17,34 @@ bool matches(const Value &v, std::initializer_list<int> expected) {
 }
 } // namespace
 
+bool isW8A8(const Value &quant) {
+    auto &groups = field(quant, "config_groups");
+    if (groups.IsObject() && groups.MemberCount() == 1 && !groups.HasMember("FP8_BLOCK") &&
+        text(field(quant, "format")) == "int-quantized") {
+        const auto &group = groups.MemberBegin()->value;
+        auto symmetricInt8 = [](const Value &v, std::string_view strategy, bool dynamic) {
+            return integer(field(v, "num_bits")) == 8 && text(field(v, "type")) == "int" &&
+                   field(v, "symmetric").IsTrue() && text(field(v, "strategy")) == strategy &&
+                   (dynamic ? field(v, "dynamic").IsTrue() : field(v, "dynamic").IsFalse());
+        };
+        if (!symmetricInt8(field(group, "weights"), "channel", false) ||
+            !symmetricInt8(field(group, "input_activations"), "token", true))
+            throw std::invalid_argument(
+                "Expected symmetric per-channel weights and dynamic per-token INT8 inputs");
+        if (group.HasMember("output_activations") && !group["output_activations"].IsNull())
+            throw std::invalid_argument("W8A8 output quantization is not supported");
+        return true;
+    }
+    auto &block = field(groups, "FP8_BLOCK");
+    if (!matches(field(field(block, "weights"), "block_structure"), {128, 128}) ||
+        number(field(field(block, "input_activations"), "group_size")) != 128)
+        throw std::invalid_argument("Expected Muse Glimmer FP8-block");
+    return false;
+}
+
 // Tensor shapes alone cannot distinguish different attention patterns,
 // rotary conventions or draft feature layers with the same hidden size.
-int validateConfig(const std::filesystem::path &dir, bool draft) {
+int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
@@ -44,14 +69,15 @@ int validateConfig(const std::filesystem::path &dir, bool draft) {
             throw std::invalid_argument("Unsupported Muse DFlash2 configuration");
         return context;
     }
-    auto &groups = field(field(root, "quantization_config"), "config_groups");
-    auto &block = field(groups, "FP8_BLOCK");
+    bool integerWeights = isW8A8(field(root, "quantization_config"));
+    if (w8a8)
+        *w8a8 = integerWeights;
+    else if (integerWeights)
+        throw std::invalid_argument("This backend requires an FP8-block model");
     if (text(field(root, "model_type")) != "muse_glimmer" || number(get("qk_scale_factor")) != 3.87 ||
         number(get("post_norm_eps")) != 1.e-8 || number(get("final_logit_softcapping")) != 20 ||
-        number(get("output_multiplier")) != 0.19611613513818404 ||
-        !matches(field(field(block, "weights"), "block_structure"), {128, 128}) ||
-        number(field(field(block, "input_activations"), "group_size")) != 128)
-        throw std::invalid_argument("Expected Muse Glimmer FP8-block");
+        number(get("output_multiplier")) != 0.19611613513818404)
+        throw std::invalid_argument("Unsupported Muse Glimmer normalization or logit settings");
     auto types = array(get("layer_types")), theta = array(get("layer_rope_theta"));
     if (types.Size() != L || theta.Size() != L)
         throw std::invalid_argument("Incomplete Muse attention layout");
