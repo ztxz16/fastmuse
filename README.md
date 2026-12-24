@@ -1,6 +1,6 @@
 # FastMuse
 
-FastMuse 是为 Muse Glimmer 30B FP8-block 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
+FastMuse 是为 Muse Glimmer 30B FP8-block 和 W8A8 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
 当前版本支持 **Linux x86-64、glibc、SM120a 和 SM75**。默认构建面向 SM120a。SM75 文本推理在两张 22 GiB RTX 2080 Ti、CUDA 12.8 上验证。请在目标机器构建，CPU 路径使用 `-march=native`。其他 GPU 架构和 Windows 没有实现。
 
@@ -38,6 +38,13 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --chunk 4096 --tokens 12
 CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --chunk 4096 --draft "$D" --lookahead 7 --tokens 128
 ```
 
+SM75 双向 P2P 双卡还可直接加载 [AMD Muse Glimmer 30B W8A8](https://huggingface.co/amd/Muse-Glimmer-30B-w8a8-llmcompressor) 的两个 safetensors 分片。用下列命令运行单流文本推理。关闭推测时去掉最后两个选项及其参数。单卡、CPU、SM120a 和 FastHub 规划目前只支持原有 FP8-block 格式。
+
+```bash
+I=/data/models/Muse-Glimmer-30B-w8a8-llmcompressor
+CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4096 --tokens 128 --draft "$D" --lookahead 7
+```
+
 默认续写一段 Fibonacci 代码。`--chat` 加入关闭思考的单轮模板，`--ids` 输出首路 token ID，`--no-eos` 固定输出长度。`--batch N` 在命令行重复同一提示词，适合微基准。测试不同请求请使用 HTTP 或 `build/concurrent`。
 
 ## 本地服务
@@ -73,13 +80,13 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 | `--full-kv` | 关闭 | 保留全部目标 KV 作为对照，局部层注意力仍遵守模型窗口 |
 | `--no-graph` | 关闭 | 禁用整步 CUDA Graph，保留预先录制的 cuBLASLt 单算子图 |
 
-加载器先校验模型结构、权重形状与类型，再按最终布局分配空间。多个线程用 pread 和双缓冲直接写入最终位置，每个线程的临时窗口共 16 MiB。Q/K/V/Gate 与 gate/up 在加载时合并。量化矩阵保持原始 FP8 E4M3，每 128×128 块的比例与归一化系数展开为 FP32。词表、视觉和草稿权重保留 BF16。双卡按输出维度分片。无双向 P2P 时，主卡保留词表和 KV，通过固定的主机缓冲传输。
+加载器先校验模型结构、权重形状与类型，再按最终布局分配空间。多个线程用 pread 和双缓冲直接写入最终位置，每个线程的临时窗口共 16 MiB。Q/K/V/Gate 与 gate/up 在加载时合并。FP8-block 模型的量化矩阵保持原始 FP8 E4M3，每 128×128 块的比例与归一化系数展开为 FP32。词表、视觉和草稿权重保留 BF16。双卡按输出维度分片。FP8-block 在无双向 P2P 时，主卡保留词表和 KV，通过固定的主机缓冲传输。
 
 SM120a 上，残差、KV 和常规中间结果使用 BF16。小于 8 行的目标投影直接读取 BF16 激活，大矩阵按检查点的配置对每 128 个输入动态量化至 FP8。
 
-SM75 在预热前分块重排 FP8 和 BF16 权重，各保留一份。Tensor Core 使用 FP16 乘法和 FP32 累加。残差保持 BF16，目标 KV 按注意力使用的 FP16 存放。
+SM75 在预热前分块重排权重，每张矩阵只保留一份。FP8 与 BF16 线性层使用 FP16 乘法和 FP32 累加。W8A8 的 416 张文本投影矩阵按输出通道缩放，激活逐 token 动态对称量化，使用 INT8 乘法和 INT32 累加。预填充和解码共用权重，量化缓冲区与重排工作区复用。残差保持 BF16，目标 KV 按注意力使用的 FP16 存放。
 
-双向 P2P 可用时，两卡各持一半目标和草稿 KV、一半词表头，并行计算注意力和主要投影。解码和验证在满足图捕获条件时跨卡回放。超过 16 行时，主模型改用分块矩阵乘，直接读取 FP8 权重，在计算中合并激活及跨卡写入。单卡和无双向 P2P 的路径仍为大矩阵乘预留展开区。
+双向 P2P 可用时，两卡各持一半目标和草稿 KV、一半词表头，并行计算注意力和主要投影。解码和验证在满足图捕获条件时跨卡回放。超过 16 行时，主模型改用分块矩阵乘，直接读取 FP8 或 INT8 权重，在计算中合并激活及跨卡写入。单卡和无双向 P2P 的路径仍为大矩阵乘预留展开区。
 
 目标词表完整计算。DFlash2 共享目标嵌入与输出头，只对草稿选取前 16 个候选。验证阶段从目标分布采样，直至与确定性候选不符，逐路推进已接受位置。批形状和数值路径变化可能改变贪心结果。
 

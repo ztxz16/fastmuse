@@ -1,4 +1,5 @@
 #include "fastmuse.h"
+#include "metadata.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -98,7 +99,11 @@ int main(int argc, char **argv) {
     }
     Config c;
     c.model = argv[1];
-    if (argc >= 4)
+    // CTest supplies only the model directory. W8A8 needs both SM75 ranks.
+    bool w8a8 = false;
+    if (argc == 2)
+        meta::validateConfig(c.model, false, &w8a8);
+    if (argc >= 4 || w8a8)
         c.peer = 1;
     if (argc == 5)
         c.draft = argv[4];
