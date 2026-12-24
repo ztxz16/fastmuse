@@ -93,22 +93,21 @@ size_t run(Config config, float *logits, Step *steps) {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 2 &&
-        !((argc == 4 || argc == 5) && !std::strcmp(argv[2], "--tp") && !std::strcmp(argv[3], "1"))) {
-        std::fprintf(stderr, "usage: test_runtime MODEL [--tp 1 [DRAFT]]\n");
+    bool tp = (argc == 4 || argc == 5) && !std::strcmp(argv[2], "--tp") && !std::strcmp(argv[3], "1");
+    bool draft = argc == 4 && !std::strcmp(argv[2], "--draft");
+    if (argc != 2 && !tp && !draft) {
+        std::fprintf(stderr, "usage: test_runtime MODEL [--tp 1 [DRAFT] | --draft DRAFT]\n");
         return 2;
     }
     Config c;
     c.model = argv[1];
-    // CTest supplies only the model directory. INT8 needs both SM75 ranks.
-    const bool ggufModel = gguf::modelFile(c.model);
     bool w8a8 = false;
-    if (argc == 2 && !ggufModel)
+    if (!tp && !gguf::modelFile(c.model))
         meta::validateConfig(c.model, false, &w8a8);
-    if (argc >= 4 || w8a8 || ggufModel)
+    if (tp || w8a8)
         c.peer = 1;
-    if (argc == 5)
-        c.draft = argv[4];
+    if (draft || argc == 5)
+        c.draft = argv[argc - 1];
     c.batch = batch;
     c.chunk = 256;
     c.context = 8192;

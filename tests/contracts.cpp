@@ -95,7 +95,7 @@ bool testGGUF() {
         put(offset);
         while (out && out.tellp() % 32)
             out.put(0);
-        out << std::string(16 * 34, 'x');
+        out << std::string(16 * std::max<size_t>(34, gguf::rowBytes(gguf::Type(type), int(width))), 'x');
     };
     std::ofstream(files.single).put('x');
     std::ofstream(files.draft).put('x');
@@ -120,6 +120,18 @@ bool testGGUF() {
     if (!bad())
         return false;
     shard(1, 8, 32, 1);
+    if (!bad())
+        return false;
+    for (auto t : {gguf::Q4_K, gguf::Q6_K, gguf::IQ1_M, gguf::IQ3_S, gguf::F16, gguf::BF16, gguf::F32}) {
+        shard(1, t, 256);
+        gguf::Reader mixed(files.a);
+        if (mixed.tensor("b", {16, 256}).bytes != 16 * gguf::rowBytes(t, 256))
+            return false;
+        fs::resize_file(files.b, fs::file_size(files.b) - 1);
+        if (!bad())
+            return false;
+    }
+    shard(1, gguf::Q4_K, 128);
     if (!bad())
         return false;
     shard(1, 99);
