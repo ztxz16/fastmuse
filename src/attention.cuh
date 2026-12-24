@@ -38,9 +38,9 @@ __device__ __forceinline__ uint32_t MuseAttnPackBf16x2(float a, float b) {
 
 // The split and unsplit paths round the gate and product identically.
 template <bool FUSE_FP8_QUANT>
-__device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8,
-                                          float *outScales, int qkvStride, int gateOffset, int qHeadBase,
-                                          int qHeads, int batch, int b, int h, float4 oTot, float lTot) {
+__device__ __forceinline__ void
+storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales, int qkvStride, int gateOffset,
+          int qHeadBase, int qHeads, int batch, int b, int h, float4 oTot, float lTot, bool halfOutput = true) {
     const int lane = threadIdx.x & 31;
     float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
     const __nv_bfloat16 *gPtr =
@@ -78,7 +78,7 @@ __device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, u
         size_t pos = size_t(b) * Q + size_t(qHeadBase + h) * 128 + lane * 4;
 #ifdef FASTMUSE_SM75
         if (mirror) {
-            if (batch > 16) {
+            if (batch > 16 && halfOutput) {
                 __half2 h0 = __float22half2_rn(make_float2(vals[0], vals[1]));
                 __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
                 packed.x = *reinterpret_cast<const uint32_t *>(&h0);
@@ -508,13 +508,11 @@ __global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float 
 // Each warp executes the exact same tile=warp, warp+4,... order and 4-warp tree reduction as
 // groupedAttention. Unrelated rows fall back to independent tiles.
 template <bool LocalPair64>
-__global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(const __nv_bfloat16 *__restrict__ qkv,
-                                                                   const __nv_bfloat16 *__restrict__ pagedK,
-                                                                   const __nv_bfloat16 *__restrict__ pagedV,
-                                                                   const Row *rows, int capacity,
-                                                                   __nv_bfloat16 *__restrict__ outBf16,
-                                                                   __nv_bfloat16 *__restrict__ mirror,
-                                                                   int batch, int windowLeft, float scale) {
+__global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(
+    const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
+    const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
+    __nv_bfloat16 *__restrict__ outBf16, __nv_bfloat16 *__restrict__ mirror, int batch, int windowLeft,
+    float scale, bool halfOutput = true) {
     constexpr int qkvStride = Packed / 2, gateOffset = Q / 2 + KV;
     int b0, b1;
     if constexpr (LocalPair64) {
@@ -650,7 +648,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(const __nv_bf
             float4 ov = {v0.x * e0 + v1.x * e1, v0.y * e0 + v1.y * e1, v0.z * e0 + v1.z * e1,
                          v0.w * e0 + v1.w * e1};
             storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, qkvStride, gateOffset, 0, 16, batch, b, h,
-                             ov, lSum);
+                             ov, lSum, halfOutput);
         }
     };
 

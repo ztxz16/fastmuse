@@ -1,6 +1,7 @@
 #include "device.cuh"
 #include <cuda_fp16.h>
 #include <cublasLt.h>
+#include <type_traits>
 
 namespace fastmuse {
 #include "norm.cuh"
@@ -719,7 +720,10 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
         // initial permutation. Only the primary draft selector uses cuBLAS.
         constexpr size_t stripe = size_t(PackRows) * H * DraftLayers;
         static_assert(stripe >= size_t(Rank) * H && H * DraftLayers >= F);
-        p.weight = arena.take<__half>(stripe);
+        // Packing and the draft selector never overlap the target projections.
+        // Keep one shared scratch area large enough for the widest INT8 input.
+        size_t scratch = d.w8a8 ? std::max(stripe, size_t(m) * F / 2) : stripe;
+        p.weight = arena.take<__half>(scratch);
         // The peer also holds its residual and two FP32 norm weights here.
         // Its small draft FC warmup may stage at most TuringSmallRows rows.
         size_t input = size_t(m) * H;
@@ -727,6 +731,10 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
             input = std::max((size_t(m) * 2 + 4) * H, size_t(std::min(m, TuringSmallRows)) * H * DraftLayers);
         p.input = arena.take<__half>(input);
         p.shared = reinterpret_cast<__half *>(d.t.mid);
+        if (d.w8a8) {
+            d.t.quant = reinterpret_cast<uint8_t *>(p.weight);
+            d.t.scales = arena.take<float>(m);
+        }
         if (!secondary && d.draft.fc && m > TuringSmallRows) {
             p.output = arena.take<float>(size_t(m) * Rank);
             if (arena.ptr) {
@@ -967,13 +975,18 @@ void linear(Device &d, B *x, const void *w, const float *scales, B *y, int m, in
     toBf<<<(m * n + 255) / 256, 256, 0, d.stream>>>(p.output, y, m * n);
 }
 } // namespace
+#include "w8a8.cuh"
+
 void packTuring(Device &d) {
     // The model is loaded before the workspace exists. Reorder once after
     // planning, on each owning stream, before any warmup or graph capture.
     auto pack = [&](Device &rank, bool right) {
         for (auto &l : d.model.layer)
             for (auto w : {l.qkv, l.o, l.gateup, l.down})
-                packWeights<uint8_t, 128>(rank, right ? w.other : w.w, w.n / (d.peer ? 2 : 1), w.k);
+                if (rank.w8a8)
+                    packWeights<uint8_t, 64>(rank, right ? w.other : w.w, w.n / 2, w.k);
+                else
+                    packWeights<uint8_t, 128>(rank, right ? w.other : w.w, w.n / (d.peer ? 2 : 1), w.k);
         if (!right || d.model.otherHead)
             packWeights<B, 8>(rank, right ? d.model.otherHead : d.model.head,
                               d.model.otherHead ? Vocab / 2 : Vocab, H);
@@ -1088,29 +1101,33 @@ void parallelNorm(Device &d, int m, const float *post, const float *next, B *cap
     };
     stage(post, tmp);
     stage(next, tmp + H);
-    if (peerCapture)
-        MusePostNormResidualKernel<true, false, true><<<m, 1024, 0, peer.stream>>>(
-            (MusePair *)peer.t.proj, (MusePair *)peerResidual(peer, m), (const float2 *)tmp,
-            (const float2 *)(tmp + H), (MusePair *)peer.plans->input, 1.e-8f, 1.e-5f, nullptr,
-            (MusePair *)peerCapture, DraftLayers * (H / 2));
+    auto normalize = [&](auto half, Device &rank, B *residual, const float *pw, const float *nw, B *save) {
+        constexpr bool Half = decltype(half)::value;
+        auto *src = reinterpret_cast<MusePair *>(rank.t.proj);
+        auto *dst = reinterpret_cast<MusePair *>(rank.plans->input);
+        auto *hidden = reinterpret_cast<MusePair *>(residual);
+        if (save)
+            MusePostNormResidualKernel<Half, false, true>
+                <<<m, 1024, 0, rank.stream>>>(src, hidden, (const float2 *)pw, (const float2 *)nw, dst, 1.e-8f,
+                                              1.e-5f, nullptr, (MusePair *)save, DraftLayers * (H / 2));
+        else
+            MusePostNormResidualKernel<Half><<<m, 1024, 0, rank.stream>>>(
+                src, hidden, (const float2 *)pw, (const float2 *)nw, dst, 1.e-8f, 1.e-5f);
+    };
+    auto both = [&](auto half) {
+        normalize(half, peer, peerResidual(peer, m), tmp, tmp + H, peerCapture);
+        GPU(cudaSetDevice(d.device));
+        normalize(half, d, d.t.hidden, post, next, capture);
+    };
+    if (d.w8a8)
+        both(std::false_type{});
     else
-        MusePostNormResidualKernel<true><<<m, 1024, 0, peer.stream>>>(
-            (MusePair *)peer.t.proj, (MusePair *)peerResidual(peer, m), (const float2 *)tmp,
-            (const float2 *)(tmp + H), (MusePair *)peer.plans->input, 1.e-8f, 1.e-5f);
-    GPU(cudaSetDevice(d.device));
-    if (capture)
-        MusePostNormResidualKernel<true, false, true><<<m, 1024, 0, d.stream>>>(
-            (MusePair *)d.t.proj, (MusePair *)d.t.hidden, (const float2 *)post, (const float2 *)next,
-            (MusePair *)d.plans->input, 1.e-8f, 1.e-5f, nullptr, (MusePair *)capture, DraftLayers * (H / 2));
-    else
-        MusePostNormResidualKernel<true><<<m, 1024, 0, d.stream>>>((MusePair *)d.t.proj, (MusePair *)d.t.hidden,
-                                                                   (const float2 *)post, (const float2 *)next,
-                                                                   (MusePair *)d.plans->input, 1.e-8f, 1.e-5f);
+        both(std::true_type{});
 }
 B *peerResidualBuffer(Device &d, int m) {
     return peerResidual(*d.peer, m);
 }
-void *rankInputHalf(Device &r) {
+void *rankInput(Device &r) {
     return r.plans->input;
 }
 float *stagePeerFloats(Device &d, int m, const float *src, int count) {
@@ -1156,7 +1173,88 @@ void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m) {
         bf16GemmBf16_128<4, H, false, true>
             <<<grid, 256, 32768, r.stream>>>(x, w, y, nullptr, m, DraftKV, DraftKV, 0);
 }
+
+namespace {
+// In paired prefill both ranks own a normalized input and a residual.
+// Decode broadcasts normalized BF16 and only rank 0 needs the final output.
+template <int K, bool Product, bool Dual, int GroupM = 4>
+void int8Pair(Device &d, Matrix w, const B *input, const B *peerInput, B *y, B *peerY, int m) {
+    auto &peer = *d.peer;
+    int n = w.n / 2;
+    int stride = Product ? F : (Dual ? 2 * n : n);
+    auto run = [&](Device &r, bool right) {
+        const auto *x = right ? peerInput : input;
+        const auto *weight = right ? w.other : w.w;
+        const auto *scale = right ? w.otherScales : w.s;
+        int shift = (right && Dual) ? stride / 2 : 0;
+        auto *dst = (right ? peerY : y) + shift;
+        auto *other = Dual ? (right ? y : peerY) + shift : nullptr;
+        if (m <= TuringSmallRows) {
+            quantToken<K, false><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
+            if constexpr (Dual && !Product)
+                dst = y + shift;
+            if (m <= 8)
+                int8Small<Product, 1><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
+                                                                    other, m, stride, K);
+            else
+                int8Small<Product, 2><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
+                                                                    other, m, stride, K);
+        } else {
+            quantToken<K, true><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
+            int grid = ((m + 127) / 128) * (n / 128);
+            int8Prefill<K, Product, Dual, GroupM><<<grid, 256, 32768, r.stream>>>(
+                r.t.quant, weight, r.t.scales, scale, dst, other, m, n, stride);
+        }
+    };
+    // QKV and GateUp depend on rank 0's broadcast in decode. For O and
+    // Down, the preceding exchange has already ordered both inputs.
+    if (m <= TuringSmallRows && K == H)
+        forkPeer(d);
+    else
+        GPU(cudaSetDevice(peer.device));
+    run(peer, true);
+    GPU(cudaSetDevice(d.device));
+    run(d, false);
+    if constexpr (Dual) {
+        if (!Product && m <= TuringSmallRows)
+            joinPeer(d);
+        else
+            exchangeBarrier(d);
+    }
+}
+void int8Attention(Device &d, int layer, int m) {
+    auto &peer = *d.peer;
+    auto &l = d.model.layer[layer];
+    bool smallRows = m <= TuringSmallRows;
+    if (!layer && smallRows) {
+        copyRowsToPeer(d, m);
+        copyRows<<<(m * H + 1023) / 1024, 128, 0, d.stream>>>(d.t.x, peer.t.hidden, m * H / 8);
+    }
+    int8Pair<H, false, false>(d, l.qkv, smallRows ? d.t.x : reinterpret_cast<B *>(d.plans->input),
+                              smallRows ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input), d.t.packed,
+                              peer.t.packed, m);
+    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+    GPU(cudaSetDevice(peer.device));
+    attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
+                nullptr);
+    GPU(cudaSetDevice(d.device));
+    exchangeBarrier(d);
+    int8Pair<Q, false, true>(d, l.o, d.t.mid, peer.t.mid, d.t.proj, peer.t.proj, m);
+}
+void int8Ffn(Device &d, Layer &l, int m) {
+    auto &peer = *d.peer;
+    bool smallRows = m <= TuringSmallRows;
+    int8Pair<H, true, true>(d, l.gateup, smallRows ? d.t.x : reinterpret_cast<B *>(d.plans->input),
+                            smallRows ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input), d.t.mid,
+                            peer.t.mid, m);
+    int8Pair<F, false, true, 2>(d, l.down, d.t.mid, peer.t.mid, d.t.proj, peer.t.proj, m);
+}
+
+} // namespace
+
 void parallelAttention(Device &d, int layer, int m) {
+    if (d.w8a8)
+        return int8Attention(d, layer, m);
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
     if (m > TuringSmallRows) {
@@ -1213,6 +1311,8 @@ void parallelAttention(Device &d, int layer, int m) {
 }
 
 void parallelFfn(Device &d, Layer &l, int m) {
+    if (d.w8a8)
+        return int8Ffn(d, l, m);
     auto &peer = *d.peer;
     if (m > TuringSmallRows) {
         const int tilesM = (m + 127) >> 7;

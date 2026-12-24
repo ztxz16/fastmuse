@@ -51,6 +51,7 @@ struct Import {
     std::vector<Job> jobs;
     Allocation &arena;
     Allocation *peer;
+    bool w8a8 = false;
     explicit Import(Allocation &a, Allocation *b) : arena(a), peer(b) {}
     void open(File &f, const std::string &path) {
         f.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -78,14 +79,15 @@ struct Import {
             require(entries.emplace(std::string(name), std::move(t)).second, "Duplicate tensor");
         }
     }
-    void add(const std::string &name, std::vector<int> shape, void *ptr, bool fp8 = false, bool expand = false,
-             bool bias = false, void *other = nullptr, size_t split = 0, bool peerFirst = false) {
+    void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
+             bool expand = false, bool bias = false, void *other = nullptr, size_t split = 0,
+             bool peerFirst = false) {
         auto it = entries.find(name);
-        size_t size = fp8 ? 1 : 2;
+        size_t size = quantized ? 1 : 2;
         for (int d : shape)
             size *= d;
         if (it == entries.end() || it->second.shape != shape || it->second.size != size ||
-            it->second.dtype != (fp8 ? "F8_E4M3" : "BF16"))
+            it->second.dtype != (quantized ? (w8a8 ? "I8" : "F8_E4M3") : "BF16"))
             throw std::runtime_error("Missing or incompatible tensor: " + name);
         const auto &e = it->second;
         if (!ptr)
@@ -121,10 +123,13 @@ struct Import {
         // boundary cuts through one of the original projection tensors.
         int local = peer ? n / 2 : n;
         require(local % 128 == 0, "Misaligned TP shard");
+        const auto scales = [this, k](int rows) -> size_t {
+            return w8a8 ? rows : size_t(rows / 128) * (k / 128);
+        };
         auto *w = arena.take<uint8_t>(size_t(local) * k);
-        auto *s = arena.take<float>(size_t(local / 128) * (k / 128));
+        auto *s = arena.take<float>(scales(local));
         auto *right = peer ? peer->take<uint8_t>(size_t(local) * k) : nullptr;
-        auto *scale = peer ? peer->take<float>(size_t(local / 128) * (k / 128)) : nullptr;
+        auto *scale = peer ? peer->take<float>(scales(local)) : nullptr;
         int offset = 0;
         for (auto [key, width] : parts) {
             auto name = prefix + key + "_proj.weight";
@@ -134,9 +139,9 @@ struct Import {
             int start = paired ? offset : std::max(0, offset - local);
             add(name, {width, k}, w ? w + size_t(std::min(offset, local)) * k : nullptr, true, false, false,
                 right ? right + size_t(start) * k : nullptr, size_t(left) * k);
-            add(name + "_scale", {width / 128, k / 128},
-                s ? s + size_t(std::min(offset, local) / 128) * (k / 128) : nullptr, false, true, false,
-                scale ? scale + size_t(start / 128) * (k / 128) : nullptr, size_t(left / 128) * (k / 128) * 2);
+            std::vector<int> shape = w8a8 ? std::vector<int>{width, 1} : std::vector<int>{width / 128, k / 128};
+            add(name + "_scale", shape, s ? s + scales(std::min(offset, local)) : nullptr, false, true, false,
+                scale ? scale + scales(start) : nullptr, scales(left) * 2);
             offset += paired ? left : width;
         }
         return {w, s, n, k, right, scale};
@@ -341,7 +346,7 @@ struct Import {
                         break;
                     }
                     if (j.expand) {
-                        // Only per-block scales and RMS coefficients are expanded.
+                        // Only quantization scales and RMS coefficients are expanded.
                         for (size_t k = j.bytes / 2; k-- > 0;) {
                             uint16_t bits;
                             memcpy(&bits, buf + 2 * k, 2);
@@ -375,10 +380,12 @@ struct Import {
 };
 } // namespace
 void load(const Config &c, Device &d, Allocation &arena, Allocation &other) {
-    require(meta::validateConfig(c.model, false) >= c.context, "Context exceeds target limit");
     if (c.draft)
         require(meta::validateConfig(c.draft, true) >= c.context, "Context exceeds draft limit");
     Import loader(arena, c.peer >= 0 ? &other : nullptr);
+#ifdef FASTMUSE_SM75
+    loader.w8a8 = d.w8a8;
+#endif
     File a, b, draft;
     loader.open(a, std::string(c.model) + "/model-00001-of-00002.safetensors");
     loader.open(b, std::string(c.model) + "/model-00002-of-00002.safetensors");

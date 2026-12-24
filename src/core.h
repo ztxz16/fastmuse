@@ -94,6 +94,9 @@ struct Workspace {
     void *blasSpace;
 };
 struct Device {
+#ifdef FASTMUSE_SM75
+    bool w8a8 = false;
+#endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
     Workspace t{};
@@ -164,7 +167,7 @@ void parallelAttention(Device &, int, int);
 void parallelFfn(Device &, Layer &, int);
 void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
 B *peerResidualBuffer(Device &, int m);
-void *rankInputHalf(Device &);
+void *rankInput(Device &);
 void initAttentionTuring();
 float *stagePeerFloats(Device &, int m, const float *src, int count);
 void copyPeerBytes(Device &, const B *src, B *dst, int vectors);

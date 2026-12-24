@@ -103,11 +103,17 @@ void target(Device &d, int m, int outputs) {
         B *peerRes = peerResidualBuffer(d, m);
         rms<false><<<m, 1024, 0, peer.stream>>>(model.embed, peerRes, nullptr, nullptr, peer.t.row,
                                                 d.vision.features, d.vision.limit);
-        rms<true><<<m, 1024, 0, peer.stream>>>(peerRes, rankInputHalf(peer), preTmp, nullptr, nullptr);
+        auto normalize = [&](Device &rank, B *src, const float *pre) {
+            if (d.w8a8)
+                rms<false><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
+            else
+                rms<true><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
+        };
+        normalize(peer, peerRes, preTmp);
         GPU(cudaSetDevice(d.device));
         rms<false><<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
                                            d.vision.limit);
-        rms<true><<<m, 1024, 0, stream>>>(t.hidden, rankInputHalf(d), model.layer[0].pre, nullptr, nullptr);
+        normalize(d, t.hidden, model.layer[0].pre);
     } else
 #endif
     {

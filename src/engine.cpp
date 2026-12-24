@@ -1,4 +1,5 @@
 #include "core.h"
+#include "metadata.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -206,6 +207,7 @@ struct Engine::Impl {
         int canRead = 0, canWrite = 0;
         GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
         GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
+        require(!d.w8a8 || (canRead && canWrite), "W8A8 requires bidirectional TP2 peer access");
         createPlans(peer);
 #endif
         auto allocate = [&] {
@@ -286,6 +288,15 @@ struct Engine::Impl {
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
 #else
         require(!c.draft || (!c.cpu && c.peer < 0), "DFlash2 requires a single GPU");
+#endif
+        // Both ranks need the quantization format before planning their scratch space.
+        bool w8a8 = false;
+        require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
+#ifdef FASTMUSE_SM75
+        require(!w8a8 || c.peer >= 0, "W8A8 requires two SM75 devices");
+        peer.w8a8 = d.w8a8 = w8a8;
+#else
+        require(!w8a8, "W8A8 requires the SM75 TP2 backend");
 #endif
         config = c;
         layout = Layout(c);

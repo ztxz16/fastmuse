@@ -89,10 +89,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             if (local) {
                 int blocks = ((m + 127) / 128) * 64;
                 groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f));
+                    a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f), !d.w8a8);
             } else {
                 groupedAttentionPrefill2<false><<<(m + 1) / 2, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f));
+                    a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f), !d.w8a8);
             }
             return;
         }
