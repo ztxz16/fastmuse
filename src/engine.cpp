@@ -178,7 +178,12 @@ struct Engine::Impl {
         a.results = space.take<Result>(outputs);
         a.row = space.take<Row>(m);
         a.indices = space.take<int>(outputs);
-        a.blasSpace = space.take<char>(BlasBytes);
+        size_t blasBytes = BlasBytes;
+#ifndef FASTMUSE_SM75
+        if (d.gg.prefill)
+            blasBytes = GGTileBytes;
+#endif
+        a.blasSpace = space.take<char>(blasBytes);
 #ifdef FASTMUSE_SM75
         if (!c.cpu) {
             a.choices = space.take<Result>(outputs * SampleTop);
@@ -217,12 +222,20 @@ struct Engine::Impl {
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
         createPlans(peer);
+#else
+        if (d.gg.prefill) {
+            peer.gg.prefill = true;
+            createPlans(peer);
+        }
 #endif
         // Native GGUF needs only the second GPU to access the main GPU's activations.
         const bool ggPeer = d.gg.target == GGLayout::Native && canWrite;
         auto allocate = [&] {
 #ifdef FASTMUSE_SM75
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
+#else
+            if (peer.gg.prefill)
+                peer.t.blasSpace = peerSpace.take<char>(GGTileBytes);
 #endif
             peer.t.x = peerSpace.take<B>(m * F);
             int projected = ggPeer ? 0 : m * F;
@@ -269,6 +282,10 @@ struct Engine::Impl {
         allocate();
 #ifdef FASTMUSE_SM75
         GPU(cudaMemsetAsync(peerSpace.ptr, 0, peerSpace.used, peer.stream));
+#else
+        // The last GEMM may read extra activation rows up to the next bucket.
+        if (peer.gg.prefill)
+            GPU(cudaMemsetAsync(peer.t.x, 0, size_t(m) * F * sizeof(B), peer.stream));
 #endif
         GPU(cudaSetDevice(config.device));
         auto link = [](Device &src, int other, cudaEvent_t *event) {
@@ -319,6 +336,14 @@ struct Engine::Impl {
         peer.w8a8 = d.w8a8 = w8a8;
 #else
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
+        if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
+            for (const auto &[name, t] : files.target->tensors) {
+                if (name.starts_with("blk.") && (t.type == gguf::Q4_K || t.type == gguf::Q8_0)) {
+                    d.gg.prefill = true;
+                    break;
+                }
+            }
+        }
 #endif
         config = c;
         layout = Layout(c);
@@ -400,9 +425,7 @@ struct Engine::Impl {
                 cudaEventDestroy(d.gg.done);
             if (d.received)
                 cudaEventDestroy(d.received);
-#ifdef FASTMUSE_SM75
             freePlans(peer);
-#endif
             GPU(cudaStreamDestroy(peer.stream));
             GPU(cudaSetDevice(config.device));
         }
@@ -522,7 +545,13 @@ void Engine::warm() {
     // Packed Q4_K and Q8_0 leave the short dot kernel at 33 rows.
     if (s.d.gg.target == GGLayout::Native && maxRows >= 33)
         s.prepare(33, 1, false);
-    for (int n : {2, 3, 4, 5, 8, 9, 17, 192, 257}) {
+    int prefillRows = 192;
+#ifndef FASTMUSE_SM75
+    // A later layer can use a different quantization than the first one.
+    if (s.d.gg.prefill)
+        prefillRows = GGPrefillMin;
+#endif
+    for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, 257}) {
         if (n <= maxRows && !(n <= 8 && n <= s.config.batch))
             s.prepare(n, 1, false);
     }

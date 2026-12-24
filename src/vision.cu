@@ -191,7 +191,7 @@ void encodeFrame(Device &d, int slot, int offset, int h, int w) {
     auto gemm = [&](B *in, B *weight, B *out, int cols, int k, B *bias = nullptr, bool gelu = false,
                     bool add = false) {
         if (d.gg.projector == GGLayout::Native && weight != v.embedding) {
-            require(ggLinear(d, weight, in, out, n, cols, k, stream, bias, gelu, add),
+            require(ggLinear(d, weight, in, out, n, cols, k, {cols, false, bias, gelu, add}),
                     "Missing GGUF projector");
             return;
         }

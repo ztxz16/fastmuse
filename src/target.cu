@@ -98,6 +98,7 @@ __global__ void greedyMerge(Result *dst, const Result *other, const float *table
 void target(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &model = d.model;
+    const bool prefill = m > outputs;
     auto stream = d.stream;
     auto embedding = [&](Device &rank, B *dst) {
         if (d.gg.target == GGLayout::Native) {
@@ -175,24 +176,24 @@ void target(Device &d, int m, int outputs) {
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)
-            parallelAttention(d, i, m, m > outputs);
+            parallelAttention(d, i, m, prefill);
         else
 #endif
         {
-            project(d, l.qkv, t.x, t.packed, m);
+            project(d, l.qkv, t.x, t.packed, m, prefill);
             attend(d, l, m, localLayer(i));
-            project(d, l.o, packed ? nullptr : t.attention, t.proj, m);
+            project(d, l.o, packed ? nullptr : t.attention, t.proj, m, prefill);
         }
         finish(l.post, l.ff);
 #ifdef FASTMUSE_SM75
         if (d.sent)
-            parallelFfn(d, l, m, m > outputs);
+            parallelFfn(d, l, m, prefill);
         else
 #endif
         {
-            project(d, l.gateup, t.x, t.gateup, m);
+            project(d, l.gateup, t.x, t.gateup, m, prefill);
             activate(d, m, packed);
-            project(d, l.down, packed ? nullptr : t.mid, t.proj, m);
+            project(d, l.down, packed ? nullptr : t.mid, t.proj, m, prefill);
         }
         // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
         B *capture = (d.draft.fc && i % 12 == 1) ? d.draft.features + (i / 12) * H : nullptr;

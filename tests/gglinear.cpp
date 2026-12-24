@@ -115,6 +115,72 @@ bool checkEmbedding() {
     }
     return true;
 }
+#ifndef FASTMUSE_SM75
+// Replay a ragged mixed projection into the second half of a TP destination.
+// Compare with the original WMMA kernel, including the untouched first half.
+bool checkPrefill() {
+    constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = ggRows(rows);
+    static_assert(padded <= bucket(rows));
+    Device d{};
+    d.gg.prefill = true;
+    GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    createPlans(d);
+    Allocation a;
+    const size_t first = cols * rowBytes(Q4_K, K), second = cols * rowBytes(Q8_0, K);
+    std::vector<uint8_t> weights(first + second);
+    for (int i = 0; i < cols; ++i) {
+        fill(weights.data() + i * rowBytes(Q4_K, K), Q4_K);
+        fill(weights.data() + first + i * rowBytes(Q8_0, K), Q8_0);
+    }
+    std::vector<B> input(padded * K, B(0.f));
+    for (int i = 0; i < padded; ++i)
+        input[i * K + i % K] = B(1.f);
+    B *x, *y;
+    uint8_t *w;
+    auto bind = [&] {
+        w = a.take<uint8_t>(weights.size());
+        x = a.take<B>(input.size());
+        y = a.take<B>(padded * stride);
+        d.t.blasSpace = a.take<B>(cols * K);
+    };
+    bind();
+    a.reserve();
+    bind();
+    d.gg.parts.emplace(w, GGPart{Q4_K, cols, K});
+    d.gg.parts.emplace(w + first, GGPart{Q8_0, cols, K});
+    GPU(cudaMemcpyAsync(w, weights.data(), weights.size(), cudaMemcpyHostToDevice, d.stream));
+    GPU(cudaMemcpyAsync(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice, d.stream));
+    auto run = [&](int m, bool prefill) {
+        GPU(cudaMemsetAsync(y, 0, padded * stride * sizeof(B), d.stream));
+        return ggLinear(d, w, x, y + 2 * cols, m, 2 * cols, K, {stride, prefill});
+    };
+    std::vector<uint16_t> ref(rows * stride), actual(ref.size()), fallback(GGPrefillMin * stride);
+    auto read = [&](auto &dst) {
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaMemcpy(dst.data(), y, dst.size() * sizeof(B), cudaMemcpyDeviceToHost));
+    };
+    bool ok = run(padded, true) && run(rows, false);
+    read(ref);
+    seal();
+    ok &= ggGemm(d, x, y + 2 * cols, rows, cols, K, stride) != nullptr;
+    ok &= ggGemm(d, x, y + 3 * cols, rows, cols, K, stride) != nullptr;
+    ok &= run(rows, true);
+    read(actual);
+    // No graph was prepared for this shape. A later mixed-format layer
+    // must still work without allocating a new plan after warmup.
+    ok &= ggGemm(d, x, y + 2 * cols, GGPrefillMin, cols, K, stride) == nullptr;
+    ok &= run(GGPrefillMin, true);
+    read(fallback);
+    unseal();
+    freePlans(d);
+    GPU(cudaStreamDestroy(d.stream));
+    if (!ok || ref != actual || !std::equal(fallback.begin(), fallback.end(), ref.begin())) {
+        fprintf(stderr, "GGUF BF16 prefill replay failed\n");
+        return false;
+    }
+    return true;
+}
+#endif
 } // namespace
 
 int main() {
@@ -122,6 +188,10 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count)
         return 77;
     Device d{};
+#ifndef FASTMUSE_SM75
+    if (!checkPrefill())
+        return 1;
+#endif
     if (!checkEmbedding())
         return 1;
     Allocation a;
@@ -148,7 +218,7 @@ int main() {
     bool ok = true;
     for (int rows : {K, 32, 7, 1}) {
         for (int r = 0; r < K; r += rows)
-            if (!ggLinear(d, base, x + r * K, y + r * N, std::min(rows, K - r), N, K, nullptr))
+            if (!ggLinear(d, base, x + r * K, y + r * N, std::min(rows, K - r), N, K))
                 return 2;
         std::vector<uint16_t> out(K * N);
         GPU(cudaMemcpy(out.data(), y, out.size() * 2, cudaMemcpyDeviceToHost));

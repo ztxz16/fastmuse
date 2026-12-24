@@ -122,6 +122,9 @@ struct GGWeights {
     gguf::Type embedding = gguf::BF16;
     cudaEvent_t start = nullptr, done = nullptr;
     std::map<const void *, GGPart> parts;
+#ifndef FASTMUSE_SM75
+    bool prefill = false;
+#endif
 };
 struct Device {
     GGWeights gg;
@@ -179,8 +182,23 @@ struct Allocation {
     }
 };
 constexpr size_t BlasBytes = 32u << 20;
-bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, cudaStream_t,
-              B *bias = nullptr, bool gelu = false, bool add = false, int stride = 0);
+#ifndef FASTMUSE_SM75
+constexpr int GGPrefillMin = 128;
+// Round within the power-of-two allocation. Inactive rows stay out of KV.
+constexpr int ggRows(int m) {
+    int step = m <= 1024 ? 128 : (m <= 2048 ? 256 : 512);
+    return (m + step - 1) / step * step;
+}
+constexpr size_t GGTileBytes = 128u << 20;
+cudaGraphExec_t ggGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
+#endif
+struct GGOptions {
+    int stride = 0;
+    bool prefill = false;
+    const B *bias = nullptr;
+    bool gelu = false, add = false;
+};
+bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, GGOptions = {});
 void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);
 void load(const Config &, const GGFiles &, Device &, Allocation &, Allocation &);
 void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);
@@ -189,7 +207,7 @@ void activate(Device &, int rows, bool pack);
 __host__ __device__ inline float softcap(float score) {
     return 20.f * tanhf(score * 0.19611613513818404f / 20.f);
 }
-void project(Device &, Matrix, B *, B *, int);
+void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
 // Above this row count, direct TP uses tiled prefill kernels.

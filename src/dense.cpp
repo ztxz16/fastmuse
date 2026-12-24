@@ -1,8 +1,10 @@
 #include "core.h"
 #include <cublasLt.h>
+#include <tuple>
 namespace fastmuse {
 struct Plan {
     int m = 0, n = 0, k = 0;
+    uint64_t workspace = 0;
     struct Replay {
         B *input, *weights, *output;
         cudaGraphExec_t graph;
@@ -15,32 +17,70 @@ struct Plan {
     cublasLtMatrixLayoutOpaque_t a{}, b{}, c{};
     cublasLtMatmulDescOpaque_t op{};
     cublasLtMatmulAlgo_t algo{};
-    void init(cublasLtHandle_t h, int rows, int cols, int inner) {
+    bool init(cublasLtHandle_t h, int rows, int cols, int inner, int stride = 0) {
         m = rows;
         n = cols;
         k = inner;
         GPU(cublasLtMatrixLayoutInit(&a, CUDA_R_16BF, k, n, k));
-        GPU(cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, m, k));
-        GPU(cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, n, m, n));
+        auto layout = [&](int tokens) {
+            GPU(cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, tokens, k));
+            GPU(cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, n, tokens, stride ? stride : n));
+        };
+        // Keep the reduction order stable across prompt lengths. The GGUF
+        // buffer holds weights, so no part of it can serve as GEMM scratch.
+        layout(stride ? 4096 : m);
         GPU(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t trans = CUBLAS_OP_T;
         GPU(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
         cublasLtMatmulPreferenceOpaque_t pref{};
         GPU(cublasLtMatmulPreferenceInit(&pref));
-        uint64_t bytes = BlasBytes;
-        GPU(cublasLtMatmulPreferenceSetAttribute(&pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes,
-                                                 sizeof(bytes)));
-        cublasLtMatmulHeuristicResult_t result{};
-        int count = 0;
-        GPU(cublasLtMatmulAlgoGetHeuristic(h, &op, &a, &b, &c, &c, &pref, 1, &result, &count));
-        require(count == 1 && result.state == CUBLAS_STATUS_SUCCESS, "Missing BF16 GEMM plan");
-        algo = result.algo;
+        workspace = stride ? 0 : BlasBytes;
+        GPU(cublasLtMatmulPreferenceSetAttribute(&pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace,
+                                                 sizeof(workspace)));
+        cublasLtMatmulHeuristicResult_t choices[32]{};
+        int found = 0;
+        auto status =
+            cublasLtMatmulAlgoGetHeuristic(h, &op, &a, &b, &c, &c, &pref, stride ? 32 : 1, choices, &found);
+        if (stride && status == CUBLAS_STATUS_NOT_SUPPORTED)
+            return false;
+        GPU(status);
+        if (stride)
+            layout(m);
+        for (int i = 0; i < found; i++) {
+            if (choices[i].state != CUBLAS_STATUS_SUCCESS)
+                continue;
+            algo = choices[i].algo;
+            if (!stride)
+                return true;
+            uint32_t split = 0, reduction = 0;
+            GPU(cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split,
+                                                     sizeof(split), nullptr));
+            GPU(cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction,
+                                                     sizeof(reduction), nullptr));
+            if (split > 1 || reduction)
+                continue;
+            cublasLtMatmulHeuristicResult_t checked{};
+            if (cublasLtMatmulAlgoCheck(h, &op, &a, &b, &c, &c, &algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+                checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize == 0)
+                return true;
+        }
+        return false;
     }
+    void launch(Device &d, B *x, B *w, B *y, cudaGraphExec_t *record);
 };
 struct DensePlans {
     cublasLtHandle_t handle = nullptr;
     Plan plans[192]{};
     int used = 0;
+    // GGUF layers share the unpack buffer. The captured GEMM depends only
+    // on the activation bindings, dimensions and physical output stride.
+    using Key = std::tuple<B *, B *, int, int, int, int>;
+    std::map<Key, cudaGraphExec_t> prefill;
+    ~DensePlans() {
+        for (auto &[key, graph] : prefill)
+            if (graph)
+                cudaGraphExecDestroy(graph);
+    }
 };
 void createPlans(Device &d) {
     d.plans = new DensePlans;
@@ -52,8 +92,38 @@ void freePlans(Device &d) {
     cublasLtDestroy(d.plans->handle);
     delete d.plans;
 }
+void Plan::launch(Device &d, B *x, B *w, B *y, cudaGraphExec_t *record) {
+    if (record)
+        GPU(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal));
+    float alpha = 1, beta = 0;
+    GPU(cublasLtMatmul(d.plans->handle, &op, &alpha, w, &a, x, &b, &beta, y, &c, y, &c, &algo,
+                       workspace ? d.t.blasSpace : nullptr, workspace, d.stream));
+    if (record) {
+        cudaGraph_t graph = nullptr;
+        GPU(cudaStreamEndCapture(d.stream, &graph));
+        GPU(cudaGraphInstantiate(record, graph, 0));
+        GPU(cudaGraphDestroy(graph));
+    }
+}
+cudaGraphExec_t ggGemm(Device &d, B *x, B *y, int rows, int n, int k, int stride) {
+    auto &store = *d.plans;
+    int m = ggRows(rows);
+    DensePlans::Key key{x, y, m, n, k, stride};
+    auto it = store.prefill.find(key);
+    if (it != store.prefill.end())
+        return it->second;
+    // A mixed-format layer may introduce a shape not seen during warmup.
+    // The caller can always use the shared-memory kernel instead.
+    if (sealed())
+        return nullptr;
+    auto &graph = store.prefill[key];
+    Plan p;
+    if (p.init(store.handle, m, n, k, stride))
+        p.launch(d, x, static_cast<B *>(d.t.blasSpace), y, &graph);
+    return graph;
+}
 void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
-    if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k, d.stream))
+    if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k))
         return;
     auto &store = *d.plans;
     int m = bucket(rows);
@@ -65,7 +135,7 @@ void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
     }
     if (i == store.used) {
         require(!sealed() && i < 192, "Unplanned BF16 shape");
-        store.plans[i].init(store.handle, m, n, k);
+        require(store.plans[i].init(store.handle, m, n, k), "Missing BF16 GEMM plan");
         ++store.used;
     }
     auto &p = store.plans[i];
@@ -84,21 +154,14 @@ void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
             }
         }
         require(!sealed() && p.count < 12, "Unplanned dense binding");
-        GPU(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal));
-    }
-    float alpha = 1, beta = 0;
-    GPU(cublasLtMatmul(store.handle, &p.op, &alpha, w, &p.a, x, &p.b, &beta, y, &p.c, y, &p.c, &p.algo,
-                       d.t.blasSpace, BlasBytes, d.stream));
-    if (record) {
         auto &op = p.ops[p.count++];
-        cudaGraph_t graph = nullptr;
-        GPU(cudaStreamEndCapture(d.stream, &graph));
         op.input = x;
         op.weights = w;
         op.output = y;
-        GPU(cudaGraphInstantiate(&op.graph, graph, 0));
-        GPU(cudaGraphDestroy(graph));
+        p.launch(d, x, w, y, &op.graph);
         GPU(cudaGraphLaunch(op.graph, d.stream));
+    } else {
+        p.launch(d, x, w, y, nullptr);
     }
 }
 } // namespace fastmuse

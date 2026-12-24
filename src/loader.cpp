@@ -116,8 +116,10 @@ struct Import {
     Allocation *peer;
     bool w8a8 = false;
     GGWeights &gg;
+    Device *other;
     const GGFiles &files;
-    Import(Allocation &a, Allocation *b, GGWeights &g, const GGFiles &f) : arena(a), peer(b), gg(g), files(f) {}
+    Import(Allocation &a, Allocation &b, Device &d, const GGFiles &f)
+        : arena(a), peer(d.peer ? &b : nullptr), gg(d.gg), other(d.peer), files(f) {}
     void open(File &f, const std::string &path) {
         f.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat st{};
@@ -451,7 +453,7 @@ struct Import {
                     if (!base)
                         base = dst;
                     if (dst)
-                        gg.parts.emplace(dst, GGPart{t.type, rows, k});
+                        (rank ? other->gg : gg).parts.emplace(dst, GGPart{t.type, rows, k});
                 }
                 int rope = 0;
                 if (name.ends_with(".attn_q") || name.ends_with(".attn_k"))
@@ -555,8 +557,8 @@ struct Import {
             l.weight[0] = mat(W, {{p + "attn_q", W}, {p + "attn_k", W}, {p + "attn_v", W}});
             l.bias[0] = arena.take<B>(3 * W);
             for (int j = 0; j < 3; j++)
-                loadVector(r, p + "attn_" + "qkv"[j] + ".bias", W,
-                           l.bias[0] ? l.bias[0] + j * W : nullptr, j == 2 ? 0 : 96);
+                loadVector(r, p + "attn_" + "qkv"[j] + ".bias", W, l.bias[0] ? l.bias[0] + j * W : nullptr,
+                           j == 2 ? 0 : 96);
             int j = 1;
             for (auto name : {"attn_out", "ffn_up", "ffn_down"}) {
                 int n = j == 2 ? VisionMLP : W, k = j == 3 ? VisionMLP : W;
@@ -726,7 +728,7 @@ GGFiles::GGFiles(const Config &c) {
     }
 }
 void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, Allocation &other) {
-    Import loader(arena, c.peer >= 0 ? &other : nullptr, d.gg, files);
+    Import loader(arena, other, d, files);
     File a, b, draft;
 #ifdef FASTMUSE_SM75
     loader.w8a8 = d.w8a8;

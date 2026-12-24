@@ -229,9 +229,7 @@ __global__ __launch_bounds__(256,
     const uint32_t baseLdB = static_cast<uint32_t>(
         __cvta_generic_to_shared(&main.sB[0][wn * 32 + lane][fp8Swiz4(wn * 32 + lane, 0)]));
 
-    auto readA = [](const __half *ptr) {
-        return __ldg(reinterpret_cast<const uint4 *>(ptr));
-    };
+    auto readA = [](const __half *ptr) { return __ldg(reinterpret_cast<const uint4 *>(ptr)); };
     uint4 rA0 = readA(pA0);
     uint4 rA1 = readA(TailM ? pA1 : (pA0 + size_t(64) * K));
     uint4 rW = __ldg(reinterpret_cast<const uint4 *>(pW));
@@ -1209,8 +1207,8 @@ void startPair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool produc
             if (d.gg.target == GGLayout::Q8Tiles)
                 launchSmall<false, true, true>(rank, input, weight, nullptr, dst, m, n, k, F, otherDst);
             else
-                small<true, 1, true><<<n / 16, 128, 0, rank.stream>>>(input, weight, scales, dst, m, F, k,
-                                                                      otherDst);
+                small<true, 1, true>
+                    <<<n / 16, 128, 0, rank.stream>>>(input, weight, scales, dst, m, F, k, otherDst);
         } else if (d.gg.target == GGLayout::Q8Tiles)
             launchSmall<false, true>(rank, input, weight, nullptr, out, m, n, k, n);
         else
@@ -1541,7 +1539,7 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
 // have each shard write its own output columns without a gather buffer.
 void densePair(Device &d, B *x, B *w, B *other, B *y, int m, int n, int k, bool peerReady) {
     if (!other) {
-        if (!d.gg.parts.empty() && ggLinear(d, w, x, y, m, n, k, d.stream))
+        if (!d.gg.parts.empty() && ggLinear(d, w, x, y, m, n, k))
             return;
         linear<false>(d, x, w, nullptr, y, m, n, k);
         return;

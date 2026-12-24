@@ -103,19 +103,22 @@ __global__ void copyInput(const uint4 *src, uint4 *dst, int count) {
 
 // Split every output projection on 128-row boundaries. With PCIe-only
 // devices a single pinned bounce buffer also handles systems without P2P.
-void project(Device &d, Matrix w, B *x, B *y, int m) {
+void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
     auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {
-        if (d.gg.target == GGLayout::Native)
-            require(ggLinear(d, matrix.w, input, dst, m, matrix.n, matrix.k, rank.stream),
+        if (d.gg.target == GGLayout::Native) {
+            int stride = d.gg.start ? w.n : matrix.n;
+            require(ggLinear(rank, matrix.w, input, dst, m, matrix.n, matrix.k, {stride, prefill}),
                     "Missing GGUF projection");
-        else
+        } else {
             localProject(rank, matrix, input, dst, m);
+        }
     };
     if (!d.peer) {
         run(d, w, x, y);
         return;
     }
     auto &peer = *d.peer;
+    Matrix left{w.w, w.s, w.n / 2, w.k}, right{w.other, w.otherScales, w.n / 2, w.k};
     if (d.gg.start) {
         // Both streams write disjoint column ranges of the same output.
         // Cross-device events let this fork/join be replayed in CUDA Graphs.
@@ -125,13 +128,10 @@ void project(Device &d, Matrix w, B *x, B *y, int m) {
         int count = m * w.k / 8;
         copyInput<<<(count + 255) / 256, 256, 0, peer.stream>>>(reinterpret_cast<const uint4 *>(x),
                                                                 reinterpret_cast<uint4 *>(peer.t.x), count);
-        require(ggLinear(d, w.other, peer.t.x, y + w.n / 2, m, w.n / 2, w.k, peer.stream, nullptr, false, false,
-                         w.n),
-                "Missing GGUF peer projection");
+        run(peer, right, peer.t.x, y + w.n / 2);
         GPU(cudaEventRecord(d.gg.done, peer.stream));
         GPU(cudaSetDevice(d.device));
-        require(ggLinear(d, w.w, x, y, m, w.n / 2, w.k, d.stream, nullptr, false, false, w.n),
-                "Missing GGUF projection");
+        run(d, left, x, y);
         GPU(cudaStreamWaitEvent(d.stream, d.gg.done, 0));
         return;
     }
@@ -139,11 +139,11 @@ void project(Device &d, Matrix w, B *x, B *y, int m) {
     size_t rowBytes = size_t(w.n / 2) * sizeof(B);
     GPU(cudaMemcpyAsync(d.stage, x, inBytes, cudaMemcpyDeviceToHost, d.stream));
     GPU(cudaStreamSynchronize(d.stream));
-    run(d, {w.w, w.s, w.n / 2, w.k}, x, d.t.q);
+    run(d, left, x, d.t.q);
     GPU(cudaMemcpy2DAsync(y, rowBytes * 2, d.t.q, rowBytes, rowBytes, m, cudaMemcpyDeviceToDevice, d.stream));
     GPU(cudaSetDevice(peer.device));
     GPU(cudaMemcpyAsync(peer.t.x, d.stage, inBytes, cudaMemcpyHostToDevice, peer.stream));
-    run(peer, {w.other, w.otherScales, w.n / 2, w.k}, peer.t.x, peer.t.proj);
+    run(peer, right, peer.t.x, peer.t.proj);
     GPU(cudaMemcpyAsync(d.stage, peer.t.proj, rowBytes * m, cudaMemcpyDeviceToHost, peer.stream));
     GPU(cudaStreamSynchronize(peer.stream));
     GPU(cudaSetDevice(d.device));

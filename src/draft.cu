@@ -697,6 +697,19 @@ void propose(Device &d, int batch, int width) {
 void warmDense(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &w = d.draft;
+#ifndef FASTMUSE_SM75
+    // Capture the activation bindings for native GGUF once per row count.
+    // All layers share the tile buffer and read their own compressed blocks.
+    if (d.gg.prefill) {
+        auto &l = d.model.layer[0];
+        for (int n = ggRows(GGPrefillMin); n <= m; n = ggRows(n + 1)) {
+            project(d, l.qkv, t.x, t.packed, n);
+            project(d, l.o, t.attention, t.proj, n);
+            project(d, l.gateup, t.x, t.gateup, n);
+            project(d, l.down, t.mid, t.proj, n);
+        }
+    }
+#endif
     for (int n = 1; n <= m; n = n < 4 ? n + 1 : 2 * n) {
         if (n <= outputs)
             dense(d, t.selected, d.model.head, t.scores, n, Vocab, H);

@@ -147,6 +147,47 @@ __global__ void dot(const uint8_t *w, size_t pitch, const B *x, Output out, int 
 
 // Stage only one K slice per CTA. No dequantized matrix is materialized
 // in global memory. Accumulation, bias and the optional vision epilogue are FP32.
+#ifndef FASTMUSE_SM75
+template <Type T> __global__ void unpackTile(const uint8_t *w, B *dst, int groups) {
+    constexpr int bytes = 256 / format(T).block * format(T).bytes;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int group = i / 32;
+    if (group >= groups)
+        return;
+    float values[8];
+    int offset = unpack8<T>(w + size_t(group) * bytes, i % 32, values);
+    B *out = dst + group * 256 + offset;
+    alignas(16) B v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = B(values[j]);
+    if constexpr (T == Q8_0) {
+        *reinterpret_cast<uint4 *>(out) = *reinterpret_cast<uint4 *>(v);
+    } else {
+        *reinterpret_cast<uint2 *>(out) = *reinterpret_cast<uint2 *>(v);
+        *reinterpret_cast<uint2 *>(out + 32) = *reinterpret_cast<uint2 *>(v + 4);
+    }
+}
+
+template <Type T>
+bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, int m, int n, int k) {
+    const int step = GGTileBytes / sizeof(B) / k / 128 * 128;
+    if (!step)
+        return false;
+    for (int r = 0; r < n; r += step) {
+        int rows = std::min(n - r, step);
+        auto graph = ggGemm(d, x, out.data + r, m, rows, k, out.stride);
+        if (!graph)
+            return false;
+        int groups = rows * k / 256;
+        unpackTile<T>
+            <<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch, static_cast<B *>(d.t.blasSpace), groups);
+        GPU(cudaGraphLaunch(graph, d.stream));
+    }
+    return true;
+}
+#endif
+
 template <Type T>
 __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int m, int n, int k) {
 #if __CUDA_ARCH__ >= 800
@@ -277,8 +318,8 @@ void ggEmbed(Device &d, const Row *rows, B *out, int m, int width) {
     });
 }
 
-bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, cudaStream_t stream, B *bias,
-              bool gelu, bool add, int stride) {
+bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, GGOptions opts) {
+    auto stream = d.stream;
     auto part = d.gg.parts.find(weights);
     if (part == d.gg.parts.end())
         return false;
@@ -287,11 +328,17 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, c
                 "Invalid GGUF projection span");
         const auto *w = static_cast<const uint8_t *>(part->first);
         int cols = part->second.rows;
-        Output out{y + offset, bias ? bias + offset : nullptr, stride ? stride : n, gelu, add};
+        Output out{y + offset, opts.bias ? opts.bias + offset : nullptr, opts.stride ? opts.stride : n,
+                   opts.gelu, opts.add};
         size_t pitch = gguf::rowBytes(part->second.type, k);
         dispatch(part->second.type, [&](auto tag) {
             constexpr Type t = decltype(tag)::value;
             if constexpr (t == Q4_K || t == Q8_0) {
+#ifndef FASTMUSE_SM75
+                if (opts.prefill && d.gg.prefill && m >= GGPrefillMin && k % 256 == 0 && !out.bias &&
+                    !out.gelu && !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k))
+                    return;
+#endif
                 if (m <= 32 && k % 256 == 0) {
                     if (m == 1)
                         packedDot<t, 1><<<(cols + 3) / 4, 128, 0, stream>>>(w, pitch, x, out, m, cols, k);
