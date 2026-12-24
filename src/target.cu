@@ -1,13 +1,14 @@
 #include "core.h"
+#include "q8.cuh"
 #include <cuda_fp16.h>
 namespace fastmuse {
 #include "norm.cuh"
-template <bool Half = false>
+template <bool Half = false, bool Q8 = false>
 __global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
                     const B *features = nullptr, int limit = 0, B *mirror = nullptr) {
     const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
     __shared__ float partial[32];
-    const auto *src = (const MusePair *)(in + size_t(base) * H);
+    const auto *src = Q8 ? nullptr : (const MusePair *)(in + size_t(base) * H);
     auto *dst = (MusePair *)((B *)out + size_t(r) * H);
     if (rows && rows[r].feature >= 0)
         src = (const MusePair *)(features + (size_t(rows[r].slot) * limit + rows[r].feature) * H);
@@ -17,7 +18,12 @@ __global__ void rms(const B *in, void *out, const float *w, const int *indices, 
     for (int j = 0; j < 4; j++) {
         int i = j * 1024 + threadIdx.x;
         if (i < H / 2) {
-            x[j] = __bfloat1622float2(src[i]);
+            if constexpr (Q8) {
+                x[j] = src ? __bfloat1622float2(src[i])
+                           : make_float2(float(q8Embedding(in, base, 2 * i)),
+                                         float(q8Embedding(in, base, 2 * i + 1)));
+            } else
+                x[j] = __bfloat1622float2(src[i]);
             sum += x[j].x * x[j].x + x[j].y * x[j].y;
         }
     }
@@ -93,6 +99,17 @@ void target(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &model = d.model;
     auto stream = d.stream;
+    auto embedding = [&](Device &rank, B *dst) {
+#ifdef FASTMUSE_SM75
+        if (d.q8) {
+            rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
+                                                          d.vision.features, d.vision.limit);
+            return;
+        }
+#endif
+        rms<false><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
+                                                d.vision.features, d.vision.limit);
+    };
 #ifdef FASTMUSE_SM75
     if (d.sent && m > TuringSmallRows) {
         auto &peer = *d.peer;
@@ -101,8 +118,7 @@ void target(Device &d, int m, int outputs) {
         GPU(cudaSetDevice(peer.device));
         float *preTmp = stagePeerFloats(d, m, model.layer[0].pre, H);
         B *peerRes = peerResidualBuffer(d, m);
-        rms<false><<<m, 1024, 0, peer.stream>>>(model.embed, peerRes, nullptr, nullptr, peer.t.row,
-                                                d.vision.features, d.vision.limit);
+        embedding(peer, peerRes);
         auto normalize = [&](Device &rank, B *src, const float *pre) {
             if (d.w8a8)
                 rms<false><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
@@ -111,14 +127,12 @@ void target(Device &d, int m, int outputs) {
         };
         normalize(peer, peerRes, preTmp);
         GPU(cudaSetDevice(d.device));
-        rms<false><<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
-                                           d.vision.limit);
+        embedding(d, t.hidden);
         normalize(d, t.hidden, model.layer[0].pre);
     } else
 #endif
     {
-        rms<false><<<m, 1024, 0, stream>>>(model.embed, t.hidden, nullptr, nullptr, t.row, d.vision.features,
-                                           d.vision.limit);
+        embedding(d, t.hidden);
         rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
@@ -191,11 +205,11 @@ void target(Device &d, int m, int outputs) {
             rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
                                                      nullptr, 0, peerNormBuffer(d));
             forkPeer(d);
-            linearBf(peer, peerNormBuffer(d), model.otherHead, peer.t.scores, outputs, Vocab / 2, H, Vocab / 2);
+            vocabLinear(peer, peerNormBuffer(d), model.otherHead, peer.t.scores, outputs, Vocab / 2);
             greedyHalf<<<outputs, 256, 0, peer.stream>>>(peer.t.scores, reinterpret_cast<Result *>(t.partial),
                                                          Vocab / 2, Vocab / 2, Vocab / 2);
             GPU(cudaSetDevice(d.device));
-            linearBf(d, t.selected, model.head, t.scores, outputs, Vocab / 2, H, Vocab);
+            vocabLinear(d, t.selected, model.head, t.scores, outputs, Vocab);
             greedyHalf<<<outputs, 256, 0, stream>>>(t.scores, t.results, Vocab / 2, Vocab, 0);
             joinPeer(d);
             greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),

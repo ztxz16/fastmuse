@@ -4,17 +4,18 @@ namespace fastmuse {
 namespace {
 using namespace nvcuda;
 constexpr int W = VisionWidth;
-__global__ void patches(const uint8_t *pixels, B *out, int width, int height) {
+__global__ void patches(const uint8_t *pixels, B *out, int width, int height, int cols) {
     int id = blockIdx.x;
-    for (int i = threadIdx.x; i < Patch; i += blockDim.x) {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
         int plane = i / 196;
         int r = (id / width) * 14 + i % 196 / 14, c = (id % width) * 14 + i % 14;
         auto x = pixels[((plane / 3 * height * 14 + r) * width * 14 + c) * 3 + plane % 3];
-        out[id * Patch + i] = B(float(x) * (2.f / 255.f) - 1.f);
+        out[id * cols + i] = B(float(x) * (2.f / 255.f) - 1.f);
     }
 }
 // A warp owns one 16x16 output tile. The final eight columns of the
 // 1176-wide patch embedding are accumulated without padding the weights.
+template <bool Q8 = false>
 __global__ void multiply(const B *x, const B *weight, const B *bias, B *out, int rows, int n, int k,
                          bool activation, bool residual) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -30,8 +31,14 @@ __global__ void multiply(const B *x, const B *weight, const B *bias, B *out, int
     for (int i = 0; i < full; i += 16) {
         for (int j = threadIdx.x; j < 256; j += 128)
             tail[j] = __float2half(row + j / 16 < rows ? float(x[(row + j / 16) * k + i + j % 16]) : 0.f);
-        for (int j = lane; j < 256; j += 32)
-            tiles[warp][j] = __float2half(float(weight[(col + j / 16) * k + i + j % 16]));
+        for (int j = lane; j < 256; j += 32) {
+            if constexpr (Q8) {
+                auto &tile = reinterpret_cast<const Q8Tile *>(weight)[(col / 16) * (k / 32) + i / 32];
+                tiles[warp][j] =
+                    __hmul(__ushort_as_half(tile.d[j / 16]), __int2half_rn(tile.q[j / 16][i % 32 + j % 16]));
+            } else
+                tiles[warp][j] = __float2half(float(weight[(col + j / 16) * k + i + j % 16]));
+        }
         __syncthreads();
         wmma::load_matrix_sync(a, tail, 16);
         wmma::load_matrix_sync(b, tiles[warp], 16);
@@ -183,11 +190,17 @@ void encodeFrame(Device &d, int slot, int offset, int h, int w) {
     auto stream = d.stream;
     auto gemm = [&](B *in, B *weight, B *out, int cols, int k, B *bias = nullptr, bool gelu = false,
                     bool add = false) {
-        multiply<<<dim3(cols / 64, (n + 15) / 16), 128, 0, stream>>>(in, weight, bias, out, n, cols, k, gelu,
-                                                                     add);
+        dim3 grid(cols / 64, (n + 15) / 16);
+#ifdef FASTMUSE_SM75
+        if (v.q8 && weight != v.embedding)
+            multiply<true><<<grid, 128, 0, stream>>>(in, weight, bias, out, n, cols, k, gelu, add);
+        else
+#endif
+            multiply<false><<<grid, 128, 0, stream>>>(in, weight, bias, out, n, cols, k, gelu, add);
     };
-    patches<<<n, 256, 0, stream>>>(v.pixels, v.mid, w, h);
-    gemm(v.mid, v.embedding, v.normal, W, Patch);
+    int cols = v.mergedPatch ? Patch / 2 : Patch;
+    patches<<<n, 256, 0, stream>>>(v.pixels, v.mid, w, h, cols);
+    gemm(v.mid, v.embedding, v.normal, W, cols);
     addPosition<<<n, 256, 0, stream>>>(v.normal, v.pos, h, w);
     layerNorm<<<n, 256, 0, stream>>>(v.normal, v.hidden, v.pre, v.preBias);
     for (int i = 0; i < VisionDepth; i++) {

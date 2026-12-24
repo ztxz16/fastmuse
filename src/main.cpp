@@ -22,9 +22,9 @@ int number(std::string_view text, int lo, int hi) {
     return n;
 }
 void usage() {
-    puts("fastmuse MODEL [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
-         "    [--draft DIR] [--lookahead 1..15] [--context N] [--threads N] [--device N] [--tp SECOND_DEVICE | "
-         "--cpu]\n"
+    puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
+         "    [--draft MODEL] [--lookahead 1..15] [--context N] [--threads N]\n"
+         "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
          "    [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
          "[--serve PORT] [--model-name ID]");
 }
@@ -73,6 +73,8 @@ int main(int argc, char **argv) try {
             c.cpu = true;
         else if (flag == "--tp")
             c.peer = number(next(), 0, 63);
+        else if (flag == "--mmproj")
+            c.mmproj = next();
         else if (flag == "--draft")
             c.draft = next();
         else if (flag == "--lookahead")

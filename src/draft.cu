@@ -1,4 +1,5 @@
 #include "core.h"
+#include "q8.cuh"
 #include <cub/block/block_radix_sort.cuh>
 namespace fastmuse {
 namespace {
@@ -98,6 +99,18 @@ __global__ void convolve(B *src, B *delta, B *base, B *out, int width, int side,
     if (mirror)
         mirror[i] = res;
 }
+__global__ void residual(B *hidden, const B *projection, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        hidden[i] = __hadd(hidden[i], projection[i]);
+}
+#ifdef FASTMUSE_SM75
+__global__ void embedQ8(const B *tokens, B *hidden, const Row *anchors, int width) {
+    int r = blockIdx.x, id = r % width ? Mask : anchors[r / width].id;
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        hidden[r * H + i] = q8Embedding(tokens, id, i);
+}
+#endif
 __global__ void embed(const B *__restrict__ tokens, B *__restrict__ hidden, const Row *__restrict__ anchors,
                       int width) {
     int r = blockIdx.x;
@@ -339,6 +352,13 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int start = blockIdx.x * width;
     Row anchor = anchors[blockIdx.x];
+    if (!pred) {
+        if (tid < width)
+            proposals[start + tid] = tid ? Row{top16[(blockIdx.x * (width - 1) + tid - 1) * Top].token,
+                                               anchor.slot, anchor.pos + tid}
+                                         : anchor;
+        return;
+    }
     __shared__ float scores[Top];
     __shared__ int previous;
     if (!tid) {
@@ -448,8 +468,10 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
     for (auto &l : w.layers)
         l.cache = space.take<B>(size_t(d.batch) * w.capacity * kvWidth);
     w.features = space.take<B>(size_t(m) * DraftLayers * H);
-    w.dynamic = space.take<B>(outputs * Dynamic);
-    w.projection = space.take<B>(outputs * Rank);
+    if (w.selector) {
+        w.dynamic = space.take<B>(outputs * Dynamic);
+        w.projection = space.take<B>(outputs * Rank);
+    }
     w.anchors = space.take<Row>(d.batch);
     w.candidates = space.take<Result>(outputs * Top);
     w.tiles = space.take<Result>(outputs * Top * tileSlots);
@@ -463,22 +485,22 @@ void appendDraft(Device &d, int m) {
         bool smallRows = m <= TuringSmallRows;
         if (smallRows) {
             forkPeer(d);
-            linearBf(peer, peer.draft.features, w.otherFc, a.proj + H / 2, m, H / 2, H * DraftLayers, H);
+            draftLinear(peer, peer.draft.features, w.otherFc, a.proj + H / 2, m, H / 2, H * DraftLayers, H);
             GPU(cudaSetDevice(d.device));
-            linearBf(d, w.features, w.fc, a.proj, m, H / 2, H * DraftLayers, H);
+            draftLinear(d, w.features, w.fc, a.proj, m, H / 2, H * DraftLayers, H);
             joinPeer(d);
             normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x, 0, peerNormBuffer(d));
             forkPeer(d);
             for (int i = 0; i < DraftLayers; ++i) {
                 auto &l = w.layers[i];
-                linearBf(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, m, DraftKV, H, DraftKV);
+                draftLinear(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, m, DraftKV, H, DraftKV);
                 positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
                     peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
             }
             GPU(cudaSetDevice(d.device));
             for (int i = 0; i < DraftLayers; ++i) {
                 auto &l = w.layers[i];
-                linearBf(d, a.x, l.kv(), a.packed, m, DraftKV, H, DraftKV);
+                draftLinear(d, a.x, l.kv(), a.packed, m, DraftKV, H, DraftKV);
                 positions<true, true><<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache,
                                                                         a.row, w.capacity, 1);
             }
@@ -522,14 +544,14 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm) {
     if (d.sent) {
         auto &peer = *d.peer;
         forkPeer(d);
-        gateUpBf(peer, peerNormBuffer(d), l.otherGate, peer.t.mid + F / 2, a.mid + F / 2, m);
+        draftGateUp(peer, peerNormBuffer(d), l.otherGate, peer.t.mid + F / 2, a.mid + F / 2, m);
         GPU(cudaSetDevice(d.device));
-        gateUpBf(d, a.proj, l.gateup, a.mid, peer.t.mid, m);
+        draftGateUp(d, a.proj, l.gateup, a.mid, peer.t.mid, m);
         barrierPeer(d);
         GPU(cudaSetDevice(peer.device));
-        linearBf(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H);
+        draftLinear(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H);
         GPU(cudaSetDevice(d.device));
-        linearBf(d, a.mid, l.down, a.proj, m, H / 2, F, H);
+        draftLinear(d, a.mid, l.down, a.proj, m, H / 2, F, H);
         joinPeer(d);
         return;
     }
@@ -544,7 +566,12 @@ void propose(Device &d, int batch, int width) {
     auto &a = d.t;
     int m = batch * width;
     auto stream = d.stream;
-    embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
+#ifdef FASTMUSE_SM75
+    if (d.q8)
+        embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
+    else
+#endif
+        embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
     for (int li = 0; li < DraftLayers; ++li) {
         auto &l = w.layers[li];
         for (int j = 0; j < 2; j++) {
@@ -553,15 +580,19 @@ void propose(Device &d, int batch, int width) {
 #else
             B *peerIn = nullptr;
 #endif
-            normalize<><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, a.x, 0, peerIn);
-            densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
-            convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.x, w.dynamic, l.base[j], a.proj, width, 0, peerIn);
+            normalize<>
+                <<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0, peerIn);
+            if (l.kernel[j]) {
+                densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
+                convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.x, w.dynamic, l.base[j], a.proj, width, 0,
+                                                               peerIn);
+            }
             if (!j) {
 #ifdef FASTMUSE_SM75
                 if (d.sent) {
                     auto &peer = *d.peer;
                     forkPeer(d);
-                    linearBf(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H, DraftQKV / 2);
+                    draftLinear(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H, DraftQKV / 2);
                     positions<false, true><<<dim3(m, 6), 128, 0, peer.stream>>>(
                         peer.t.packed, l.qnorm, l.knorm, nullptr, w.anchors, w.capacity, width);
                     if (m <= 16) {
@@ -576,7 +607,7 @@ void propose(Device &d, int batch, int width) {
                             peer.t.mid + Q / 2, nullptr, a.attention + Q / 2);
                     }
                     GPU(cudaSetDevice(d.device));
-                    linearBf(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2);
+                    draftLinear(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2);
                     positions<false, true><<<dim3(m, 6), 128, 0, stream>>>(a.packed, l.qnorm, l.knorm, nullptr,
                                                                            w.anchors, w.capacity, width);
                     if (m <= 16) {
@@ -590,9 +621,9 @@ void propose(Device &d, int batch, int width) {
                     }
                     barrierPeer(d);
                     GPU(cudaSetDevice(peer.device));
-                    linearBf(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H);
+                    draftLinear(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H);
                     GPU(cudaSetDevice(d.device));
-                    linearBf(d, a.attention, l.o, a.proj, m, H / 2, Q, H);
+                    draftLinear(d, a.attention, l.o, a.proj, m, H / 2, Q, H);
                     joinPeer(d);
                 } else
 #endif
@@ -618,7 +649,11 @@ void propose(Device &d, int batch, int width) {
             } else {
                 draftFfn(d, l, m, false);
             }
-            convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.proj, w.dynamic, l.base[j], a.hidden, width, 1);
+            if (l.kernel[j])
+                convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.proj, w.dynamic, l.base[j], a.hidden, width,
+                                                               1);
+            else
+                residual<<<m * H / 256, 256, 0, stream>>>(a.hidden, a.proj, m * H);
         }
     }
     int n = m - batch;
@@ -627,13 +662,14 @@ void propose(Device &d, int batch, int width) {
         auto &peer = *d.peer;
         normalize<true><<<n, 512, 0, stream>>>(a.hidden, w.norm, a.selected, width, peerNormBuffer(d));
         forkPeer(d);
-        linearBf(peer, peerNormBuffer(d), d.model.otherHead, peer.t.scores, n, Vocab / 2, H, Vocab / 2);
+        vocabLinear(peer, peerNormBuffer(d), d.model.otherHead, peer.t.scores, n, Vocab / 2);
         rankTile<Top, Tile, false>
             <<<dim3(HalfTiles, n), 256, 0, peer.stream>>>(peer.t.scores, nullptr, nullptr, w.tiles, Vocab / 2,
                                                           Vocab / 2, Vocab / 2, HalfTiles, 2 * HalfTiles);
         GPU(cudaSetDevice(d.device));
-        dense(d, a.selected, w.selector, w.projection, n, Rank, H);
-        linearBf(d, a.selected, d.model.head, a.scores, n, Vocab / 2, H, Vocab);
+        if (w.selector)
+            dense(d, a.selected, w.selector, w.projection, n, Rank, H);
+        vocabLinear(d, a.selected, d.model.head, a.scores, n, Vocab);
         rankTile<Top, Tile, false><<<dim3(HalfTiles, n), 256, 0, stream>>>(
             a.scores, nullptr, nullptr, w.tiles, Vocab / 2, Vocab, 0, 0, 2 * HalfTiles);
         joinPeer(d);
@@ -675,14 +711,14 @@ void warmDense(Device &d, int m, int outputs) {
             forkPeer(d);
             for (auto &l : w.layers) {
                 if (smallRows)
-                    linearBf(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, n, DraftKV, H, DraftKV);
+                    draftLinear(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, n, DraftKV, H, DraftKV);
                 else
                     runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, n);
             }
             GPU(cudaSetDevice(d.device));
             for (auto &l : w.layers) {
                 if (smallRows)
-                    linearBf(d, t.x, l.kv(), t.packed, n, DraftKV, H, DraftKV);
+                    draftLinear(d, t.x, l.kv(), t.packed, n, DraftKV, H, DraftKV);
                 else
                     runDraftKvPrefill(d, t.x, l.kv(), t.packed, n);
             }
@@ -697,13 +733,16 @@ void warmDense(Device &d, int m, int outputs) {
         if (n > outputs)
             continue;
         for (auto &l : w.layers) {
-            densePair(d, t.x, l.kernel[0], l.otherKernel[0], w.dynamic, n, Dynamic, H);
-            densePair(d, t.x, l.kernel[1], l.otherKernel[1], w.dynamic, n, Dynamic, H);
+            if (l.kernel[0]) {
+                densePair(d, t.x, l.kernel[0], l.otherKernel[0], w.dynamic, n, Dynamic, H);
+                densePair(d, t.x, l.kernel[1], l.otherKernel[1], w.dynamic, n, Dynamic, H);
+            }
             densePair(d, t.proj, l.qkv, l.otherQkv, t.packed, n, DraftQKV, H);
             densePair(d, t.attention, l.o, l.otherO, t.proj, n, H, Q);
             draftFfn(d, l, n, true);
         }
-        dense(d, t.selected, w.selector, w.projection, n, Rank, H);
+        if (w.selector)
+            dense(d, t.selected, w.selector, w.projection, n, Rank, H);
     }
     GPU(cudaStreamSynchronize(d.stream));
 }

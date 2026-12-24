@@ -1,5 +1,6 @@
 #include "fastmuse.h"
 #include "metadata.h"
+#include "gguf.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -99,11 +100,12 @@ int main(int argc, char **argv) {
     }
     Config c;
     c.model = argv[1];
-    // CTest supplies only the model directory. W8A8 needs both SM75 ranks.
+    // CTest supplies only the model directory. INT8 needs both SM75 ranks.
+    const bool ggufModel = gguf::modelFile(c.model);
     bool w8a8 = false;
-    if (argc == 2)
+    if (argc == 2 && !ggufModel)
         meta::validateConfig(c.model, false, &w8a8);
-    if (argc >= 4 || w8a8)
+    if (argc >= 4 || w8a8 || ggufModel)
         c.peer = 1;
     if (argc == 5)
         c.draft = argv[4];

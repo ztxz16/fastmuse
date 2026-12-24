@@ -1,5 +1,6 @@
 #include "core.h"
 #include "metadata.h"
+#include "gguf.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -207,7 +208,8 @@ struct Engine::Impl {
         int canRead = 0, canWrite = 0;
         GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
         GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
-        require(!d.w8a8 || (canRead && canWrite), "W8A8 requires bidirectional TP2 peer access");
+        require(!(d.w8a8 || d.q8 || d.q8Draft) || (canRead && canWrite),
+                "INT8 models require bidirectional TP2 peer access");
         createPlans(peer);
 #endif
         auto allocate = [&] {
@@ -222,8 +224,10 @@ struct Engine::Impl {
 #endif
             peer.t.proj = peerSpace.take<B>(projected);
 #ifdef FASTMUSE_SM75
-            if (canRead && canWrite)
+            if (canRead && canWrite) {
                 peer.t.mid = peer.t.x;
+                peer.draft.capacity = layout.draftKv;
+            }
             planTuring(peer, peerSpace, m, true, canRead && canWrite, true);
             if (canRead && canWrite) {
                 peer.t.packed = peer.t.proj;
@@ -239,7 +243,6 @@ struct Engine::Impl {
                     l.cache = peerSpace.take<B>(size_t(config.batch) * l.cap * KV);
                 }
                 if (config.draft) {
-                    peer.draft.capacity = layout.draftKv;
                     for (auto &l : peer.draft.layers)
                         l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
                     peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
@@ -291,12 +294,17 @@ struct Engine::Impl {
 #endif
         // Both ranks need the quantization format before planning their scratch space.
         bool w8a8 = false;
-        require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
+        bool gg = gguf::modelFile(c.model), ggDraft = c.draft && gguf::modelFile(c.draft);
+        if (!gg)
+            require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
+        require(!c.mmproj || (gg && c.media), "--mmproj requires a GGUF model and media input");
 #ifdef FASTMUSE_SM75
-        require(!w8a8 || c.peer >= 0, "W8A8 requires two SM75 devices");
+        require(!(w8a8 || gg || ggDraft) || c.peer >= 0, "INT8 models require two SM75 devices");
         peer.w8a8 = d.w8a8 = w8a8;
+        peer.q8 = d.q8 = gg;
+        peer.q8Draft = d.q8Draft = ggDraft;
 #else
-        require(!w8a8, "W8A8 requires the SM75 TP2 backend");
+        require(!(w8a8 || gg || ggDraft), "INT8 models require the SM75 TP2 backend");
 #endif
         config = c;
         layout = Layout(c);
@@ -442,6 +450,9 @@ Engine::~Engine() = default;
 size_t Engine::bytes() const {
     return p->space.used + p->weights.used + p->peerSpace.used + p->peerWeights.used;
 }
+bool Engine::supportsVideo() const {
+    return p->d.vision.limit > 0 && !p->d.vision.mergedPatch;
+}
 void Engine::image(int slot, int offset, const unsigned char *pair, int height, int width) {
     auto &s = *p;
     auto &v = s.d.vision;
@@ -450,7 +461,10 @@ void Engine::image(int slot, int offset, const unsigned char *pair, int height, 
                 int64_t(height / 28) * (width / 28) <= std::min(v.limit - offset, 4096),
             "Image exceeds feature budget");
     auto stream = s.d.stream;
-    GPU(cudaMemcpyAsync(v.pixels, pair, size_t(height) * width * 6, cudaMemcpyHostToDevice, stream));
+    size_t bytes = size_t(height) * width * 3;
+    require(!v.mergedPatch || !memcmp(pair, pair + bytes, bytes),
+            "Merged GGUF projector supports still images only");
+    GPU(cudaMemcpyAsync(v.pixels, pair, v.mergedPatch ? bytes : bytes * 2, cudaMemcpyHostToDevice, stream));
     encodeFrame(s.d, slot, offset, height / 14, width / 14);
     GPU(cudaStreamSynchronize(stream));
 }

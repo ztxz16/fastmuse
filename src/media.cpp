@@ -143,7 +143,7 @@ Media::~Media() {
     posix_spawn_file_actions_destroy(&actions);
 }
 bool Media::append(Buffer &p, View source, bool video, bool local) {
-    if (!cap)
+    if (!cap || (video && !engine.supportsVideo()))
         return false;
     if (!local && !decode64(fd, source))
         return false;

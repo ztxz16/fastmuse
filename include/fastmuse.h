@@ -12,6 +12,7 @@ struct Config {
     int lookahead = 7;
     int peer = -1, media = 0;
     bool window = true, graphs = true, cpu = false, prefix = false;
+    const char *mmproj = nullptr;
 };
 struct Row {
     int id, slot, pos, feature = -1;
@@ -49,6 +50,7 @@ class Engine {
     // Two interleaved RGB24 frames resized to a multiple of 28. The
     // projected features remain in this slot until its prompt is consumed.
     void image(int slot, int offset, const unsigned char *pair, int height, int width);
+    bool supportsVideo() const;
     size_t bytes() const;
     struct Impl;
 

@@ -33,6 +33,13 @@ inline void require(bool ok, const char *msg) {
         throw std::runtime_error(msg);
     }
 }
+// Q8_0 on Turing. A tile contains 16 rows of one 32-column group.
+// Each half warp can read a contiguous sequence of signed bytes.
+struct alignas(16) Q8Tile {
+    int8_t q[16][32];
+    uint16_t d[16];
+};
+static_assert(sizeof(Q8Tile) == 16 * 34);
 struct Matrix {
     uint8_t *w = nullptr;
     float *s = nullptr;
@@ -50,8 +57,10 @@ struct DraftLayer {
     B *otherGate = nullptr, *otherDown = nullptr;
     B *otherKernel[2]{}, *otherQkv = nullptr, *otherO = nullptr;
     // Head-sharded TP puts half of Q, K, and V on each rank.
-    B *kv() const { return qkv + (otherQkv ? Q / 2 : Q) * H; }
-    B *otherKv() const { return otherQkv + (Q / 2) * H; }
+    // Set explicitly for packed GGUF shards, whose row stride is not H BF16 values.
+    B *packedKv = nullptr, *packedPeerKv = nullptr;
+    B *kv() const { return packedKv ? packedKv : qkv + (otherQkv ? Q / 2 : Q) * H; }
+    B *otherKv() const { return packedPeerKv ? packedPeerKv : otherQkv + (Q / 2) * H; }
     B *pre, *post, *kernel[2], *base[2], *qkv, *qnorm, *knorm, *o, *gateup, *down, *cache;
 };
 struct Draft {
@@ -67,6 +76,7 @@ struct VisionLayer {
     B *norm[2], *shift[2], *weight[4], *bias[4];
 };
 struct Vision {
+    bool q8 = false, mergedPatch = false;
     VisionLayer layer[VisionDepth]{};
     B *embedding, *pos, *pre, *preBias, *post, *postBias, *fc1, *fc2, *project;
     B *hidden, *normal, *packed, *att, *mid, *features;
@@ -95,7 +105,7 @@ struct Workspace {
 };
 struct Device {
 #ifdef FASTMUSE_SM75
-    bool w8a8 = false;
+    bool w8a8 = false, q8 = false, q8Draft = false;
 #endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
@@ -160,6 +170,7 @@ void createPlans(Device &);
 // Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 void packTuring(Device &);
+void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
@@ -180,8 +191,9 @@ B *peerNormBuffer(Device &);
 void forkPeer(Device &);
 void joinPeer(Device &);
 void barrierPeer(Device &);
-void linearBf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride = 0, B *mirror = nullptr);
-void gateUpBf(Device &, B *x, B *w, B *y, B *mirror, int m);
+void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
+void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
+void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
 void gatherScoresTuring(Device &, int rows);
 #endif
 void freePlans(Device &);
