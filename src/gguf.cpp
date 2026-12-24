@@ -238,15 +238,11 @@ void Reader::read(const fs::path &path, bool vocabulary, int part) {
             shape[j] = int(d);
         }
         auto type = Type(c.get<uint32_t>());
-        size_t bytes = elements * 2;
-        if (type == Q8_0) {
-            check(shape.back() % 32 == 0, "Misaligned GGUF Q8_0 row");
-            bytes = elements / 32 * 34;
-        } else if (type == F32)
-            bytes *= 2;
-        else if (type != BF16 && type != F16)
-            throw std::invalid_argument("Unsupported GGUF tensor type " + std::to_string(type) + " for " +
-                                        name);
+        size_t stride = rowBytes(type, shape.back());
+        if (!stride)
+            throw std::invalid_argument("Unsupported or misaligned GGUF type " + std::to_string(type) +
+                                        " for " + name);
+        size_t bytes = elements / shape.back() * stride;
         auto off = c.get<uint64_t>();
         check(off % alignment == 0, "Misaligned GGUF tensor");
         auto [it, added] = tensors.emplace(name, Tensor{fd, off, bytes, type, std::move(shape)});

@@ -190,9 +190,14 @@ void encodeFrame(Device &d, int slot, int offset, int h, int w) {
     auto stream = d.stream;
     auto gemm = [&](B *in, B *weight, B *out, int cols, int k, B *bias = nullptr, bool gelu = false,
                     bool add = false) {
+        if (d.gg.projector == GGLayout::Native && weight != v.embedding) {
+            require(ggLinear(d, weight, in, out, n, cols, k, stream, bias, gelu, add),
+                    "Missing GGUF projector");
+            return;
+        }
         dim3 grid(cols / 64, (n + 15) / 16);
 #ifdef FASTMUSE_SM75
-        if (v.q8 && weight != v.embedding)
+        if (d.gg.projector == GGLayout::Q8Tiles && weight != v.embedding)
             multiply<true><<<grid, 128, 0, stream>>>(in, weight, bias, out, n, cols, k, gelu, add);
         else
 #endif

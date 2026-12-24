@@ -52,7 +52,7 @@ target_link_options(firewall INTERFACE -Wl,-z,now)
 add_library(fastmuse_core STATIC
     src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
     src/cpu.cpp ${linear}
-    src/attention.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
+    src/attention.cu src/gglinear.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
 )
 target_include_directories(fastmuse_core PUBLIC include PRIVATE ${PCRE_INCLUDE})
 target_include_directories(fastmuse_core SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
@@ -73,6 +73,7 @@ set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS "-march=nativ
 
 install(TARGETS fastmuse RUNTIME DESTINATION bin)
 install(FILES README.md VALIDATION.md LICENSE NOTICE DESTINATION share/doc/fastmuse)
+install(FILES third_party/ggml/LICENSE DESTINATION share/doc/fastmuse RENAME GGML-LICENSE.txt)
 install(FILES third_party/cutlass/LICENSE.txt DESTINATION share/doc/fastmuse RENAME CUTLASS-LICENSE.txt)
 
 include(CTest)
@@ -92,6 +93,11 @@ if(BUILD_TESTING)
         target_link_libraries(test_projection PRIVATE FastMuse::runtime)
         add_test(NAME projection COMMAND test_projection)
     endif()
+    add_executable(test_gglinear tests/gglinear.cpp)
+    target_include_directories(test_gglinear PRIVATE src)
+    target_link_libraries(test_gglinear PRIVATE FastMuse::runtime)
+    add_test(NAME gglinear COMMAND test_gglinear)
+    set_tests_properties(gglinear PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_runtime tests/runtime.cpp)
     target_link_libraries(test_runtime PRIVATE FastMuse::runtime)
     target_include_directories(test_runtime PRIVATE src)

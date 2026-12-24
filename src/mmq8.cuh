@@ -2,7 +2,7 @@ namespace {
 // Verification emits a score for every row. It must keep the original
 // target activation precision even when the packed batch is large.
 bool useQ8Mma(const Device &d, int m, bool prefill) {
-    return d.q8 && prefill && m >= 192;
+    return d.gg.target == GGLayout::Q8Tiles && prefill && m >= 192;
 }
 
 // Quantize 32 consecutive values across four lanes. Each lane contributes

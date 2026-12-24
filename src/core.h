@@ -1,5 +1,6 @@
 #pragma once
 #include "layout.h"
+#include "gguf.h"
 #include <cuda_runtime_api.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -76,7 +77,7 @@ struct VisionLayer {
     B *norm[2], *shift[2], *weight[4], *bias[4];
 };
 struct Vision {
-    bool q8 = false, mergedPatch = false;
+    bool mergedPatch = false;
     VisionLayer layer[VisionDepth]{};
     B *embedding, *pos, *pre, *preBias, *post, *postBias, *fc1, *fc2, *project;
     B *hidden, *normal, *packed, *att, *mid, *features;
@@ -103,9 +104,29 @@ struct Workspace {
     int *indices;
     void *blasSpace;
 };
+// Keys are the original device pointers. A logical QKV/GateUp matrix may
+// contain a different GGML block type at each projection boundary.
+struct GGPart {
+    gguf::Type type;
+    int rows, cols;
+};
+// Keep the validated readers alive only through weight transfer. The backend
+// chooses the physical layout using these same headers, never by reopening files.
+struct GGFiles {
+    std::unique_ptr<gguf::Reader> target, assistant, projector;
+    explicit GGFiles(const Config &);
+};
+enum class GGLayout { None, Native, Q8Tiles };
+struct GGWeights {
+    GGLayout target = GGLayout::None, draft = GGLayout::None, projector = GGLayout::None;
+    gguf::Type embedding = gguf::BF16;
+    cudaEvent_t start = nullptr, done = nullptr;
+    std::map<const void *, GGPart> parts;
+};
 struct Device {
+    GGWeights gg;
 #ifdef FASTMUSE_SM75
-    bool w8a8 = false, q8 = false, q8Draft = false;
+    bool w8a8 = false;
 #endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
@@ -124,6 +145,7 @@ struct Allocation {
     bool cpu = false;
     int device = 0;
     size_t used = 0;
+    static constexpr size_t aligned(size_t bytes) { return (bytes + 255) & ~size_t(255); }
     Allocation() = default;
     ~Allocation() {
         if (!ptr)
@@ -141,7 +163,7 @@ struct Allocation {
     Allocation(const Allocation &) = delete;
     template <typename T> T *take(size_t count) {
         size_t start = used;
-        used += (sizeof(T) * count + 255) & ~size_t(255);
+        used += aligned(sizeof(T) * count);
         return ptr ? reinterpret_cast<T *>(static_cast<char *>(ptr) + start) : nullptr;
     }
     void reserve() {
@@ -157,7 +179,10 @@ struct Allocation {
     }
 };
 constexpr size_t BlasBytes = 32u << 20;
-void load(const Config &, Device &, Allocation &, Allocation &);
+bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, cudaStream_t,
+              B *bias = nullptr, bool gelu = false, bool add = false, int stride = 0);
+void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);
+void load(const Config &, const GGFiles &, Device &, Allocation &, Allocation &);
 void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);
 void cpuInit(int);
 void activate(Device &, int rows, bool pack);
@@ -169,6 +194,7 @@ void createPlans(Device &);
 #ifdef FASTMUSE_SM75
 // Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
+bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);

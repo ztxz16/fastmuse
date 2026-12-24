@@ -148,7 +148,7 @@ struct Engine::Impl {
 #endif
             l.cache = space.take<B>(size_t(c.batch) * l.cap * 2 * channels);
         }
-        if (c.peer >= 0 && !d.sent)
+        if (c.peer >= 0 && !d.sent && !d.gg.start)
             a.q = space.take<B>(m * F);
         a.hidden = space.take<B>(m * H);
         a.x = space.take<B>(m * H);
@@ -170,8 +170,10 @@ struct Engine::Impl {
         a.scores = space.take<B>(outputs * Vocab);
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
-        a.scales = space.take<float>(m * F / 128);
-        a.quant = space.take<uint8_t>(m * F);
+        if (d.gg.target == GGLayout::None) {
+            a.scales = space.take<float>(m * F / 128);
+            a.quant = space.take<uint8_t>(m * F);
+        }
 #endif
         a.results = space.take<Result>(outputs);
         a.row = space.take<Row>(m);
@@ -182,14 +184,15 @@ struct Engine::Impl {
             a.choices = space.take<Result>(outputs * SampleTop);
             a.softcapTable = space.take<float>(65536);
             a.cappedOrder = space.take<uint16_t>(65536);
-            planTuring(d, space, m, d.peer != nullptr, d.sent != nullptr, false);
+            if (d.gg.target != GGLayout::Native || (c.draft && d.gg.draft == GGLayout::None))
+                planTuring(d, space, m, d.peer != nullptr, d.sent != nullptr, false);
         }
 #endif
     }
-    void initCpu() {
+    void initCpu(const GGFiles &files) {
         weights.cpu = space.cpu = true;
         cpuInit(config.threads);
-        load(config, d, weights, peerWeights);
+        load(config, files, d, weights, peerWeights);
         plan();
         space.reserve();
         plan();
@@ -198,38 +201,44 @@ struct Engine::Impl {
         host.indices = d.t.indices;
         host.rows = d.t.row;
     }
-    void initPeer() {
+    void initPeer(const GGFiles &files) {
         int m = layout.rows;
         GPU(cudaSetDevice(config.peer));
         GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
         peer.device = config.peer;
         peer.batch = config.batch;
-#ifdef FASTMUSE_SM75
-        int canRead = 0, canWrite = 0;
-        GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
+        int canWrite = 0;
         GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
-        require(!(d.w8a8 || d.q8 || d.q8Draft) || (canRead && canWrite),
-                "INT8 models require bidirectional TP2 peer access");
+#ifdef FASTMUSE_SM75
+        int canRead = 0;
+        GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
+        const bool direct = canRead && canWrite && selectTuringTP(files, d.gg);
+        require(!d.w8a8 || direct, "W8A8 requires compatible projections and bidirectional TP2 peer access");
+        peer.gg.target = d.gg.target;
+        peer.gg.draft = d.gg.draft;
         createPlans(peer);
 #endif
+        // Native GGUF needs only the second GPU to access the main GPU's activations.
+        const bool ggPeer = d.gg.target == GGLayout::Native && canWrite;
         auto allocate = [&] {
 #ifdef FASTMUSE_SM75
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #endif
             peer.t.x = peerSpace.take<B>(m * F);
-            int projected = m * F;
+            int projected = ggPeer ? 0 : m * F;
 #ifdef FASTMUSE_SM75
-            if (canRead && canWrite)
+            if (direct)
                 projected = std::max(m * H, std::min(m, TuringSmallRows) * F);
 #endif
             peer.t.proj = peerSpace.take<B>(projected);
 #ifdef FASTMUSE_SM75
-            if (canRead && canWrite) {
+            if (direct) {
                 peer.t.mid = peer.t.x;
                 peer.draft.capacity = layout.draftKv;
             }
-            planTuring(peer, peerSpace, m, true, canRead && canWrite, true);
-            if (canRead && canWrite) {
+            if (d.gg.target != GGLayout::Native)
+                planTuring(peer, peerSpace, m, true, direct, true);
+            if (direct) {
                 peer.t.packed = peer.t.proj;
                 peer.t.hidden = peerSpace.take<B>(std::min(m, TuringSmallRows) * H);
                 peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
@@ -249,8 +258,10 @@ struct Engine::Impl {
                 }
             }
 #else
-            peer.t.quant = peerSpace.take<uint8_t>(m * F);
-            peer.t.scales = peerSpace.take<float>(m * F / 128);
+            if (d.gg.target == GGLayout::None) {
+                peer.t.quant = peerSpace.take<uint8_t>(m * F);
+                peer.t.scales = peerSpace.take<float>(m * F / 128);
+            }
 #endif
         };
         allocate();
@@ -260,22 +271,27 @@ struct Engine::Impl {
         GPU(cudaMemsetAsync(peerSpace.ptr, 0, peerSpace.used, peer.stream));
 #endif
         GPU(cudaSetDevice(config.device));
+        auto link = [](Device &src, int other, cudaEvent_t *event) {
+            GPU(cudaSetDevice(src.device));
+            auto status = cudaDeviceEnablePeerAccess(other, 0);
+            if (status == cudaErrorPeerAccessAlreadyEnabled)
+                cudaGetLastError();
+            else
+                GPU(status);
+            GPU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+        };
+        if (ggPeer) {
+            link(peer, d.device, &d.gg.done);
+            GPU(cudaSetDevice(d.device));
+            GPU(cudaEventCreateWithFlags(&d.gg.start, cudaEventDisableTiming));
 #ifdef FASTMUSE_SM75
-        if (canRead && canWrite) {
-            auto link = [](Device &src, int other, cudaEvent_t *event) {
-                GPU(cudaSetDevice(src.device));
-                auto status = cudaDeviceEnablePeerAccess(other, 0);
-                if (status == cudaErrorPeerAccessAlreadyEnabled)
-                    cudaGetLastError();
-                else
-                    GPU(status);
-                GPU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
-            };
+        } else if (direct) {
             link(peer, d.device, &d.received);
             link(d, peer.device, &d.sent);
-        } else
 #endif
+        } else {
             GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
+        }
         d.peer = &peer;
     }
     void init(const Config &c) {
@@ -287,47 +303,38 @@ struct Engine::Impl {
         require(c.media >= 0 && c.media <= MaxContext && !(c.cpu && c.media),
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
-#ifdef FASTMUSE_SM75
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
-#else
-        require(!c.draft || (!c.cpu && c.peer < 0), "DFlash2 requires a single GPU");
-#endif
-        // Both ranks need the quantization format before planning their scratch space.
+        const GGFiles files(c);
+        if (files.target)
+            d.gg.target = GGLayout::Native;
+        if (files.assistant)
+            d.gg.draft = GGLayout::Native;
+        if (files.projector)
+            d.gg.projector = GGLayout::Native;
         bool w8a8 = false;
-        bool gg = gguf::modelFile(c.model), ggDraft = c.draft && gguf::modelFile(c.draft);
-        if (!gg)
+        if (!files.target)
             require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
-        require(!c.mmproj || (gg && c.media), "--mmproj requires a GGUF model and media input");
 #ifdef FASTMUSE_SM75
-        require(!(w8a8 || gg || ggDraft) || c.peer >= 0, "INT8 models require two SM75 devices");
+        require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;
-        peer.q8 = d.q8 = gg;
-        peer.q8Draft = d.q8Draft = ggDraft;
 #else
-        require(!(w8a8 || gg || ggDraft), "INT8 models require the SM75 TP2 backend");
+        require(!w8a8, "W8A8 requires the SM75 TP2 backend");
 #endif
         config = c;
         layout = Layout(c);
         d.batch = c.batch;
         d.device = c.device;
         if (c.cpu) {
-            initCpu();
+            initCpu(files);
             return;
         }
         GPU(cudaSetDevice(c.device));
         GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
         auto t = Clock::now();
-#ifdef FASTMUSE_SM75
-        // Direct TP has a different weight and cache layout. Establish
-        // bidirectional access before planning either rank's weights.
+        // Decide the physical layout before planning either rank's weights.
         if (c.peer >= 0)
-            initPeer();
-        load(c, d, weights, peerWeights);
-#else
-        load(c, d, weights, peerWeights);
-        if (c.peer >= 0)
-            initPeer();
-#endif
+            initPeer(files);
+        load(c, files, d, weights, peerWeights);
         fprintf(stderr, "load_ms=%.2f weights_bytes=%zu\n",
                 std::chrono::duration<double, std::milli>(Clock::now() - t).count(),
                 weights.used + peerWeights.used);
@@ -389,6 +396,8 @@ struct Engine::Impl {
             return;
         if (peer.stream) {
             GPU(cudaSetDevice(peer.device));
+            if (d.gg.done)
+                cudaEventDestroy(d.gg.done);
             if (d.received)
                 cudaEventDestroy(d.received);
 #ifdef FASTMUSE_SM75
@@ -399,6 +408,8 @@ struct Engine::Impl {
         }
         if (d.sent)
             cudaEventDestroy(d.sent);
+        if (d.gg.start)
+            cudaEventDestroy(d.gg.start);
         if (d.stage)
             cudaFreeHost(d.stage);
         if (d.stream)
@@ -493,9 +504,9 @@ void Engine::warm() {
 #ifdef FASTMUSE_SM75
         // Only direct P2P links can fork and join both streams in a graph.
         // Larger batches dispatch tiled prefill kernels or individual GEMM plans.
-        bool capture = s.config.graphs && (!s.d.peer || s.d.sent) && n <= TuringSmallRows;
+        bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start) && n <= TuringSmallRows;
 #else
-        bool capture = s.config.graphs && !s.d.peer;
+        bool capture = s.config.graphs && (!s.d.peer || s.d.gg.start);
 #endif
         s.prepare(n, n, capture);
         if (s.config.draft) {
@@ -508,6 +519,9 @@ void Engine::warm() {
     // CUDA may lazily load a kernel on its first launch. Exercise each
     // dispatch boundary, including small tail chunks and packed verification.
     int maxRows = std::min(std::max(s.config.chunk, s.layout.outputs), s.config.context * s.config.batch);
+    // Packed Q4_K and Q8_0 leave the short dot kernel at 33 rows.
+    if (s.d.gg.target == GGLayout::Native && maxRows >= 33)
+        s.prepare(33, 1, false);
     for (int n : {2, 3, 4, 5, 8, 9, 17, 192, 257}) {
         if (n <= maxRows && !(n <= 8 && n <= s.config.batch))
             s.prepare(n, 1, false);

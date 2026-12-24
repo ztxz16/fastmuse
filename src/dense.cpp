@@ -53,6 +53,8 @@ void freePlans(Device &d) {
     delete d.plans;
 }
 void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
+    if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k, d.stream))
+        return;
     auto &store = *d.plans;
     int m = bucket(rows);
     int i = 0;

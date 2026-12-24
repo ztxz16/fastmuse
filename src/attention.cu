@@ -100,7 +100,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 #else
     if (splits > 1)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
-    if (m >= 8 && !d.peer)
+    if (m >= 8 && !d.peer && d.gg.target == GGLayout::None)
         groupedAttention<true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
             a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, a.partial, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);

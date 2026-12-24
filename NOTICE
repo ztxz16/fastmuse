@@ -11,3 +11,7 @@ Model weights and tokenizer files are provided separately by the user.
 Fixed-buffer HTTP JSON routines adapted from FastNano.
 FastHub Engine v1 and Launch v1 headers from FastHub 89db65e,
 with a shared RapidJSON reader, dense-model inspection and draft limits for Muse.
+
+GGUF quantization block layouts, IQ codebooks and scalar reconstruction
+adapted from FastLLM 78e1317, third_party/gguf (ggml / llama.cpp).
+The ggml authors' MIT license is included in third_party/ggml/LICENSE.

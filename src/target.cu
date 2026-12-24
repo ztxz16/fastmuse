@@ -100,8 +100,13 @@ void target(Device &d, int m, int outputs) {
     auto &model = d.model;
     auto stream = d.stream;
     auto embedding = [&](Device &rank, B *dst) {
+        if (d.gg.target == GGLayout::Native) {
+            ggEmbed(d, rank.t.row, dst, m);
+            rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
+            return;
+        }
 #ifdef FASTMUSE_SM75
-        if (d.q8) {
+        if (d.gg.target == GGLayout::Q8Tiles) {
             rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
                                                           d.vision.features, d.vision.limit);
             return;
@@ -166,7 +171,7 @@ void target(Device &d, int m, int outputs) {
 #ifdef FASTMUSE_SM75
         bool packed = false;
 #else
-        bool packed = m >= 8 && !d.peer;
+        bool packed = m >= 8 && !d.peer && d.gg.target == GGLayout::None;
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)

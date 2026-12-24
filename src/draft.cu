@@ -566,11 +566,13 @@ void propose(Device &d, int batch, int width) {
     auto &a = d.t;
     int m = batch * width;
     auto stream = d.stream;
+    if (d.gg.target == GGLayout::Native)
+        ggEmbed(d, w.anchors, a.hidden, m, width);
 #ifdef FASTMUSE_SM75
-    if (d.q8)
+    else if (d.gg.target == GGLayout::Q8Tiles)
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
-    else
 #endif
+    else
         embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
     for (int li = 0; li < DraftLayers; ++li) {
         auto &l = w.layers[li];
@@ -680,7 +682,8 @@ void propose(Device &d, int batch, int width) {
     }
 #endif
     normalize<true><<<n, 512, 0, stream>>>(a.hidden, w.norm, a.selected, width);
-    dense(d, a.selected, w.selector, w.projection, n, Rank, H);
+    if (w.selector)
+        dense(d, a.selected, w.selector, w.projection, n, Rank, H);
     dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
 #ifdef FASTMUSE_SM75
     rankTile<Top, Tile, false><<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, nullptr, nullptr, w.tiles);

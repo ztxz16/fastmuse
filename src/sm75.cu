@@ -771,6 +771,27 @@ void createPlans(Device &d) {
     GPU(cublasLtCreate(&d.plans->lt));
     GPU(cublasSetStream(d.plans->blas, d.stream));
 }
+// Head-sharded TP uses the same activation and KV layout for both networks.
+// A mixed GGUF uses the native block kernels instead. The vision encoder runs
+// independently on rank zero, so it may use either representation.
+bool selectTuringTP(const GGFiles &files, GGWeights &weights) {
+    auto supportsTiles = [](const gguf::Reader &reader) {
+        for (auto &[name, tensor] : reader.tensors)
+            if (tensor.shape.size() == 2 && tensor.type != gguf::Q8_0 && name != "v.position_embd.weight")
+                return false;
+        return true;
+    };
+    if ((files.target && !supportsTiles(*files.target)) ||
+        (files.assistant && !supportsTiles(*files.assistant)))
+        return false;
+    if (files.target)
+        weights.target = GGLayout::Q8Tiles;
+    if (files.assistant)
+        weights.draft = GGLayout::Q8Tiles;
+    if (files.projector && supportsTiles(*files.projector))
+        weights.projector = GGLayout::Q8Tiles;
+    return true;
+}
 // Interleave one stripe at a time before serving the first request.
 constexpr int PackRows = 1024;
 void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, bool secondary) {
@@ -785,7 +806,7 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
         size_t scratch = d.w8a8 ? std::max(stripe, size_t(m) * F / 2) : stripe;
         // GGUF tiles arrive in final order on both ranks. Only a separate
         // BF16 draft requires packing, even before its weights are loaded.
-        if (d.q8 && (!d.draft.capacity || d.q8Draft))
+        if (d.gg.target == GGLayout::Q8Tiles && (!d.draft.capacity || d.gg.draft == GGLayout::Q8Tiles))
             scratch = 0;
         p.weight = arena.take<__half>(scratch);
         // The peer also holds its residual and two FP32 norm weights here.
@@ -1092,7 +1113,7 @@ void packTuring(Device &d) {
     // The model is loaded before the workspace exists. Reorder once after
     // planning, on each owning stream, before any warmup or graph capture.
     auto pack = [&](Device &rank, bool right) {
-        if (!rank.q8) {
+        if (d.gg.target == GGLayout::None) {
             for (auto &l : d.model.layer)
                 for (auto w : {l.qkv, l.o, l.gateup, l.down})
                     if (rank.w8a8)
@@ -1104,7 +1125,7 @@ void packTuring(Device &d) {
                                   d.model.otherHead ? Vocab / 2 : Vocab, H);
         }
         auto &draft = d.draft;
-        if (rank.q8Draft || !draft.fc || (right && !draft.otherFc))
+        if (d.gg.draft != GGLayout::None || !draft.fc || (right && !draft.otherFc))
             return;
         auto denseWeight = [&](B *w, B *other, int n, int k) {
             packWeights<B, 8>(rank, right ? other : w, other ? n / 2 : n, k);
@@ -1183,14 +1204,14 @@ void startPair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool produc
     if (first)
         copyRows<<<(m * k + 1023) / 1024, 128, 0, peer.stream>>>(x, peer.t.hidden, m * k / 8);
     auto run = [&](Device &rank, Device &mirror, B *input, uint8_t *weight, float *scales, B *out, int offset) {
-        if (product && (d.q8 || m <= 8)) {
+        if (product && (d.gg.target == GGLayout::Q8Tiles || m <= 8)) {
             B *dst = rank.t.mid + offset, *otherDst = mirror.t.mid + offset;
-            if (d.q8)
+            if (d.gg.target == GGLayout::Q8Tiles)
                 launchSmall<false, true, true>(rank, input, weight, nullptr, dst, m, n, k, F, otherDst);
             else
                 small<true, 1, true><<<n / 16, 128, 0, rank.stream>>>(input, weight, scales, dst, m, F, k,
                                                                       otherDst);
-        } else if (d.q8)
+        } else if (d.gg.target == GGLayout::Q8Tiles)
             launchSmall<false, true>(rank, input, weight, nullptr, out, m, n, k, n);
         else
             launchSmall<true, false>(rank, input, weight, scales, out, m, n, k, n);
@@ -1203,7 +1224,7 @@ void endPair(Device &d, Matrix w, B *x, B *other, B *y, int m) {
     auto &peer = *d.peer;
     GPU(cudaSetDevice(peer.device));
     auto run = [&](Device &rank, B *input, uint8_t *weight, float *scales, B *out) {
-        if (d.q8)
+        if (d.gg.target == GGLayout::Q8Tiles)
             launchSmall<false, true>(rank, input, weight, nullptr, out, m, w.n / 2, w.k, w.n);
         else
             launchSmall<true, false>(rank, input, weight, scales, out, m, w.n / 2, w.k, w.n);
@@ -1276,7 +1297,7 @@ void runDraftFcPrefill(Device &d, int m) {
     const int grid = ((m + 127) >> 7) * ((H / 2) >> 7);
     const bool tail = (m & 127) != 0;
     auto run = [&](Device &r, B *feat, B *weights, B *outLocal, B *outRemote, int startCol) {
-        if (r.q8Draft)
+        if (r.gg.draft == GGLayout::Q8Tiles)
             fp8GemmBf16_128<2, H * DraftLayers, true, true, true, true><<<grid, 256, 32768, r.stream>>>(
                 reinterpret_cast<const __half *>(feat), reinterpret_cast<const uint8_t *>(weights), nullptr,
                 outLocal, outRemote, m, H / 2, H, startCol);
@@ -1295,7 +1316,7 @@ void runDraftFcPrefill(Device &d, int m) {
 }
 void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m) {
     const int grid = ((m + 127) >> 7) * (DraftKV >> 7);
-    if (r.q8Draft)
+    if (r.gg.draft == GGLayout::Q8Tiles)
         fp8GemmBf16_128<4, H, false, true, true, true><<<grid, 256, 32768, r.stream>>>(
             reinterpret_cast<const __half *>(x), reinterpret_cast<const uint8_t *>(w), nullptr, y, nullptr, m,
             DraftKV, DraftKV, 0);
@@ -1398,7 +1419,7 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
             if (useQ8Mma(d, m, prefill))
                 q8Project<H, false, false>(r, r.plans->input, w, r.t.packed, nullptr, m, Packed / 2, Packed / 2,
                                            0);
-            else if (d.q8)
+            else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<4, H, false, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
             else if (!tail)
@@ -1420,7 +1441,7 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
             int grid = tilesM * ((H / 2) >> 7);
             if (useQ8Mma(d, m, prefill))
                 q8Project<Q, false, true>(r, r.plans->shared, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
-            else if (d.q8)
+            else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<4, Q, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
             else if (!tail)
@@ -1463,7 +1484,7 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
             if (useQ8Mma(d, m, prefill))
                 q8Project<H, true, true>(r, r.plans->input, w, r.plans->shared, other.plans->shared, m, F, F,
                                          startCol);
-            else if (d.q8)
+            else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GateUp128<4, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.plans->shared, other.plans->shared, m, startCol);
             else if (!tail)
@@ -1482,7 +1503,7 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
             int grid = tilesM * ((H / 2) >> 7);
             if (useQ8Mma(d, m, prefill))
                 q8Project<F, false, true, true>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
-            else if (d.q8)
+            else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<2, F, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
             else if (!tail)
@@ -1502,7 +1523,7 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
     startPair(d, d.t.x, l.gateup, d.t.gateup, peer.t.proj, m, true);
 
     auto run = [&](Device &rank, B *local, int start) {
-        if (m <= 8 || d.q8)
+        if (m <= 8 || d.gg.target == GGLayout::Q8Tiles)
             return;
         int blocks = (m * (F / 2) + 1023) / 1024;
         shareProduct<<<blocks, 128, 0, rank.stream>>>(local, d.t.mid, peer.t.x, start, m * (F / 2));
@@ -1520,6 +1541,8 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
 // have each shard write its own output columns without a gather buffer.
 void densePair(Device &d, B *x, B *w, B *other, B *y, int m, int n, int k, bool peerReady) {
     if (!other) {
+        if (!d.gg.parts.empty() && ggLinear(d, w, x, y, m, n, k, d.stream))
+            return;
         linear<false>(d, x, w, nullptr, y, m, n, k);
         return;
     }
@@ -1565,20 +1588,20 @@ void barrierPeer(Device &d) {
     exchangeBarrier(d);
 }
 void draftLinear(Device &d, B *x, B *w, B *y, int m, int n, int k, int stride) {
-    if (d.q8Draft)
+    if (d.gg.draft == GGLayout::Q8Tiles)
         launchSmall<false, true>(d, x, w, nullptr, y, m, n, k, stride);
     else
         launchSmall<false, false>(d, x, w, nullptr, y, m, n, k, stride);
 }
 // The vocabulary always belongs to the target, including during drafting.
 void vocabLinear(Device &d, B *x, B *w, B *y, int m, int stride) {
-    if (d.q8)
+    if (d.gg.target == GGLayout::Q8Tiles)
         launchSmall<false, true>(d, x, w, nullptr, y, m, Vocab / 2, H, stride);
     else
         launchSmall<false, false>(d, x, w, nullptr, y, m, Vocab / 2, H, stride);
 }
 void draftGateUp(Device &d, B *x, B *w, B *y, B *mirror, int m) {
-    if (d.q8Draft)
+    if (d.gg.draft == GGLayout::Q8Tiles)
         launchSmall<false, true, true>(d, x, w, nullptr, y, m, F, H, F, mirror);
     else
         launchSmall<false, false, true>(d, x, w, nullptr, y, m, F, H, F, mirror);

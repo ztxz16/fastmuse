@@ -35,7 +35,6 @@ bool readAt(int fd, void *dst, size_t n, size_t offset) {
     }
     return true;
 }
-#ifdef FASTMUSE_SM75
 int validateGGUF(const gguf::Reader &r, bool draft) {
     const auto &strings = r.strings;
     const auto &numbers = r.numbers;
@@ -93,7 +92,6 @@ void validateVisionGGUF(const gguf::Reader &r) {
                 numbers.at("clip.vision.spatial_merge_size") == 2,
             "Wrong GGUF vision projector");
 }
-#endif
 struct Tensor {
     File *file;
     size_t offset, size;
@@ -108,7 +106,7 @@ struct Job {
     int rank;
     int cols = 0, rope = 0;
     gguf::Type type = gguf::BF16;
-    bool raw = false; // Embedding lookup reads Q8_0 blocks in file order.
+    GGLayout layout = GGLayout::None;
     int outCols = 0;
 };
 struct Import {
@@ -117,7 +115,9 @@ struct Import {
     Allocation &arena;
     Allocation *peer;
     bool w8a8 = false;
-    explicit Import(Allocation &a, Allocation *b) : arena(a), peer(b) {}
+    GGWeights &gg;
+    const GGFiles &files;
+    Import(Allocation &a, Allocation *b, GGWeights &g, const GGFiles &f) : arena(a), peer(b), gg(g), files(f) {}
     void open(File &f, const std::string &path) {
         f.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat st{};
@@ -369,53 +369,42 @@ struct Import {
             l.down = bf(p + "mlp.down_proj.weight", H, F);
         }
     }
-    // GGUF stores a scale and 32 signed bytes per block. Split and concatenate
-    // whole rows during the two layout passes; never allocate a whole CPU tensor.
-    std::unique_ptr<gguf::Reader> target, assistant, projector;
-    static size_t qbytes(size_t rows, int k) { return rows * (k / 32) * 34; }
+    // Every layout reads the same source rows. Native matrices preserve whole
+    // blocks, while floating point vectors are converted to BF16 in the window.
     void importRows(const gguf::Tensor &t, int row, int rows, int cols, void *dest, int rank, int rope = 0,
-                    bool raw = false, int outCols = 0, int colOffset = 0) {
-        const bool q8 = t.type == gguf::Q8_0;
-        size_t stride = q8 ? qbytes(1, cols) : cols * (t.type == gguf::F32 ? 4 : 2);
-        int group = rope ? rope : q8 && !raw ? 16 : 1;
-        // Non-quantized rows use the other half of the window for conversion.
-        const size_t capacity = q8 ? WindowBytes : WindowBytes / 2;
-        require(rows % group == 0 && stride * group <= capacity, "Unsupported GGUF tensor alignment");
-        if (q8 && !raw)
-            require(cols % 128 == 0 && group % 16 == 0, "Unsupported GGUF matrix width or row grouping");
+                    GGLayout layout = GGLayout::None, int outCols = 0, int colOffset = 0) {
+        const bool tiled = layout == GGLayout::Q8Tiles;
+        const size_t stride = gguf::rowBytes(t.type, cols);
+        const int group = rope ? rope : tiled ? 16 : 1;
+        const size_t capacity = tiled || (layout == GGLayout::Native && !rope) ? WindowBytes : WindowBytes / 2;
+        require(stride && row % group == 0 && rows % group == 0 && stride * group <= capacity,
+                "Unsupported GGUF tensor alignment");
+        if (tiled)
+            require(t.type == gguf::Q8_0 && cols % 128 == 0 && group % 16 == 0, "Incompatible GGUF Q8 tile");
         if (!dest)
             return;
-        int step = int(capacity / (group * stride)) * group;
+        const int step = int(capacity / (group * stride)) * group;
         for (int i = 0; i < rows; i += step) {
-            int count = std::min(step, rows - i);
-            size_t pos = q8 ? i * stride : (size_t(i) * (outCols ? outCols : cols) + colOffset) * 2;
-            Job j{t.fd,
-                  t.offset + size_t(i + row) * stride,
-                  count * stride,
-                  static_cast<char *>(dest) + pos,
-                  false,
-                  false,
-                  rank};
-            j.cols = cols;
-            j.rope = rope;
-            j.type = t.type;
-            j.raw = raw;
-            j.outCols = outCols;
-            jobs.push_back(j);
+            const size_t pos = layout == GGLayout::None
+                                   ? (size_t(i) * (outCols ? outCols : cols) + colOffset) * sizeof(B)
+                                   : i * stride;
+            jobs.push_back({t.fd, t.offset + size_t(i + row) * stride, std::min(step, rows - i) * stride,
+                            static_cast<char *>(dest) + pos, false, false, rank, cols, rope, t.type, layout,
+                            outCols});
         }
     }
-    void loadVector(gguf::Reader &reader, const std::string &name, int n, B *dest, int rope = 0) {
+    void loadVector(const gguf::Reader &reader, const std::string &name, int n, B *dest, int rope = 0) {
         auto &t = reader.tensor(name, {n});
-        require(t.type != gguf::Q8_0, "Expected unquantized GGUF vector");
+        require(gguf::format(t.type).block == 1, "Expected unquantized GGUF vector");
         importRows(t, 0, n, 1, dest, 0, rope);
     }
-    B *vector(gguf::Reader &reader, const std::string &name, int n) {
+    B *vector(const gguf::Reader &reader, const std::string &name, int n) {
         auto *dest = arena.take<B>(n);
         loadVector(reader, name, n, dest);
         return dest;
     }
     float *ggNorm(const std::string &name) {
-        auto &t = target->tensor(name + ".weight", {H});
+        auto &t = files.target->tensor(name + ".weight", {H});
         require(t.type == gguf::F32, "Expected GGUF F32 norm");
         auto *v = arena.take<float>(H);
         if (v)
@@ -423,35 +412,64 @@ struct Import {
         return v;
     }
     using Part = std::pair<std::string, int>;
-    Matrix ggMatrix(gguf::Reader &reader, int k, std::initializer_list<Part> parts, bool split = true) {
+    Matrix ggMatrix(const gguf::Reader &reader, int k, std::initializer_list<Part> parts, bool split = true) {
+        const bool target = &reader == files.target.get(), vision = &reader == files.projector.get();
+        const auto layout = target ? gg.target : vision ? gg.projector : gg.draft;
+        require(layout != GGLayout::None, "Missing GGUF matrix layout");
+        const bool tiled = layout == GGLayout::Q8Tiles;
+        // Native TP divides the concatenated output. Head-sharded tiles
+        // divide each constituent (Q/K/V, gate/up) independently.
+        split = split && peer && (target || tiled);
         int n = 0;
         for (auto &part : parts)
             n += part.second;
-        size_t bytes = qbytes(n / (split ? 2 : 1), k);
-        auto *a = arena.take<uint8_t>(bytes);
-        auto *b = split ? peer->take<uint8_t>(bytes) : nullptr;
-        size_t off = 0;
-        for (const auto &[name, width] : parts) {
-            auto &t = reader.tensor(name + ".weight", {width, k});
-            require(t.type == gguf::Q8_0, "Expected GGUF Q8_0 matrix");
-            int rows = split ? width / 2 : width;
-            int rope = 0;
-            if (name.ends_with(".attn_q") || name.ends_with(".attn_k"))
-                rope = (&reader == target.get()) ? D : (&reader == projector.get() ? 96 : 0);
-            importRows(t, 0, rows, k, a ? a + off : nullptr, 0, rope);
-            if (split)
-                importRows(t, rows, rows, k, b ? b + off : nullptr, 1, rope);
-            off += qbytes(rows, k);
+        const int local = split ? n / 2 : n;
+        Matrix m{nullptr, nullptr, n, k};
+        for (int rank = 0; rank <= int(split); ++rank) {
+            auto &alloc = rank ? *peer : arena;
+            auto &base = rank ? m.other : m.w;
+            if (tiled)
+                base = alloc.take<uint8_t>(local * gguf::rowBytes(gguf::Q8_0, k));
+            int offset = 0;
+            for (auto &[name, width] : parts) {
+                const auto &t = reader.tensor(name + ".weight", {width, k});
+                const size_t stride = gguf::rowBytes(t.type, k);
+                int first, rows;
+                uint8_t *dst;
+                if (tiled) {
+                    rows = split ? width / 2 : width;
+                    first = rank * rows;
+                    dst = base ? base + offset * stride : nullptr;
+                    offset += rows;
+                } else {
+                    first = std::max(0, rank * local - offset);
+                    rows = std::min(width, (rank + 1) * local - offset) - first;
+                    offset += width;
+                    if (rows <= 0)
+                        continue;
+                    dst = alloc.take<uint8_t>(rows * stride);
+                    if (!base)
+                        base = dst;
+                    if (dst)
+                        gg.parts.emplace(dst, GGPart{t.type, rows, k});
+                }
+                int rope = 0;
+                if (name.ends_with(".attn_q") || name.ends_with(".attn_k"))
+                    rope = target ? D : vision ? 96 : 0;
+                importRows(t, first, rows, k, dst, rank, rope, layout);
+            }
         }
-        return {a, nullptr, n, k, b, nullptr};
+        return m;
     }
     void planGG(Model &m, bool hasDraft) {
-        auto &e = target->tensor("token_embd.weight", {Vocab, H});
-        require(e.type == gguf::Q8_0, "Expected Q8_0 embedding");
-        auto &where = hasDraft ? *peer : arena;
+        auto &e = files.target->tensor("token_embd.weight", {Vocab, H});
+        // Embeddings always use the original block order, even with tiled projections.
+        gg.embedding = e.type;
+        const bool remote = hasDraft && gg.target == GGLayout::Q8Tiles;
+        auto &where = remote ? *peer : arena;
         m.embed = reinterpret_cast<B *>(where.take<uint8_t>(e.bytes));
-        importRows(e, 0, Vocab, H, m.embed, hasDraft, 0, true);
-        auto head = ggMatrix(*target, H, {{"output", Vocab}});
+        importRows(e, 0, Vocab, H, m.embed, remote, 0, GGLayout::Native);
+        auto head = ggMatrix(*files.target, H, {{"output", Vocab}}, gg.target == GGLayout::Q8Tiles);
         m.head = reinterpret_cast<B *>(head.w);
         m.otherHead = reinterpret_cast<B *>(head.other);
         m.norm = ggNorm("output_norm");
@@ -462,11 +480,11 @@ struct Import {
             l.post = ggNorm(p + "post_attention_norm");
             l.ff = ggNorm(p + "ffn_norm");
             l.out = ggNorm(p + "post_ffw_norm");
-            l.qkv = ggMatrix(*target, H,
+            l.qkv = ggMatrix(*files.target, H,
                              {{p + "attn_q", Q}, {p + "attn_k", KV}, {p + "attn_v", KV}, {p + "attn_gate", Q}});
-            l.o = ggMatrix(*target, Q, {{p + "attn_output", H}});
-            l.gateup = ggMatrix(*target, H, {{p + "ffn_gate", F}, {p + "ffn_up", F}});
-            l.down = ggMatrix(*target, F, {{p + "ffn_down", H}});
+            l.o = ggMatrix(*files.target, Q, {{p + "attn_output", H}});
+            l.gateup = ggMatrix(*files.target, H, {{p + "ffn_gate", F}, {p + "ffn_up", F}});
+            l.down = ggMatrix(*files.target, F, {{p + "ffn_down", H}});
         }
     }
     void planAssistant(Draft &w) {
@@ -474,7 +492,7 @@ struct Import {
             a = reinterpret_cast<B *>(m.w);
             b = reinterpret_cast<B *>(m.other);
         };
-        auto &r = *assistant;
+        auto &r = *files.assistant;
         assign(ggMatrix(r, H * DraftLayers, {{"fc", H}}), w.fc, w.otherFc);
         w.norm = vector(r, "output_norm.weight", H);
         w.hiddenNorm = vector(r, "enc.output_norm.weight", H);
@@ -487,9 +505,14 @@ struct Import {
             l.knorm = vector(r, p + "attn_k_norm.weight", D);
             auto qkv = ggMatrix(r, H, {{p + "attn_q", Q}, {p + "attn_k", DraftKV}, {p + "attn_v", DraftKV}});
             assign(qkv, l.qkv, l.otherQkv);
-            if (qkv.w) {
-                l.packedKv = reinterpret_cast<B *>(qkv.w + qbytes(Q / 2, H));
-                l.packedPeerKv = reinterpret_cast<B *>(qkv.other + qbytes(Q / 2, H));
+            if (qkv.w && gg.draft == GGLayout::Native) {
+                auto type = r.tensor(p + "attn_q.weight", {Q, H}).type;
+                size_t bytes = gguf::rowBytes(type, H) * Q;
+                l.packedKv = reinterpret_cast<B *>(qkv.w + Allocation::aligned(bytes));
+            } else if (qkv.w) {
+                size_t bytes = size_t(Q / 2) * gguf::rowBytes(gguf::Q8_0, H);
+                l.packedKv = reinterpret_cast<B *>(qkv.w + bytes);
+                l.packedPeerKv = reinterpret_cast<B *>(qkv.other + bytes);
             }
             assign(ggMatrix(r, Q, {{p + "attn_output", H}}), l.o, l.otherO);
             assign(ggMatrix(r, H, {{p + "ffn_gate", F}, {p + "ffn_up", F}}), l.gateup, l.otherGate);
@@ -497,18 +520,18 @@ struct Import {
         }
     }
     void planProjector(Vision &v) {
-        auto &r = *projector;
+        auto &r = *files.projector;
         constexpr int W = VisionWidth;
-        v.q8 = true;
         v.mergedPatch = !r.tensors.count("v.patch_embd.weight.1");
         v.embedding = arena.take<B>(W * (v.mergedPatch ? Patch / 2 : Patch));
         for (int i = 0; i < (v.mergedPatch ? 1 : 2); ++i) {
             auto &t = r.tensor(i ? "v.patch_embd.weight.1" : "v.patch_embd.weight", {W, 3, 14, 14});
             require(t.type == gguf::F32, "Expected F32 patch embedding");
-            importRows(t, 0, W, Patch / 2, v.embedding, 0, 0, false, v.mergedPatch ? 0 : Patch, i * Patch / 2);
+            importRows(t, 0, W, Patch / 2, v.embedding, 0, 0, GGLayout::None, v.mergedPatch ? 0 : Patch,
+                       i * Patch / 2);
         }
         auto &pos = r.tensor("v.position_embd.weight", {1024, W});
-        require(pos.type != gguf::Q8_0, "Expected unquantized vision positions");
+        require(gguf::format(pos.type).block == 1, "Expected unquantized vision positions");
         v.pos = arena.take<B>(1024 * W);
         importRows(pos, 0, 1024, W, v.pos, 0);
         v.pre = vector(r, "v.pre_ln.weight", W);
@@ -552,6 +575,12 @@ struct Import {
             int i = r % j.rope;
             return r - i + i % 2 * (j.rope / 2) + i / 2;
         };
+        if (j.layout == GGLayout::Native) {
+            const size_t stride = gguf::rowBytes(j.type, j.cols);
+            for (int i = 0; i < int(j.bytes / stride); ++i)
+                memcpy(buf + row(i) * stride, src + i * stride, stride);
+            return j.bytes;
+        }
         int count = int(j.bytes / (j.type == gguf::F32 ? 4 : 2));
         auto *out = reinterpret_cast<B *>(buf);
         for (int i = 0; i < count; ++i) {
@@ -577,8 +606,9 @@ struct Import {
         std::atomic<bool> failed{false};
         // Mapped Q8 transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
-        const bool mapped = target || assistant;
-        const int threads = mapped ? std::min(c.threads, 8) : c.threads;
+        const bool mapped = gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
+                            gg.projector == GGLayout::Q8Tiles;
+        const int threads = files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
         const size_t pinnedBytes = 2 * WindowBytes * threads;
         char *mem = nullptr;
         if (c.cpu)
@@ -619,7 +649,8 @@ struct Import {
                             failed = true;
                         continue;
                     }
-                    bool convert = j.cols && j.type != gguf::Q8_0;
+                    bool convert =
+                        j.cols && (j.layout == GGLayout::None || (j.layout == GGLayout::Native && j.rope));
                     auto *input = buf + (convert ? WindowBytes / 2 : 0);
                     if (!readAt(j.fd, input, j.bytes, j.offset)) {
                         failed = true;
@@ -639,7 +670,7 @@ struct Import {
                         }
                     }
 #ifdef FASTMUSE_SM75
-                    if (j.type == gguf::Q8_0 && !j.raw) {
+                    if (j.layout == GGLayout::Q8Tiles) {
                         loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, streams[j.rank][b]);
                         continue;
                     }
@@ -671,54 +702,60 @@ struct Import {
     }
 };
 } // namespace
-void load(const Config &c, Device &d, Allocation &arena, Allocation &other) {
-    Import loader(arena, c.peer >= 0 ? &other : nullptr);
-    File a, b, draft;
-#ifdef FASTMUSE_SM75
-    loader.w8a8 = d.w8a8;
-    if (d.q8) {
+GGFiles::GGFiles(const Config &c) {
+    bool model = gguf::modelFile(c.model);
+    bool draft = c.draft && gguf::modelFile(c.draft);
+    require(!c.cpu || (!model && !draft), "GGUF requires CUDA");
+    require(!c.mmproj || (model && c.media), "--mmproj requires a GGUF model and media input");
+    if (model) {
         auto path = gguf::resolve(c.model);
-        loader.target = std::make_unique<gguf::Reader>(path);
-        require(validateGGUF(*loader.target, false) >= c.context, "Context exceeds GGUF target limit");
+        target = std::make_unique<gguf::Reader>(path);
+        require(validateGGUF(*target, false) >= c.context, "Context exceeds GGUF target limit");
         if (c.media) {
             auto dir = path.parent_path();
             if (dir.empty())
                 dir = ".";
             auto vis = c.mmproj ? gguf::resolve(c.mmproj, "mmproj") : gguf::resolve(dir, "mmproj");
-            loader.projector = std::make_unique<gguf::Reader>(vis);
-            validateVisionGGUF(*loader.projector);
+            projector = std::make_unique<gguf::Reader>(vis);
+            validateVisionGGUF(*projector);
         }
     }
-    if (d.q8Draft) {
-        loader.assistant = std::make_unique<gguf::Reader>(gguf::resolve(c.draft, "dflash"));
-        require(validateGGUF(*loader.assistant, true) >= c.context, "Context exceeds GGUF draft limit");
+    if (draft) {
+        assistant = std::make_unique<gguf::Reader>(gguf::resolve(c.draft, "dflash"));
+        require(validateGGUF(*assistant, true) >= c.context, "Context exceeds GGUF draft limit");
     }
+}
+void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, Allocation &other) {
+    Import loader(arena, c.peer >= 0 ? &other : nullptr, d.gg, files);
+    File a, b, draft;
+#ifdef FASTMUSE_SM75
+    loader.w8a8 = d.w8a8;
 #endif
-    if (!loader.target) {
+    if (!files.target) {
         loader.open(a, std::string(c.model) + "/model-00001-of-00002.safetensors");
         loader.open(b, std::string(c.model) + "/model-00002-of-00002.safetensors");
     }
-    if (c.draft && !loader.assistant) {
+    if (c.draft && !files.assistant) {
         require(meta::validateConfig(c.draft, true) >= c.context, "Context exceeds draft limit");
         loader.open(draft, std::string(c.draft) + "/model.safetensors");
     }
     auto plan = [&] {
-        if (loader.target)
+        if (files.target)
             loader.planGG(d.model, c.draft != nullptr);
         else
             loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
-        if (loader.projector)
+        if (files.projector)
             loader.planProjector(d.vision);
         else if (c.media)
             loader.visionWeights(d.vision);
-        if (loader.assistant)
+        if (files.assistant)
             loader.planAssistant(d.draft);
         else if (c.draft)
             loader.draftWeights(d.draft, d.sent != nullptr);
     };
     plan();
     auto reserve = [&](Allocation &a) {
-        if (loader.target || loader.assistant) {
+        if (files.target || files.assistant) {
             size_t available, total;
             GPU(cudaMemGetInfo(&available, &total));
             require(a.used <= available, "Insufficient GPU memory for GGUF weights");
