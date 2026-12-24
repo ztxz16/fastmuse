@@ -2,15 +2,17 @@
 
 FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 多种 GGUF 量化 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
-当前版本面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`，每个架构使用独立构建目录。其他架构在同一硬件上使用兼容代码测试，原有 SM75 文本后端另有两张 22 GiB RTX 2080 Ti、CUDA 12.8 的测试记录。请在目标机器构建，CPU 路径使用 `-march=native`。暂不支持 Windows。
+面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
 
-## 公共运行时与验收
+## 公共运行时
 
-构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+
+本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 
 `--cpu` 选用纯 CPU 推理。多节点主机的加载线程、OpenMP 工作线程和权重页自动按节点布置。单节点或策略受限时按普通 CPU 执行。没有新增 CPU/GPU 专家拆分模式。
 
-[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+支持的模型、架构和功能范围见 [acceptance.json](acceptance.json)。
 
 ## 构建和运行
 
@@ -21,7 +23,6 @@ sudo apt install cmake ninja-build g++ libpcre2-dev rapidjson-dev
 export PATH=/usr/local/cuda/bin:$PATH
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j16
-ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/dist"
 ```
 
@@ -37,7 +38,7 @@ F=./dist/bin/fastmuse
 "$F" "$M" --cpu --threads 40 --tokens 8
 ```
 
-在 SM75 上，用独立构建目录选择 Turing 后端。双卡参数指定第二张可见设备的序号。以下配置在支持双向 P2P 的两张 22 GiB 卡上测试过，单流时可使用 4096 行分块。
+在 SM75 上，用独立构建目录选择 Turing 后端。双卡参数指定第二张可见设备的序号。下例使用两张支持双向 P2P 的显卡，单流分块为 4096 行。
 
 ```bash
 cmake -S . -B build75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=75
@@ -69,7 +70,7 @@ R="$G/dflash-Muse-Glimmer-30B-Q4_0.gguf"
 "$F" "$Q" --tp 1 --batch 4 --draft "$D" --lookahead 7 --serve 8000
 ```
 
-- `--draft` 可传入 GGUF DFlash 文件，或仅含一套以 `dflash` 开头的草稿的目录。示例中的 Q4_0 草稿没有动态卷积和候选选择器。`--draft "$D"` 则加载原版 BF16 DFlash2。两者共用目标模型的词表和验证逻辑。低并发建议实测草稿加速，高并发请同时测试关闭草稿的吞吐。
+- `--draft` 可传入 GGUF DFlash 文件，或仅含一套以 `dflash` 开头的草稿的目录。示例中的 Q4_0 草稿没有动态卷积和候选选择器。`--draft "$D"` 则加载原版 BF16 DFlash2。两者共用目标模型的词表和验证逻辑。草稿加速效果取决于并发量和接受率。
 - 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。当前下载版合并了时间维度的 patch 权重，只支持静态图片。纯文本不加载视觉权重。
 - 矩阵和词嵌入按每个张量的实际类型读取。支持下表 22 种类型，包括由这些类型组成的 Q4_K_M、Q5_K_M 等混合量化。归一化向量仍要求 F32。遇到未支持的类型、块长不匹配或分片不完整时会拒绝加载。
 

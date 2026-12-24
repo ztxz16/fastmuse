@@ -68,7 +68,7 @@ set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<BOOL:${FASTMUSE_NATIVE_CPU}>:-march=native>;-fno-math-errno")
 
 install(TARGETS fastmuse RUNTIME DESTINATION bin)
-install(FILES README.md VALIDATION.md LICENSE NOTICE DESTINATION share/doc/fastmuse)
+install(FILES README.md LICENSE NOTICE DESTINATION share/doc/fastmuse)
 install(FILES third_party/ggml/LICENSE DESTINATION share/doc/fastmuse RENAME GGML-LICENSE.txt)
 install(FILES third_party/cutlass/LICENSE.txt DESTINATION share/doc/fastmuse RENAME CUTLASS-LICENSE.txt)
 
