@@ -355,7 +355,7 @@ struct Engine::Impl {
         require(!c.adaptiveDraft || c.draft, "Automatic lookahead requires --draft");
         require(!c.draft || (c.lookahead >= 1 && c.lookahead <= MaxLookahead && c.context >= 2),
                 "Invalid draft settings");
-        require(c.media >= 0 && c.media <= MaxContext && !(c.cpu && c.media),
+        require(c.media >= 0 && c.media <= MaxMedia && !(c.cpu && c.media),
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
@@ -369,6 +369,9 @@ struct Engine::Impl {
         bool w8a8 = false;
         if (!files.target)
             require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
+        if (c.draft && !files.assistant)
+            require(meta::validateConfig(c.draft, true, nullptr, &d.draft.logits) >= c.context,
+                    "Context exceeds draft limit");
 #ifdef FASTMUSE_SM75
         require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;

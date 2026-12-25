@@ -12,6 +12,15 @@ constexpr bool localLayer(int index) {
     return index % 4 != 3;
 }
 
+// Keep HTTP preallocation and Launch v1's host memory estimate in sync.
+constexpr size_t httpClients(int batch) {
+    return batch + 12;
+}
+// Allow UTF-8 and JSON escaping without reserving 16 MiB per short-context client.
+constexpr size_t httpInputBytes(int context) {
+    return std::max(size_t(1) << 20, size_t(context) * 16);
+}
+
 // Bound the number of cuBLASLt plans. Padded rows never enter attention or KV.
 constexpr int bucket(int rows) {
     if (rows <= 4)

@@ -85,10 +85,7 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8, Dra
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
-    int context = integer(get("max_position_embeddings"));
-    // Glimmer 1.5 advertises 1M positions. Keep the existing runtime and KV limits.
-    if (context == 1048576)
-        context = MaxContext;
+    const int context = integer(get("max_position_embeddings"));
     const auto &eos = get("eos_token_id");
     const bool validEos = (eos.IsInt() && eos.GetInt() == 200001) ||
                           (draft && eos.IsArray() && matches(eos, {200001, 200008}));

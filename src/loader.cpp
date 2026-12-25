@@ -685,11 +685,8 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
 #endif
     if (!files.target)
         loader.openTarget(c.model);
-    if (c.draft && !files.assistant) {
-        require(meta::validateConfig(c.draft, true, nullptr, &d.draft.logits) >= c.context,
-                "Context exceeds draft limit");
+    if (c.draft && !files.assistant)
         loader.open(draft, std::string(c.draft) + "/model.safetensors");
-    }
     auto plan = [&] {
         if (files.target)
             loader.planGG(d.model, c.draft != nullptr);

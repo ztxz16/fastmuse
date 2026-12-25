@@ -55,9 +55,11 @@ bool testDraftConfig() {
     };
     DraftLogits logits{2.f, 20.f};
     write(1048576, "[200001,200008]");
-    bool valid = validateConfig(path, true, nullptr, &logits) == MaxContext && logits(3.f) == 3.f;
-    write(8192, "200001");
-    valid = valid && validateConfig(path, true) == 8192;
+    bool valid = validateConfig(path, true, nullptr, &logits) == 1048576 && logits(3.f) == 3.f;
+    write(131072, "200001");
+    valid = valid && validateConfig(path, true) == 131072;
+    write(1048577, "[200001,200008]");
+    valid = valid && rejects([&] { validateConfig(path, true); });
     write(1048576, "[200001,42]");
     valid = valid && rejects([&] { validateConfig(path, true); });
     std::filesystem::remove(file);
@@ -252,7 +254,9 @@ bool testDraftWidths() {
     return choose() == 3;
 }
 bool testLayout() {
-    for (int context : {2, 17, 2048, 2049, 8192, MaxContext}) {
+    if (httpInputBytes(8192) != (1u << 20) || httpInputBytes(MaxContext) != (16u << 20))
+        return false;
+    for (int context : {2, 17, 2048, 2049, 8192, 131072, MaxContext}) {
         for (int batch = 1; batch <= MaxBatch; batch++) {
             for (int depth : {0, 1, 7, 10, 15}) {
                 Layout l(batch, context, 3, depth);

@@ -28,7 +28,7 @@ cmake --install build --prefix "$PWD/dist"
 
 使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留全部 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
 
-Muse Glimmer 1.5 可使用 `nullskymc/Muse-Glimmer-1.5-30B-FP8` 的 12 个分片及对应的 `model.safetensors.index.json`，搭配 `meta-models/Muse-Glimmer-1.5-30B-assistant`。将下方的 M 和 D 换成相应的本地目录即可。引擎仍限制每路最多 131072 个位置。
+Muse Glimmer 1.5 可使用 `nullskymc/Muse-Glimmer-1.5-30B-FP8` 的 12 个分片及对应的 `model.safetensors.index.json`，搭配 [meta-models/Muse-Glimmer-1.5-30B-assistant](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-assistant)。将下方的 M 和 D 换成相应的本地目录即可。
 
 ```bash
 M=/data/models/Muse-Glimmer-30B-FP8-block
@@ -40,6 +40,19 @@ F=./dist/bin/fastmuse
 "$F" "$M" --device 0 --tp 1 --tokens 32
 "$F" "$M" --cpu --threads 40 --tokens 8
 ```
+
+### 1M 上下文
+
+Muse Glimmer 1.5 支持每路 1,048,576 个 token，包含 BOS、聊天模板、输入和预留输出。原生 CLI 用十进制整数指定长度，可通过 `--prompt-file` 读取不超过 64 MiB 的 UTF-8 文本。以下示例使用 1.5 配套的 DFlash2 草稿，关闭推测时去掉最后两个选项及其参数。
+
+```bash
+M15=/data/models/Muse-Glimmer-1.5-30B-FP8
+D15=/data/models/Muse-Glimmer-1.5-30B-assistant
+"$F" "$M15" --context 1048576 --chunk 8192 --chat --prompt-file prompt.txt --tokens 64 \
+    --draft "$D15" --lookahead auto
+```
+
+主模型和草稿分别校验长度，旧版 128K 草稿不能用于 1M 窗口。Hub 只启用能覆盖主模型完整窗口的草稿。保留默认局部窗口时，上例每路目标 KV 占用 13,702 MiB，五层草稿合计另需 200 MiB KV。请额外预留权重和工作区所需显存。可加 `--tp 1` 将模型分到两张卡。
 
 ### V100（SM70）
 
@@ -117,14 +130,15 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。已进入解码的请求每轮先执行一步，再处理一块待预填充输入。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content`、`temperature`、`top_p`、`top_k`、`seed`。HTTP 默认使用 high 思考强度，`reasoning_effort` 可取 none、low、medium、high。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
-- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。文本请求上限约 1 MiB，开启媒体时约 16 MiB，含请求头。
+- 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
+- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 
 ## 执行与内存
 
 | 参数 | 默认值 | 行为 |
 |---|---:|---|
 | `--batch` | 1 | 1 至 64 路，每路独立预留 KV |
-| `--context` | 8192 | 每路输入与输出合计上限，模型最大 131072，受可用内存约束 |
+| `--context` | 8192 | 每路输入与输出合计上限，最高 1048576，受模型配置、草稿配置和可用内存约束 |
 | `--chunk` | 1024 | 每次预填充最多 8192 行，跨请求合并计算 |
 | `--threads` | 16 | 读权重的工作线程数，CPU 模式也用于 OpenMP |
 | `--device` | 0 | CUDA 可见设备序号，`--tp 1` 指第二张卡的序号 |

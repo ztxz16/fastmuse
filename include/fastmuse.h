@@ -4,7 +4,8 @@
 #include <memory>
 #include <string_view>
 namespace fastmuse {
-constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 131072, MaxLookahead = 15;
+constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 1 << 20, MaxLookahead = 15;
+constexpr int MaxMedia = 131072;
 struct Config {
     const char *model = nullptr;
     const char *draft = nullptr;
