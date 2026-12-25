@@ -11,8 +11,39 @@
 
 namespace fastmuse {
 #ifdef FASTMUSE_SM75
+// Round-to-nearest-even IEEE-754 BF16 <-> FP32 bit conversions.
+__device__ __forceinline__ float bf16ToFloatFast(uint16_t u) {
+    return __uint_as_float(uint32_t(u) << 16);
+}
+__device__ __forceinline__ float2 bf162ToFloat2Fast(unsigned pair) {
+    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+}
+__device__ __forceinline__ float2 bf162ToFloat2Fast(__nv_bfloat162 p) {
+    return bf162ToFloat2Fast(*reinterpret_cast<const unsigned *>(&p));
+}
+__device__ __forceinline__ uint16_t floatToBf16BitsFast(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u)
+        return 0x7fffu;
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+__device__ __forceinline__ float roundBf16Fast(float f) {
+    return bf16ToFloatFast(floatToBf16BitsFast(f));
+}
+__device__ __forceinline__ __nv_bfloat162 floats2Bf162RnFast(float a, float b) {
+    uint32_t packed = uint32_t(floatToBf16BitsFast(a)) | (uint32_t(floatToBf16BitsFast(b)) << 16);
+    return *reinterpret_cast<const __nv_bfloat162 *>(&packed);
+}
+__device__ __forceinline__ void stGlobalCs2(void *p, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+}
+__device__ __forceinline__ void stGlobalCs4(void *p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
 __device__ __forceinline__ unsigned halves(unsigned pair) {
-    auto v = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pair)));
+    auto v = __float22half2_rn(bf162ToFloat2Fast(pair));
     return *reinterpret_cast<const unsigned *>(&v);
 }
 __device__ __forceinline__ uint4 bf16x8ToHalf(uint4 v) {

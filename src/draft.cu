@@ -76,22 +76,81 @@ __global__ void positions(B *packed, const B *qw, const B *kw, B *kv, const Row 
     float sum = 0;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
+#ifdef FASTMUSE_SM75
+        float f = bf16ToFloatFast(__bfloat16_as_ushort(src[lane + i * 32]));
+#else
         float f = float(src[lane + i * 32]);
+#endif
         sum += f * f;
     }
     float s = rsqrtf(sumWarp(sum) / 128 + 1.e-5f);
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         int j = lane + i * 32;
+#ifdef FASTMUSE_SM75
+        float a = roundBf16Fast(bf16ToFloatFast(__bfloat16_as_ushort(src[j])) * s *
+                                bf16ToFloatFast(__bfloat16_as_ushort(__ldg(w + j))));
+        float b = roundBf16Fast(bf16ToFloatFast(__bfloat16_as_ushort(src[j + 64])) * s *
+                                bf16ToFloatFast(__bfloat16_as_ushort(__ldg(w + j + 64))));
+        float angle = pos / powf(500000.f, float(j) / 64);
+        float c = cosf(angle), sn = sinf(angle);
+        out[j] = __ushort_as_bfloat16(floatToBf16BitsFast(a * c - b * sn));
+        out[j + 64] = __ushort_as_bfloat16(floatToBf16BitsFast(a * sn + b * c));
+#else
         float a = float(B(float(src[j]) * s * float(w[j])));
         float b = float(B(float(src[j + 64]) * s * float(w[j + 64])));
         float angle = pos / powf(500000.f, float(j) / 64);
         float c = cosf(angle), sn = sinf(angle);
         out[j] = B(a * c - b * sn);
         out[j + 64] = B(a * sn + b * c);
+#endif
     }
 }
+#ifdef FASTMUSE_SM75
+constexpr int ConvThreads = 64, ConvColumns = 8 * ConvThreads;
+#else
+constexpr int ConvThreads = 256, ConvColumns = ConvThreads;
+#endif
+static_assert(H % ConvColumns == 0);
 __global__ void convolve(B *src, B *delta, B *base, B *out, int width, int side, B *mirror = nullptr) {
+#ifdef FASTMUSE_SM75
+    const int r = blockIdx.y, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t vecIdx = size_t(r) * (H / 8) + tid;
+    float acc[8] = {};
+    const int pos = r % width;
+#pragma unroll
+    for (int tap = 0; tap < 2; ++tap) {
+        if (tap > pos)
+            break;
+        int b = side * 2 + tap;
+        float dVal = bf16ToFloatFast(__bfloat16_as_ushort(__ldg(delta + (r * 4 + b) * (H / 16) + (tid >> 1))));
+        uint4 bVec = __ldg(reinterpret_cast<const uint4 *>(base + size_t(b) * H) + tid);
+        uint4 sVec = __ldg(reinterpret_cast<const uint4 *>(src + size_t(r - tap) * H) + tid);
+        const uint16_t *bp = reinterpret_cast<const uint16_t *>(&bVec);
+        const uint16_t *sp = reinterpret_cast<const uint16_t *>(&sVec);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float coef = roundBf16Fast(bf16ToFloatFast(bp[k]) + dVal);
+            float prod = roundBf16Fast(coef * bf16ToFloatFast(sp[k]));
+            acc[k] = roundBf16Fast(acc[k] + prod);
+        }
+    }
+    if (side) {
+        uint4 oVec = reinterpret_cast<const uint4 *>(out)[vecIdx];
+        const uint16_t *op = reinterpret_cast<const uint16_t *>(&oVec);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            acc[k] = roundBf16Fast(bf16ToFloatFast(op[k]) + acc[k]);
+    }
+    uint4 vOut;
+    auto *bp = reinterpret_cast<uint16_t *>(&vOut);
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        bp[k] = uint16_t(__float_as_uint(acc[k]) >> 16);
+    reinterpret_cast<uint4 *>(out)[vecIdx] = vOut;
+    if (mirror)
+        stGlobalCs4(reinterpret_cast<uint4 *>(mirror) + vecIdx, vOut);
+#else
     int r = blockIdx.y, h = blockIdx.x * 256 + threadIdx.x;
     int i = r * H + h;
     B v = B(0.f);
@@ -107,6 +166,7 @@ __global__ void convolve(B *src, B *delta, B *base, B *out, int width, int side,
     out[i] = res;
     if (mirror)
         mirror[i] = res;
+#endif
 }
 __global__ void residual(B *hidden, const B *projection, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -577,8 +637,13 @@ __global__ void top(const B *scores, Result *tmp) {
 }
 #endif
 template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result *tmp, Result *out) {
+#ifdef FASTMUSE_SM75
+    constexpr int Items = (Count * K + 255) / 256;
+    static_assert(Items >= 1 && Items <= 8);
+#else
     constexpr int Items = 8;
     static_assert(Count * K <= Items * 256);
+#endif
     using Sort = cub::BlockRadixSort<float, 256, Items, int>;
     __shared__ typename Sort::TempStorage storage;
     int ids[Items];
@@ -619,10 +684,21 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
         auto candidate = top16[r * Top + warp];
         float dot = 0;
         auto code = [&](const B *base, int token, int j) {
+#ifdef FASTMUSE_SM75
+            return q8Codes ? float(q8Embedding<Rank>(base, token, j))
+                           : bf16ToFloatFast(__bfloat16_as_ushort(__ldg(base + token * Rank + j)));
+#else
             return float(q8Codes ? q8Embedding<Rank>(base, token, j) : base[token * Rank + j]);
+#endif
         };
-        for (int j = lane; j < Rank; j += 32)
+        for (int j = lane; j < Rank; j += 32) {
+#ifdef FASTMUSE_SM75
+            float fj = bf16ToFloatFast(__bfloat16_as_ushort(__ldg(features + r * Rank + j)));
+            dot += code(pred, previous, j) * fj * code(succ, candidate.token, j);
+#else
             dot += code(pred, previous, j) * float(features[r * Rank + j]) * code(succ, candidate.token, j);
+#endif
+        }
         dot = sumWarp(dot);
         if (!lane)
             scores[warp] = dot + candidate.score;
@@ -651,27 +727,41 @@ static_assert(2 * HalfSampleTiles * SampleTop * sizeof(Result) <= 32 * 130 * siz
 static_assert(Vocab / 2 % SampleTile == 0 || Vocab / 2 % SampleTile >= SampleTop);
 static_assert(Vocab / 2 % Tile == 0 || Vocab / 2 % Tile >= Top);
 template <int K, int Size, bool Capped>
-__global__ void rankTile(const B *scores, const uint16_t *rank, const float *table, Result *tiles,
-                         int cols = Vocab, int stride = Vocab, int tokenOffset = 0, int tileOffset = 0,
-                         int totalTiles = 0) {
+__global__ void rankTile(const B *__restrict__ scores, const uint16_t *__restrict__ rank,
+                         const float *__restrict__ table, Result *__restrict__ tiles, int cols = Vocab,
+                         int stride = Vocab, int tokenOffset = 0, int tileOffset = 0, int totalTiles = 0) {
     constexpr int Items = Size / 256;
-    static_assert(Size % 256 == 0 && Size <= 65536);
+    static_assert(Size % 256 == 0 && Items % 8 == 0 && Size <= 65536);
+    constexpr int Vecs = Items / 8;
     using Sort = cub::BlockRadixSort<unsigned, 256, Items>;
     __shared__ typename Sort::TempStorage storage;
     unsigned keys[Items];
     int base = blockIdx.x * Size;
     auto *row = scores + size_t(blockIdx.y) * stride;
 #pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        unsigned i = threadIdx.x * Items + j, order = 0;
-        if (base + i < cols) {
-            unsigned raw = __bfloat16_as_ushort(row[base + i]);
-            if constexpr (Capped)
-                order = rank[raw];
-            else
-                order = (raw & 0x7fff) ? (raw & 0x8000 ? ~raw : raw ^ 0x8000) : 0x8000;
+    for (int v = 0; v < Vecs; ++v) {
+        unsigned i0 = threadIdx.x * Items + v * 8;
+        uint4 raw4 = make_uint4(0, 0, 0, 0);
+        if (base + int(i0) + 7 < cols) {
+            raw4 = __ldg(reinterpret_cast<const uint4 *>(row + base + i0));
+        } else if (base + int(i0) < cols) {
+            uint16_t *p = reinterpret_cast<uint16_t *>(&raw4);
+            for (int e = 0; e < 8 && base + int(i0) + e < cols; ++e)
+                p[e] = __bfloat16_as_ushort(row[base + i0 + e]);
         }
-        keys[j] = (order << 16) | i;
+        const uint16_t *p = reinterpret_cast<const uint16_t *>(&raw4);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            unsigned i = i0 + e, order = 0;
+            if (base + int(i) < cols) {
+                unsigned raw = p[e];
+                if constexpr (Capped)
+                    order = __ldg(rank + raw);
+                else
+                    order = (raw & 0x7fff) ? (raw & 0x8000 ? ~raw : raw ^ 0x8000) : 0x8000;
+            }
+            keys[v * 8 + e] = (order << 16) | i;
+        }
     }
     Sort(storage).SortDescendingBlockedToStriped(keys, 16, 32);
     if (threadIdx.x < K) {
@@ -859,8 +949,8 @@ void propose(Device &d, int batch, int width) {
                     a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0, peerIn);
             if (l.kernel[j]) {
                 densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
-                convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.x, w.dynamic, l.base[j], a.proj, width, 0,
-                                                               peerIn);
+                convolve<<<dim3(H / ConvColumns, m), ConvThreads, 0, stream>>>(a.x, w.dynamic, l.base[j],
+                                                                               a.proj, width, 0, peerIn);
             }
             if (!j) {
 #ifdef FASTMUSE_SM75
@@ -936,8 +1026,8 @@ void propose(Device &d, int batch, int width) {
                 draftFfn(d, l, m, false, packQ8);
             }
             if (l.kernel[j])
-                convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.proj, w.dynamic, l.base[j], a.hidden, width,
-                                                               1);
+                convolve<<<dim3(H / ConvColumns, m), ConvThreads, 0, stream>>>(a.proj, w.dynamic, l.base[j],
+                                                                               a.hidden, width, 1);
             else
                 residual<<<m * H / 256, 256, 0, stream>>>(a.hidden, a.proj, m * H);
         }

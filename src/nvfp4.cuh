@@ -46,7 +46,7 @@ __global__ void embed(const NvTile *table, float factor, const Row *rows, B *y, 
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 x = __half22float2(reinterpret_cast<__half2 *>(&v)[j]);
-            reinterpret_cast<__nv_bfloat162 *>(&result)[j] = __floats2bfloat162_rn(x.x * factor, x.y * factor);
+            reinterpret_cast<__nv_bfloat162 *>(&result)[j] = floats2Bf162RnFast(x.x * factor, x.y * factor);
         }
         reinterpret_cast<uint4 *>(y)[r * (H / 8) + i] = result;
     }
