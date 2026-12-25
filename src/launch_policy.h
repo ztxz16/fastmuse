@@ -1,19 +1,33 @@
 #pragma once
-#include "launch_v1.h"
+#include "metadata.h"
+#define FASTLLM_HUB_RAPIDJSON
+#define FASTLLM_HUB_JSON_PARSE fastmuse::meta::parse
+#include <fastllm_runtime/hub/launch_v1.h>
+#undef FASTLLM_HUB_JSON_PARSE
+#undef FASTLLM_HUB_RAPIDJSON
 #include "layout.h"
 #include <cstdlib>
 namespace fhlaunch {
-struct Muse {
+struct Muse : LaunchDefaults {
     static constexpr const char *name = "fastmuse", *method = "dflash2", *port = "--serve";
     static constexpr bool modelId = true;
     static constexpr int sm = FASTMUSE_SM, depth = 7;
     static inline const std::string description =
         R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":)" + std::to_string(sm) +
         R"(,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
+    static constexpr const char *help =
+        " MODEL --hub [--dry-run] [--port 8000] [--candidate 0|1|2]\n"
+        "  --profile auto|chat|agent|api|long --context 8K --concurrency 2 --devices 0\n"
+        "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16\n"
+        "  --precision auto|fp8 --prefix-cache auto|on|off --chunk N --threads N\n"
+        "  --speculative auto|off|dflash2 --draft-tokens 1..7\n"
+        "Omit options for automatic planning. DFlash2 uses FASTLLM_HUB_FASTMUSE_DFLASH_DIR.\n";
     static Weights inspect(const Path &dir) {
         Weights w;
         w.maxContext = fastmuse::meta::validateConfig(dir, false);
-        w.scan(dir, "model.safetensors.index.json");
+        w.scan(dir, "model.safetensors.index.json", false, [](const Json &v, Size available) -> Size {
+            return fastmuse::meta::tensorSpan(v, available).size;
+        });
         const char *draft = std::getenv("FASTLLM_HUB_FASTMUSE_DFLASH_DIR");
         if (draft && *draft) {
             require(Path(draft).is_absolute() &&

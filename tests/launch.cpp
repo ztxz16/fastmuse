@@ -32,7 +32,7 @@ int main() try {
     int argc = 5;
     char **argv = unified;
     Args mapped;
-    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, plans, 0);
+    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, r, plans, 0);
     auto arg = [&](const string &flag) {
         auto i = std::find(mapped.storage.begin(), mapped.storage.end(), flag);
         require(i != mapped.storage.end() && i + 1 != mapped.storage.end(), "missing option " + flag);
