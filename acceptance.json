@@ -16,7 +16,7 @@
     "120": "native"
   },
   "profiles": {
-    "turing": "FP8 input converted for SM75, W8A8 TP2, Q8 and generic GGUF",
+    "turing": "FP8 input converted for SM75, W8A8 TP2, NVFP4 W4A16, Q8 and generic GGUF",
     "portable": "portable projection / GGUF, BF16 GEMM for long Q4_K or Q8_0 prefill",
     "native": "FP8 block GEMM and decode, generic GGUF"
   },
@@ -38,7 +38,8 @@
       "draft": "draftAttention"
     },
     "turing": {
-      "q8": "mmq8ILi"
+      "q8": "mmq8ILi",
+      "nvfp4": "smallNvILb"
     }
   },
   "tests": {
@@ -48,7 +49,8 @@
     "runtime": "runtime",
     "memory": "guard",
     "driver": "driver_guard",
-    "portable": "projection"
+    "portable": "projection",
+    "nvfp4": "nvfp4"
   },
   "required": [
     "contracts",
@@ -92,6 +94,7 @@
     }
   },
   "extra": {
+    "turing": ["nvfp4"],
     "portable": [
       "portable"
     ]

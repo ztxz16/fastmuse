@@ -97,6 +97,21 @@ if(BUILD_TESTING)
         target_link_libraries(test_projection PRIVATE FastMuse::runtime)
         add_test(NAME projection COMMAND test_projection)
     endif()
+    if(FASTMUSE_ARCH STREQUAL "75")
+        add_executable(test_nvfp4 tests/nvfp4.cpp)
+        target_include_directories(test_nvfp4 PRIVATE src)
+        target_link_libraries(test_nvfp4 PRIVATE FastMuse::runtime)
+        add_test(NAME nvfp4 COMMAND test_nvfp4)
+        set_tests_properties(nvfp4 PROPERTIES SKIP_RETURN_CODE 77)
+        # Trace the standalone scalar probe, never a sealed model process.
+        get_target_property(_flrt_dir fastllm::host SOURCE_DIR)
+        if(EXISTS "${_flrt_dir}/acceptance/Trace.cmake")
+            add_custom_target(nvfp4_trace
+                COMMAND ${CMAKE_COMMAND} "-DRUNNER=$<TARGET_FILE:test_nvfp4>"
+                    "-DTOOLS=${_flrt_dir}/acceptance" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/nvfp4_trace.cmake"
+                DEPENDS test_nvfp4 VERBATIM)
+        endif()
+    endif()
     add_executable(test_gglinear tests/gglinear.cpp)
     target_include_directories(test_gglinear PRIVATE src)
     target_link_libraries(test_gglinear PRIVATE FastMuse::runtime)

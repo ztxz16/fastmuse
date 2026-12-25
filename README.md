@@ -1,6 +1,6 @@
 # FastMuse
 
-FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 多种 GGUF 量化 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
+FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、NVFP4 和多种 GGUF 量化编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
 面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
 
@@ -57,6 +57,18 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 默认续写一段 Fibonacci 代码。`--chat` 加入关闭思考的单轮模板，`--ids` 输出首路 token ID，`--no-eos` 固定输出长度。`--batch N` 在命令行重复同一提示词，适合微基准。测试不同请求请使用 HTTP 或 `build/concurrent`。
 
+### Muse Glimmer 1.5 NVFP4
+
+SM75 可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。当前支持单卡文本推理和双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。引擎的上下文上限仍是 131072，即使模型声明了更大的窗口。
+
+```bash
+V="$HOME/models/Muse-Glimmer-1.5-30B-NVFP4"
+CUDA_VISIBLE_DEVICES=0 ./build75/fastmuse "$V" --context 8192 --chunk 4096 --tokens 128
+CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$V" --tp 1 --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead 7 --tokens 128
+```
+
+加载时将 E2M1 权重和每 16 个值的 E4M3 缩放系数直接写入同一份分块存储。计算时在寄存器内解包，使用 FP16 乘法、FP32 累加，在写回前应用张量级缩放。无需常驻展开权重。运行 `./build75/test_nvfp4 --bench` 可校验标量参考结果并测量单张卡上的双卡分片。使用源码版 Runtime 和 Nsight Systems 时，可执行 `cmake --build build75 --target nvfp4_trace` 检查解码、验证和预填充的融合算子启动次数。
+
 ### GGUF 直接加载
 
 [ggml-org 的 Muse Glimmer 30B GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-30B-GGUF) 可在上述 CUDA 架构上单卡运行或用 `--tp 1` 分到两卡。仅支持 Muse Glimmer 30B 的网络结构和分词器。支持小端 GGUF v2/v3 和标准分片。分片模型传入首个 `-00001-of-XXXXX.gguf` 文件。目录里只有一套主模型时可直接传目录。若有多套量化或混有 `config.json`、`tokenizer.json`，请指定文件名。
@@ -72,7 +84,8 @@ R="$G/dflash-Muse-Glimmer-30B-Q4_0.gguf"
 ```
 
 - `--draft` 可传入 GGUF DFlash 文件，或仅含一套以 `dflash` 开头的草稿的目录。示例中的 Q4_0 草稿没有动态卷积和候选选择器。`--draft "$D"` 则加载原版 BF16 DFlash2。两者共用目标模型的词表和验证逻辑。草稿加速效果取决于并发量和接受率。
-- 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。当前下载版合并了时间维度的 patch 权重，只支持静态图片。纯文本不加载视觉权重。
+- [1.5 GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF) 的 DFlash2 草稿含动态卷积和候选选择器。Q8_0 候选表按需读取被选中的行，保留原始压缩格式。
+- 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。合并了时间维度的 patch 权重只支持静态图片。纯文本不加载视觉权重。
 - 矩阵和词嵌入按每个张量的实际类型读取。支持下表 22 种类型，包括由这些类型组成的 Q4_K_M、Q5_K_M 等混合量化。归一化向量仍要求 F32。遇到未支持的类型、块长不匹配或分片不完整时会拒绝加载。
 
 | 类型 | 支持的张量 |
