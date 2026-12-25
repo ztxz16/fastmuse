@@ -2,7 +2,7 @@
 
 FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 多种 GGUF 量化 编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
-面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
+面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=70`、`75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
 
 ## 公共运行时
 
@@ -40,6 +40,22 @@ F=./dist/bin/fastmuse
 "$F" "$M" --device 0 --tp 1 --tokens 32
 "$F" "$M" --cpu --threads 40 --tokens 8
 ```
+
+### V100（SM70）
+
+使用支持 SM70 的 CUDA 工具链构建，已在 CUDA 12.8 上验证。FP8-block 主模型可用单卡、双卡或四卡。Volta 后端使用 FP16 Tensor Core 和 FP32 累加，保留一份重排后的权重。单卡显存不足时，稀疏查表权重可映射到锁页主机内存。W8A8 仍限 SM75 双卡。
+
+```bash
+cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=70
+cmake --build build70 -j8
+CUDA_VISIBLE_DEVICES=0,1 ./build70/fastmuse "$M" --tp 1 --tokens 128
+CUDA_VISIBLE_DEVICES=0,1,2,3 FASTMUSE_VOLTA_TP4=1 ./build70/fastmuse "$M" \
+    --tp 1 --chunk 8192 --draft "$D" --lookahead auto --tokens 128
+```
+
+四卡模式要求恰好四张可见卡且各卡之间支持双向 P2P。可见设备 0 和 1 负责注意力和 KV，设备 2 和 3 参与投影计算。请按实际互连调整 `CUDA_VISIBLE_DEVICES` 的顺序。单卡和双卡运行时取消 `FASTMUSE_VOLTA_TP4`。
+
+### SM75 双卡
 
 在 SM75 上，用独立构建目录选择 Turing 后端。双卡参数指定第二张可见设备的序号。下例使用两张支持双向 P2P 的显卡，单流分块为 4096 行。
 
@@ -153,7 +169,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 `Engine::lastGraphReplay()` 反映最近一次 `forward` 或 `step` 是否回放了整步图。服务仅累计命中整步图的预填充行和多请求解码批次，单算子图不计入。
 
-引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重、BF16 KV 和严格内存模式，草稿上限为 7。SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2 和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
+引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重、BF16 KV 和严格内存模式，草稿上限为 7。SM70、SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2、SM70 四卡和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
 
 在节点上设置下列绝对路径，再启动 FastLLM Hub。没有兼容的 Muse 草稿时省略 `FASTLLM_HUB_FASTMUSE_DFLASH_DIR`。引擎独立运行和受管运行都只读取 Muse 专属的草稿目录，显式配置的目录无效时会拒绝规划。统一 CLI 依赖 `nvidia-smi` 检查可用设备，`--dry-run` 只生成计划。仅使用与原生命令重名的选项时，加 `--hub` 进入规划模式。
 

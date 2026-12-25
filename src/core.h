@@ -11,6 +11,7 @@
 #include <vector>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 namespace fastmuse {
 using B = __nv_bfloat16;
 inline void check(cudaError_t e, const char *expr, int line) {
@@ -147,7 +148,34 @@ struct Device {
 };
 void *allocateCpu(size_t bytes);
 void releaseCpu(void *ptr, size_t bytes);
+#if FASTMUSE_SM == 70
+struct VoltaStorage {
+    static constexpr size_t Page = 2u << 20;
+    static constexpr size_t Embed = size_t(Vocab) * H * sizeof(B);
+    static constexpr size_t Book = size_t(Vocab) * Rank * sizeof(B);
+    size_t books[2]{}, bookCount = 0, mapped = 0;
+    bool embedding = false, projections = false, fullHead = false, four;
+    char *host = nullptr;
+    std::vector<std::pair<size_t, size_t>> shards;
+
+    VoltaStorage();
+    ~VoltaStorage();
+    void *take(size_t &used, void *base, size_t count, size_t bytes, bool fp8, bool bf16);
+    void allocate(void **base, size_t bytes);
+    void unmap(void *base);
+    static std::pair<size_t, size_t> packedTail(size_t start, size_t bytes);
+
+  private:
+    void map(void **base, size_t bytes);
+    void record(size_t start, size_t count);
+    size_t reserve(size_t bytes);
+    char *resolve(void *base, size_t start) const;
+};
+#endif
 struct Allocation {
+#if FASTMUSE_SM == 70
+    VoltaStorage storage;
+#endif
     void *ptr = nullptr;
     bool cpu = false;
     int device = 0;
@@ -163,14 +191,25 @@ struct Allocation {
             int previous = 0;
             cudaGetDevice(&previous);
             cudaSetDevice(device);
-            cudaFree(ptr);
+#if FASTMUSE_SM == 70
+            if (storage.mapped)
+                storage.unmap(ptr);
+            else
+#endif
+                cudaFree(ptr);
             cudaSetDevice(previous);
         }
     }
     Allocation(const Allocation &) = delete;
     template <typename T> T *take(size_t count) {
+        size_t bytes = aligned(sizeof(T) * count);
+#if FASTMUSE_SM == 70
+        if (!cpu)
+            return static_cast<T *>(
+                storage.take(used, ptr, count, bytes, std::is_same_v<T, uint8_t>, std::is_same_v<T, B>));
+#endif
         size_t start = used;
-        used += aligned(sizeof(T) * count);
+        used += bytes;
         return ptr ? reinterpret_cast<T *>(static_cast<char *>(ptr) + start) : nullptr;
     }
     void reserve() {
@@ -181,7 +220,11 @@ struct Allocation {
                 throw std::bad_alloc();
         } else {
             GPU(cudaGetDevice(&device));
+#if FASTMUSE_SM == 70
+            storage.allocate(&ptr, used);
+#else
             GPU(cudaMalloc(&ptr, used));
+#endif
         }
         used = 0;
     }
@@ -244,6 +287,21 @@ void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
 void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
 void gatherScoresTuring(Device &, int rows);
+#if FASTMUSE_SM == 70
+void voltaPartnerBuffers(Device &, B *&leftX, B *&rightX);
+void voltaPartnerMid(Device &, B *&leftMid, B *&rightMid);
+void vocabForkVolta(Device &, const B *x, const B *peerX, B *y, B *peerY, int m, int stride, bool halfIn);
+void draftFcVolta4(Device &, int m);
+void draftFfnVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftQkvForkVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftOVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftKvVolta(Device &, B *x, B *w, B *y, int m, bool halfIn, bool prefill);
+void draftKvBatchForkVolta4(Device &, int m, bool halfIn);
+void draftDynamicVolta(Device &, const B *x, const B *peerX, B *w, B *otherW, B *y, int m, bool halfIn);
+void draftLinearHalf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool halfIn);
+void draftGateUpHalf(Device &, B *x, B *w, B *y, B *mirror, int m, bool halfIn);
+void denseHalf(Device &, B *x, B *w, B *y, int m, int n, int k, bool halfIn);
+#endif
 #endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);

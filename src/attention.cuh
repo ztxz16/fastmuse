@@ -8,6 +8,7 @@ __device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, 
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 #endif
 }
+#if FASTMUSE_SM != 70
 __device__ __forceinline__ void MuseAttnMmaBf16F32(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
 #ifdef FASTMUSE_SM75
     // Q, cached K/V and the probability fragment were converted once
@@ -35,12 +36,14 @@ __device__ __forceinline__ uint32_t MuseAttnPackBf16x2(float a, float b) {
     return *reinterpret_cast<const uint32_t *>(&v);
 #endif
 }
+#endif
 
 // The split and unsplit paths round the gate and product identically.
 template <bool FUSE_FP8_QUANT>
-__device__ __forceinline__ void
-storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales, int qkvStride, int gateOffset,
-          int qHeadBase, int qHeads, int batch, int b, int h, float4 oTot, float lTot, bool halfOutput = true) {
+__device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8,
+                                          float *outScales, int qkvStride, int gateOffset, int qHeadBase,
+                                          int qHeads, int batch, int b, int h, float4 oTot, float lTot,
+                                          bool halfOutput = true, B *first = nullptr, B *second = nullptr) {
     const int lane = threadIdx.x & 31;
     float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
     const __nv_bfloat16 *gPtr =
@@ -77,20 +80,33 @@ storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales
         packed.y = *reinterpret_cast<const uint32_t *>(&p1);
         size_t pos = size_t(b) * Q + size_t(qHeadBase + h) * 128 + lane * 4;
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if (batch > 1 && halfOutput) {
+#else
+        if (mirror && batch > 16 && halfOutput) {
+#endif
+            __half2 h0 = __float22half2_rn(make_float2(vals[0], vals[1]));
+            __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
+            packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+        }
         if (mirror) {
-            if (batch > 16 && halfOutput) {
-                __half2 h0 = __float22half2_rn(make_float2(vals[0], vals[1]));
-                __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
-                packed.x = *reinterpret_cast<const uint32_t *>(&h0);
-                packed.y = *reinterpret_cast<const uint32_t *>(&h1);
-            }
             *reinterpret_cast<uint2 *>(mirror + pos) = packed;
+#if FASTMUSE_SM == 70
+            if (first) {
+                *reinterpret_cast<uint2 *>(first + pos) = packed;
+                *reinterpret_cast<uint2 *>(second + pos) = packed;
+            }
+#endif
         }
 #endif
         *reinterpret_cast<uint2 *>(outBf16 + pos) = packed;
     }
 }
 
+#if FASTMUSE_SM == 70
+#include "attention70.cuh"
+#else
 template <bool FUSE_FP8_QUANT, bool SHARD = false>
 __global__ __launch_bounds__(128, 2) void groupedAttention(
     const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
@@ -468,6 +484,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
 #endif
 }
 
+#endif
 #ifdef FASTMUSE_SM75
 template <int numSplits, int Heads>
 __global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float *partialO,
@@ -501,6 +518,7 @@ __global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float 
 }
 #endif
 
+#if FASTMUSE_SM != 70
 #ifdef FASTMUSE_SM75
 // Share a KV tile between two prefill rows on SM75 TP2.
 // Global layers pair (2k, 2k+1) with kvStart0==kvStart1==0; local sliding-window layers pair
@@ -919,4 +937,5 @@ __global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(
         reduceAndStore(b, m0, m1, l0, l1, oAcc);
     }
 }
+#endif
 #endif

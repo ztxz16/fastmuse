@@ -5,7 +5,12 @@ namespace fastmuse {
 #include "norm.cuh"
 template <bool Half = false, bool Q8 = false>
 __global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
-                    const B *features = nullptr, int limit = 0, B *mirror = nullptr) {
+                    const B *features = nullptr, int limit = 0, B *mirror = nullptr
+#if FASTMUSE_SM == 70
+                    ,
+                    B *left = nullptr, B *right = nullptr
+#endif
+) {
     const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
     __shared__ float partial[32];
     const auto *src = Q8 ? nullptr : (const MusePair *)(in + size_t(base) * H);
@@ -34,12 +39,31 @@ __global__ void rms(const B *in, void *out, const float *w, const int *indices, 
         if (i < H / 2) {
             auto f = w ? ((const float2 *)w)[i] : make_float2(1, 1);
             auto outVal = __floats2bfloat162_rn(x[j].x * s * f.x, x[j].y * s * f.y);
-            if constexpr (Half)
-                reinterpret_cast<__half2 *>(dst)[i] = __float22half2_rn(__bfloat1622float2(outVal));
-            else
+            if constexpr (Half) {
+                __half2 h = __float22half2_rn(__bfloat1622float2(outVal));
+                reinterpret_cast<__half2 *>(dst)[i] = h;
+#if FASTMUSE_SM == 70
+                if (mirror)
+                    reinterpret_cast<__half2 *>(mirror + size_t(r) * H)[i] = h;
+                if (left) {
+                    reinterpret_cast<__half2 *>(left + size_t(r) * H)[i] = h;
+                    reinterpret_cast<__half2 *>(right + size_t(r) * H)[i] = h;
+                }
+#else
+                if (mirror)
+                    ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
+#endif
+            } else {
                 dst[i] = outVal;
-            if (mirror)
-                ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
+                if (mirror)
+                    ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
+#if FASTMUSE_SM == 70
+                if (left) {
+                    ((MusePair *)(left + size_t(r) * H))[i] = outVal;
+                    ((MusePair *)(right + size_t(r) * H))[i] = outVal;
+                }
+#endif
+            }
         }
     }
 }
@@ -117,6 +141,9 @@ void target(Device &d, int m, int outputs) {
                                                 d.vision.features, d.vision.limit);
     };
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+    bool localHalf = !d.peer && d.gg.target == GGLayout::None && m > 1;
+#endif
     if (d.sent && m > TuringSmallRows) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
@@ -139,10 +166,19 @@ void target(Device &d, int m, int outputs) {
 #endif
     {
         embedding(d, t.hidden);
-        rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+#if FASTMUSE_SM == 70
+        if (localHalf)
+            rms<true><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+        else
+#endif
+            rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if ((d.sent || (!d.peer && d.gg.target == GGLayout::None)) && next)
+            return parallelNorm(d, m, post, next, capture, peerCapture);
+#else
         if (d.sent && next) {
             if (m > TuringSmallRows)
                 parallelNorm(d, m, post, next, capture, peerCapture);
@@ -157,6 +193,7 @@ void target(Device &d, int m, int outputs) {
                     1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden);
             return;
         }
+#endif
 #endif
         if (capture)
             MusePostNormResidualKernel<false, false, true><<<m, 1024, 0, stream>>>(
@@ -186,7 +223,11 @@ void target(Device &d, int m, int outputs) {
         }
         finish(l.post, l.ff);
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if (d.sent || (!d.peer && d.gg.target == GGLayout::None))
+#else
         if (d.sent)
+#endif
             parallelFfn(d, l, m, prefill);
         else
 #endif
@@ -208,6 +249,26 @@ void target(Device &d, int m, int outputs) {
 #ifdef FASTMUSE_SM75
         if (d.sent) {
             auto &peer = *d.peer;
+#if FASTMUSE_SM == 70
+            B *leftX = nullptr, *rightX = nullptr;
+            voltaPartnerBuffers(d, leftX, rightX);
+            bool halfHead = outputs > 1;
+            if (halfHead)
+                rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
+                                                        nullptr, 0, peerNormBuffer(d), leftX, rightX);
+            else
+                rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
+                                                         nullptr, 0, peerNormBuffer(d), leftX, rightX);
+            vocabForkVolta(d, t.selected, peerNormBuffer(d), t.scores, peer.t.scores, outputs, Vocab, halfHead);
+            GPU(cudaSetDevice(peer.device));
+            greedyHalf<<<outputs, 256, 0, peer.stream>>>(peer.t.scores, reinterpret_cast<Result *>(t.partial),
+                                                         Vocab / 2, Vocab / 2, Vocab / 2);
+            GPU(cudaSetDevice(d.device));
+            greedyHalf<<<outputs, 256, 0, stream>>>(t.scores, t.results, Vocab / 2, Vocab, 0);
+            joinPeer(d);
+            greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
+                                                   t.softcapTable);
+#else
             rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
                                                      nullptr, 0, peerNormBuffer(d));
             forkPeer(d);
@@ -220,9 +281,20 @@ void target(Device &d, int m, int outputs) {
             joinPeer(d);
             greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
                                                    t.softcapTable);
+#endif
         } else {
+#if FASTMUSE_SM == 70
+            if (outputs > 1 && d.gg.target == GGLayout::None) {
+                rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+                denseHalf(d, t.selected, model.head, t.scores, outputs, Vocab, H, true);
+            } else {
+                rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+                dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
+            }
+#else
             rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
             dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
+#endif
             greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, t.softcapTable);
         }
 #else

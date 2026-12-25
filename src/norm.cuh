@@ -18,10 +18,10 @@ __device__ __forceinline__ float MuseRmsScale(float sum, float eps, float *warpS
     return rsqrtf(__fdiv_rn(__shfl_sync(0xffffffff, sum, 0), 6656.f) + eps);
 }
 
-template <bool Half = false, bool Broadcast = false, bool Capture = false>
+template <bool Half = false, bool Broadcast = false, bool Capture = false, class Peer = MusePair *>
 __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     const MusePair *projected, MusePair *hidden, const float2 *postWeight, const float2 *nextWeight,
-    MusePair *normalized, float postEps, float nextEps, MusePair *peer = nullptr, MusePair *capture = nullptr,
+    MusePair *normalized, float postEps, float nextEps, Peer peer = nullptr, MusePair *capture = nullptr,
     int captureStride = 0, MusePair *peerCapture = nullptr) {
     constexpr int pairs = 6656 / 2;
     int offset = blockIdx.x * pairs;
@@ -75,8 +75,12 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
                 reinterpret_cast<__half2 *>(normalized)[offset + i] = __float22half2_rn(__bfloat1622float2(y));
             else
                 normalized[offset + i] = y;
-            if constexpr (Broadcast)
-                peer[offset + i] = y;
+            if constexpr (Broadcast) {
+                if constexpr (std::is_pointer_v<Peer>)
+                    peer[offset + i] = y;
+                else
+                    peer.store(offset + i, y);
+            }
         }
     }
 }
