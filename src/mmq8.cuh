@@ -1,20 +1,30 @@
 namespace {
-// Verification emits a score for every row. It must keep the original
-// target activation precision even when the packed batch is large.
-bool useQ8Mma(const Device &d, int m, bool prefill) {
-    return d.gg.target == GGLayout::Q8Tiles && prefill && m >= 192;
-}
-
 // Quantize 32 consecutive values across four lanes. Each lane contributes
 // eight values. Pad only to a 16-row tile, never read beyond the input.
-template <bool Mirror> __device__ __forceinline__ void storeGroup(uint4 v, Q8Tile *dst, Q8Tile *peer, int r) {
+template <bool Mirror, typename T = __half>
+__device__ __forceinline__ void storeGroup(uint4 v, Q8Tile *dst, Q8Tile *peer, int r) {
     int lane = threadIdx.x & 3;
-    auto *p = reinterpret_cast<const __half *>(&v);
     float a[8], maxv = 0.f;
+    if constexpr (std::is_same_v<T, __half>) {
+        const __half2 *h = reinterpret_cast<const __half2 *>(&v);
+        __half2 peak = __habs2(h[0]);
 #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        a[i] = __half2float(p[i]);
-        maxv = fmaxf(maxv, fabsf(a[i]));
+        for (int i = 1; i < 4; ++i)
+            peak = __hmax2(peak, __habs2(h[i]));
+        maxv = fmaxf(__low2float(peak), __high2float(peak));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f = __half22float2(h[i]);
+            a[i * 2] = f.x;
+            a[i * 2 + 1] = f.y;
+        }
+    } else {
+        auto *p = reinterpret_cast<const T *>(&v);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            a[i] = __bfloat162float(p[i]);
+            maxv = fmaxf(maxv, fabsf(a[i]));
+        }
     }
     maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 2));
     maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 1));
@@ -33,10 +43,10 @@ template <bool Mirror> __device__ __forceinline__ void storeGroup(uint4 v, Q8Til
             peer->d[r] = s;
     }
 }
-template <int K> __global__ void quantGroups(const __half *x, Q8Tile *out, int m) {
+template <int K> __global__ void quantGroups(const B *x, Q8Tile *out, int m) {
     int row = blockIdx.x * 16 + threadIdx.x / 16, group = blockIdx.y * 4 + (threadIdx.x % 16) / 4;
-    uint4 v = *reinterpret_cast<const uint4 *>(x + min(row, m - 1) * K + group * 32 + (threadIdx.x & 3) * 8);
-    storeGroup<false>(v, out + blockIdx.x * (K / 32) + group, nullptr, row % 16);
+    uint4 v = *reinterpret_cast<const uint4 *>(x + size_t(min(row, m - 1)) * K + group * 32 + (threadIdx.x & 3) * 8);
+    storeGroup<false, B>(v, out + blockIdx.x * (K / 32) + group, nullptr, row % 16);
 }
 
 // Each warp owns 32 x 32 outputs. Register accumulators are FP32;
@@ -541,18 +551,24 @@ void initQ8Turing() {
     initQ8Projection<H * DraftLayers, false, true>();
 }
 
-template <int K, bool Product, bool Dual, bool PackedInput = false>
-void q8Project(Device &d, const __half *src, const uint8_t *w, void *out, void *mirror, int m, int n,
+enum class Q8Input { PackedFront, PackedBack, QuantBf16Front, QuantBf16Back };
+
+template <int K, bool Product, bool Dual, Q8Input Mode>
+void q8Project(Device &d, const void *src, const uint8_t *w, void *out, void *mirror, int m, int n,
                int stride, int start) {
-    // The front of mid holds the attention output (FP16) or the packed
-    // SwiGLU output. Stage the other projections' input after this range.
-    static_assert(Q * 2 <= F * 34 / 32 && (PackedInput ? K == F : K <= H));
+    // The front of mid holds the attention output (FP16/Q8), SwiGLU output, or
+    // draft prefill input. Stage the other projections' input after this range.
     static_assert(!Product || Dual);
-    static_assert((F + H) * 34 / 32 <= F * 2);
+    // The worst-case partial tile at the dispatch threshold needs up to
+    // 15 extra rows. mid contains m * F BF16 values on each rank.
+    constexpr int cols = Mode == Q8Input::QuantBf16Front ? K : F + H;
+    static_assert(size_t(Q8MmaMinRows + 15) * cols * 34 / 32 <= size_t(Q8MmaMinRows) * F * sizeof(B));
     auto *a = reinterpret_cast<Q8Tile *>(d.t.mid);
-    if constexpr (!PackedInput) {
+    if constexpr (Mode == Q8Input::PackedBack || Mode == Q8Input::QuantBf16Back)
         a += ((m + 15) / 16) * (F / 32);
-        quantGroups<K><<<dim3((m + 15) / 16, K / 128), 256, 0, d.stream>>>(src, a, m);
+    if constexpr (Mode == Q8Input::QuantBf16Front || Mode == Q8Input::QuantBf16Back) {
+        quantGroups<K><<<dim3((m + 15) / 16, K / 128), 256, 0, d.stream>>>(
+            static_cast<const B *>(src), a, m);
     }
     // Product output has a full TP stride in groups, including the first
     // 16 rows of the peer shard. Other stores are indexed in BF16 units.

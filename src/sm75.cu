@@ -115,13 +115,6 @@ __device__ __forceinline__ void fp8Dequant8(unsigned a, unsigned b, __half2 s, u
     out.z = fp8Dequant2(b, 0x1404u, s);
     out.w = fp8Dequant2(b, 0x3424u, s);
 }
-__device__ __forceinline__ unsigned halves(unsigned pair) {
-    auto v = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pair)));
-    return *reinterpret_cast<const unsigned *>(&v);
-}
-__device__ __forceinline__ uint4 bf16x8ToHalf(uint4 v) {
-    return make_uint4(halves(v.x), halves(v.y), halves(v.z), halves(v.w));
-}
 
 // Set the half exponent to 10, so mantissa bits encode integers. XOR
 // translates two's-complement bytes into unsigned values biased by 128.
@@ -1240,7 +1233,8 @@ void endPair(Device &d, Matrix w, B *x, B *other, B *y, int m) {
 }
 } // namespace
 
-void parallelNorm(Device &d, int m, const float *post, const float *next, B *capture, B *peerCapture) {
+void parallelNorm(Device &d, int m, const float *post, const float *next, B *capture, B *peerCapture,
+                  bool prefill) {
     auto &peer = *d.peer;
     GPU(cudaSetDevice(peer.device));
     auto *tmp = reinterpret_cast<float *>(peerResidual(peer, m) + size_t(bucket(m)) * H);
@@ -1250,28 +1244,43 @@ void parallelNorm(Device &d, int m, const float *post, const float *next, B *cap
     };
     stage(post, tmp);
     stage(next, tmp + H);
-    auto normalize = [&](auto half, Device &rank, B *residual, const float *pw, const float *nw, B *save) {
+    auto normalize = [&](auto half, auto q8Out, Device &rank, B *residual, const float *pw, const float *nw,
+                         B *save) {
         constexpr bool Half = decltype(half)::value;
+        constexpr bool Q8Out = decltype(q8Out)::value;
         auto *src = reinterpret_cast<MusePair *>(rank.t.proj);
-        auto *dst = reinterpret_cast<MusePair *>(rank.plans->input);
         auto *hidden = reinterpret_cast<MusePair *>(residual);
+        if constexpr (Q8Out) {
+            auto *q8Dst = reinterpret_cast<Q8Tile *>(rank.t.mid) + ((m + 15) / 16) * (F / 32);
+            if (save)
+                MusePostNormResidualQ8TileKernel<true><<<(m + 15) / 16, 1024, 0, rank.stream>>>(
+                    src, hidden, (const float2 *)pw, (const float2 *)nw, q8Dst, 1.e-8f, 1.e-5f, m,
+                    (MusePair *)save, DraftLayers * (H / 2));
+            else
+                MusePostNormResidualQ8TileKernel<false><<<(m + 15) / 16, 1024, 0, rank.stream>>>(
+                    src, hidden, (const float2 *)pw, (const float2 *)nw, q8Dst, 1.e-8f, 1.e-5f, m);
+            return;
+        }
+        auto *dst = reinterpret_cast<MusePair *>(rank.plans->input);
         if (save)
-            MusePostNormResidualKernel<Half, false, true>
-                <<<m, 1024, 0, rank.stream>>>(src, hidden, (const float2 *)pw, (const float2 *)nw, dst, 1.e-8f,
-                                              1.e-5f, nullptr, (MusePair *)save, DraftLayers * (H / 2));
+            MusePostNormResidualKernel<Half, false, true><<<m, 1024, 0, rank.stream>>>(
+                src, hidden, (const float2 *)pw, (const float2 *)nw, dst, 1.e-8f, 1.e-5f, nullptr,
+                (MusePair *)save, DraftLayers * (H / 2));
         else
             MusePostNormResidualKernel<Half><<<m, 1024, 0, rank.stream>>>(
                 src, hidden, (const float2 *)pw, (const float2 *)nw, dst, 1.e-8f, 1.e-5f);
     };
-    auto both = [&](auto half) {
-        normalize(half, peer, peerResidual(peer, m), tmp, tmp + H, peerCapture);
+    auto both = [&](auto half, auto q8Out) {
+        normalize(half, q8Out, peer, peerResidual(peer, m), tmp, tmp + H, peerCapture);
         GPU(cudaSetDevice(d.device));
-        normalize(half, d, d.t.hidden, post, next, capture);
+        normalize(half, q8Out, d, d.t.hidden, post, next, capture);
     };
     if (d.w8a8)
-        both(std::false_type{});
+        both(std::false_type{}, std::false_type{});
+    else if (useQ8Mma(d, m, prefill))
+        both(std::false_type{}, std::true_type{});
     else
-        both(std::true_type{});
+        both(std::true_type{}, std::false_type{});
 }
 B *peerResidualBuffer(Device &d, int m) {
     return peerResidual(*d.peer, m);
@@ -1300,7 +1309,10 @@ void runDraftFcPrefill(Device &d, int m) {
     const int grid = ((m + 127) >> 7) * ((H / 2) >> 7);
     const bool tail = (m & 127) != 0;
     auto run = [&](Device &r, B *feat, B *weights, B *outLocal, B *outRemote, int startCol) {
-        if (r.gg.draft == GGLayout::Q8Tiles)
+        if (r.gg.draft == GGLayout::Q8Tiles && m >= Q8MmaMinRows)
+            q8Project<H * DraftLayers, false, true, Q8Input::QuantBf16Front>(
+                r, feat, reinterpret_cast<const uint8_t *>(weights), outLocal, outRemote, m, H / 2, H, startCol);
+        else if (r.gg.draft == GGLayout::Q8Tiles)
             fp8GemmBf16_128<2, H * DraftLayers, true, true, true, true><<<grid, 256, 32768, r.stream>>>(
                 reinterpret_cast<const __half *>(feat), reinterpret_cast<const uint8_t *>(weights), nullptr,
                 outLocal, outRemote, m, H / 2, H, startCol);
@@ -1317,9 +1329,16 @@ void runDraftFcPrefill(Device &d, int m) {
     run(d, w.features, w.fc, d.t.proj, peer.t.proj, 0);
     exchangeBarrier(d);
 }
-void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m) {
+void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m, bool quantize) {
     const int grid = ((m + 127) >> 7) * (DraftKV >> 7);
-    if (r.gg.draft == GGLayout::Q8Tiles)
+    if (r.gg.draft == GGLayout::Q8Tiles && m >= Q8MmaMinRows) {
+        if (quantize)
+            q8Project<H, false, false, Q8Input::QuantBf16Back>(r, x, reinterpret_cast<const uint8_t *>(w), y,
+                                                               nullptr, m, DraftKV, DraftKV, 0);
+        else
+            q8Project<H, false, false, Q8Input::PackedBack>(r, nullptr, reinterpret_cast<const uint8_t *>(w), y,
+                                                            nullptr, m, DraftKV, DraftKV, 0);
+    } else if (r.gg.draft == GGLayout::Q8Tiles)
         fp8GemmBf16_128<4, H, false, true, true, true><<<grid, 256, 32768, r.stream>>>(
             reinterpret_cast<const __half *>(x), reinterpret_cast<const uint8_t *>(w), nullptr, y, nullptr, m,
             DraftKV, DraftKV, 0);
@@ -1417,11 +1436,12 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
     if (m > TuringSmallRows) {
         const int tilesM = (m + 127) >> 7;
         const bool tail = (m & 127) != 0;
+        const bool q8Mma = useQ8Mma(d, m, prefill);
         auto runQkv = [&](Device &r, uint8_t *w, float *s) {
             int grid = tilesM * ((Packed / 2) >> 7);
-            if (useQ8Mma(d, m, prefill))
-                q8Project<H, false, false>(r, r.plans->input, w, r.t.packed, nullptr, m, Packed / 2, Packed / 2,
-                                           0);
+            if (q8Mma)
+                q8Project<H, false, false, Q8Input::PackedBack>(r, nullptr, w, r.t.packed, nullptr, m, Packed / 2,
+                                                                Packed / 2, 0);
             else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<4, H, false, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
@@ -1434,16 +1454,18 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
         };
         GPU(cudaSetDevice(peer.device));
         runQkv(peer, l.qkv.other, l.qkv.otherScales);
-        attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
-                    nullptr);
+        attendShard(peer, peer.model.layer[layer], m, localLayer(layer),
+                    q8Mma ? peer.t.mid : peer.t.mid + Q / 2, q8Mma ? d.t.mid : d.t.mid + Q / 2, nullptr,
+                    q8Mma ? (Q / 64) : -1);
         GPU(cudaSetDevice(d.device));
         runQkv(d, l.qkv.w, l.qkv.s);
-        attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+        attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr, q8Mma ? 0 : -1);
         exchangeBarrier(d);
         auto runO = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
-            if (useQ8Mma(d, m, prefill))
-                q8Project<Q, false, true>(r, r.plans->shared, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+            if (q8Mma)
+                q8Project<Q, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H,
+                                                                startCol);
             else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<4, Q, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
@@ -1485,8 +1507,8 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
         auto runGu = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((F / 2) / 64);
             if (useQ8Mma(d, m, prefill))
-                q8Project<H, true, true>(r, r.plans->input, w, r.plans->shared, other.plans->shared, m, F, F,
-                                         startCol);
+                q8Project<H, true, true, Q8Input::PackedBack>(r, nullptr, w, r.plans->shared, other.plans->shared,
+                                                              m, F, F, startCol);
             else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GateUp128<4, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.plans->shared, other.plans->shared, m, startCol);
@@ -1505,7 +1527,8 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
         auto runDown = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
             if (useQ8Mma(d, m, prefill))
-                q8Project<F, false, true, true>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+                q8Project<F, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H,
+                                                                startCol);
             else if (d.gg.target == GGLayout::Q8Tiles)
                 fp8GemmBf16_128<2, F, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);

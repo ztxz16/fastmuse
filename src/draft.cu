@@ -514,7 +514,7 @@ void appendDraft(Device &d, int m) {
         normalize<><<<m, 512, 0, peer.stream>>>(peer.t.proj, normLocal, peer.t.x);
         for (int i = 0; i < DraftLayers; ++i) {
             auto &l = w.layers[i];
-            runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, m);
+            runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, m, i == 0);
             positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
                 peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
         }
@@ -522,7 +522,7 @@ void appendDraft(Device &d, int m) {
         normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
         for (int i = 0; i < DraftLayers; ++i) {
             auto &l = w.layers[i];
-            runDraftKvPrefill(d, a.x, l.kv(), a.packed, m);
+            runDraftKvPrefill(d, a.x, l.kv(), a.packed, m, i == 0);
             positions<true, true>
                 <<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
         }
@@ -725,18 +725,20 @@ void warmDense(Device &d, int m, int outputs) {
             else
                 runDraftFcPrefill(d, n);
             forkPeer(d);
-            for (auto &l : w.layers) {
+            for (int i = 0; i < DraftLayers; ++i) {
+                auto &l = w.layers[i];
                 if (smallRows)
                     draftLinear(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, n, DraftKV, H, DraftKV);
                 else
-                    runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, n);
+                    runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, n, i == 0);
             }
             GPU(cudaSetDevice(d.device));
-            for (auto &l : w.layers) {
+            for (int i = 0; i < DraftLayers; ++i) {
+                auto &l = w.layers[i];
                 if (smallRows)
                     draftLinear(d, t.x, l.kv(), t.packed, n, DraftKV, H, DraftKV);
                 else
-                    runDraftKvPrefill(d, t.x, l.kv(), t.packed, n);
+                    runDraftKvPrefill(d, t.x, l.kv(), t.packed, n, i == 0);
             }
             joinPeer(d);
         } else

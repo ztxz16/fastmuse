@@ -18,6 +18,173 @@ __device__ __forceinline__ float MuseRmsScale(float sum, float eps, float *warpS
     return rsqrtf(__fdiv_rn(__shfl_sync(0xffffffff, sum, 0), 6656.f) + eps);
 }
 
+#ifdef FASTMUSE_SM75
+// Four lanes quantize a shared 32-value group. Each lane stores eight bytes.
+__device__ __forceinline__ uint2 quantizeNormGroup(uint4 v, uint16_t &scale) {
+    auto *p = reinterpret_cast<const __half *>(&v);
+    float a[8], maxv = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a[i] = __half2float(p[i]);
+        maxv = fmaxf(maxv, fabsf(a[i]));
+    }
+    maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 2));
+    maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 1));
+    float inv = maxv ? 127.f / maxv : 0.f;
+    uint2 z;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        reinterpret_cast<signed char *>(&z)[i] = __float2int_rn(a[i] * inv);
+    scale = __half_as_ushort(__float2half_rn(maxv * (1.f / 127.f)));
+    return z;
+}
+
+// Quantize one normalized row staged in shared memory directly into Q8Tile
+// format, matching quantGroups<H> bit-for-bit including tail-tile padding.
+__device__ __forceinline__ void storeQ8RowFromSmem(const __half2 *sBuf, Q8Tile *q8Out, int row, int m) {
+    const int tid = threadIdx.x;
+    if (tid < (H / 32) * 4) {
+        const int group = tid >> 2;
+        const int lane = tid & 3;
+        uint4 v = reinterpret_cast<const uint4 *>(sBuf)[group * 4 + lane];
+        uint16_t s;
+        uint2 z = quantizeNormGroup(v, s);
+        Q8Tile *dst = q8Out + (row >> 4) * (H / 32) + group;
+        int r = row & 15;
+        reinterpret_cast<uint2 *>(dst->q[r])[lane] = z;
+        if (lane == 0)
+            dst->d[r] = s;
+        if (row == m - 1 && r < 15) {
+            for (int pad = r + 1; pad < 16; ++pad) {
+                reinterpret_cast<uint2 *>(dst->q[pad])[lane] = z;
+                if (lane == 0)
+                    dst->d[pad] = s;
+            }
+        }
+    }
+}
+
+// 16-row-per-CTA fused PostNorm+Residual+NextNorm+Q8Tile kernel (1024t, 4-row SMEM flush):
+// 1) Loads postWeight & nextWeight ONCE per 16 rows (16x less weight traffic).
+// 2) Buffers 4 rows of quantized bytes in sQ[208][4][4] (26 KiB) and flushes
+//    128 contiguous bytes (8 x uint4) per Q8Tile — eliminating partial-line write thrashing.
+// 3) Stages scales in sScale[208][16] and flushes dst->d[0..15] via coalesced uint4 writes.
+// 4) Preserves exact 1024-lane MuseRmsScale reduction & BF16/FP16 rounding bit-for-bit.
+template <bool Capture = false>
+__global__ __launch_bounds__(1024, 1) void MusePostNormResidualQ8TileKernel(
+    const MusePair *__restrict__ projected, MusePair *__restrict__ hidden, const float2 *__restrict__ postWeight,
+    const float2 *__restrict__ nextWeight, Q8Tile *__restrict__ q8Out, float postEps, float nextEps, int m,
+    MusePair *__restrict__ capture = nullptr, int captureStride = 0) {
+    constexpr int pairs = H / 2;
+    constexpr int groups = H / 32; // 208
+    __shared__ float partial[2][32];
+    __shared__ __align__(16) __half2 q8Buf[pairs];
+    __shared__ __align__(16) uint2 sQ[groups][4][4];
+    __shared__ __align__(16) uint16_t sScale[groups][16];
+
+    float2 pw[4], nw[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = threadIdx.x + j * 1024;
+        if (i < pairs) {
+            pw[j] = __ldg(postWeight + i);
+            nw[j] = __ldg(nextWeight + i);
+        }
+    }
+
+    const int rowBase = blockIdx.x * 16;
+    Q8Tile *tileBase = q8Out + size_t(blockIdx.x) * groups;
+    const int validRows = min(16, m - rowBase);
+
+    for (int r = 0; r < validRows; ++r) {
+        const int row = rowBase + r;
+        const size_t offset = size_t(row) * pairs;
+        MusePair values[4], hid[4];
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int i = threadIdx.x + j * 1024;
+            if (i < pairs) {
+                values[j] = __ldg(projected + offset + i);
+                hid[j] = hidden[offset + i];
+                float2 v = __bfloat1622float2(values[j]);
+                sum += v.x * v.x + v.y * v.y;
+            }
+        }
+        float scale = MuseRmsScale(sum, postEps, partial[0]);
+        sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int i = threadIdx.x + j * 1024;
+            if (i < pairs) {
+                float2 v = __bfloat1622float2(values[j]);
+                MusePair post = __floats2bfloat162_rn(v.x * scale * pw[j].x, v.y * scale * pw[j].y);
+                float2 a = __bfloat1622float2(hid[j]), b = __bfloat1622float2(post);
+                values[j] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+                hidden[offset + i] = values[j];
+                if constexpr (Capture)
+                    capture[size_t(row) * captureStride + i] = values[j];
+                float2 y = __bfloat1622float2(values[j]);
+                sum += y.x * y.x + y.y * y.y;
+            }
+        }
+        scale = MuseRmsScale(sum, nextEps, partial[1]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int i = threadIdx.x + j * 1024;
+            if (i < pairs) {
+                float2 v = __bfloat1622float2(values[j]);
+                MusePair y = __floats2bfloat162_rn(v.x * scale * nw[j].x, v.y * scale * nw[j].y);
+                q8Buf[i] = __float22half2_rn(__bfloat1622float2(y));
+            }
+        }
+        __syncthreads();
+        const int r4 = r & 3;
+        if (threadIdx.x < groups * 4) {
+            const int grp = threadIdx.x >> 2;
+            const int lane = threadIdx.x & 3;
+            uint4 v = reinterpret_cast<const uint4 *>(q8Buf)[grp * 4 + lane];
+            uint16_t s;
+            uint2 z = quantizeNormGroup(v, s);
+            sQ[grp][r4][lane] = z;
+            if (lane == 0)
+                sScale[grp][r] = s;
+            if (r + 1 == validRows && validRows < 16) {
+                Q8Tile *dst = tileBase + grp;
+                for (int pad = validRows; pad < 16; ++pad) {
+                    reinterpret_cast<uint2 *>(dst->q[pad])[lane] = z;
+                    if (lane == 0)
+                        sScale[grp][pad] = s;
+                }
+            }
+        }
+        if (r4 == 3 || r + 1 == validRows) {
+            __syncthreads();
+            const int rStart = r & ~3;
+            const int flushRows = r4 + 1;
+            for (int i = threadIdx.x; i < groups * 8; i += 1024) {
+                int grp = i >> 3, off = i & 7;
+                int rr = off >> 1, h2 = off & 1;
+                if (rr < flushRows)
+                    reinterpret_cast<uint4 *>(tileBase[grp].q[rStart + rr])[h2] =
+                        reinterpret_cast<const uint4 *>(sQ[grp][rr])[h2];
+            }
+            if (r + 1 < validRows)
+                __syncthreads();
+        } else {
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < groups * 2) {
+        const int grp = threadIdx.x >> 1;
+        const int half = threadIdx.x & 1;
+        reinterpret_cast<uint4 *>(tileBase[grp].d)[half] =
+            reinterpret_cast<const uint4 *>(sScale[grp])[half];
+    }
+}
+#endif
+
 template <bool Half = false, bool Broadcast = false, bool Capture = false>
 __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     const MusePair *projected, MusePair *hidden, const float2 *postWeight, const float2 *nextWeight,

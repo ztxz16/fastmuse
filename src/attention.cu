@@ -70,7 +70,7 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
 }
 template <int Heads>
 static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror = nullptr,
-                         const float *raw = nullptr) {
+                         const float *raw = nullptr, int q8GroupOffset = -1) {
     auto &a = d.t;
     auto *k = l.cache, *v = k + size_t(d.batch) * l.cap * (Heads * D);
     if (raw)
@@ -86,7 +86,16 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 #ifdef FASTMUSE_SM75
     if constexpr (Heads == 1) {
         if (m > TuringSmallRows) {
-            if (local) {
+            if (q8GroupOffset >= 0) {
+                const int blocks = (m + 3) / 4;
+                const float scale = 1.f / sqrtf(128.f);
+                if (local)
+                    prefillQ8<true><<<blocks, 128, 0, d.stream>>>(
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, scale, q8GroupOffset);
+                else
+                    prefillQ8<false><<<blocks, 128, 0, d.stream>>>(
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, -1, scale, q8GroupOffset);
+            } else if (local) {
                 int blocks = ((m + 127) / 128) * 64;
                 groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
                     a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f), !d.w8a8);
@@ -128,15 +137,18 @@ void attend(Device &d, Layer &l, int m, bool local) {
 }
 #ifdef FASTMUSE_SM75
 void initAttentionTuring() {
-    GPU(cudaFuncSetAttribute((const void *)groupedAttentionPrefill2<true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    GPU(cudaFuncSetAttribute((const void *)groupedAttentionPrefill2<false>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    GPU(cudaFuncSetAttribute((const void *)groupedAttention<false, true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    auto cfg = [](const void *fn) {
+        GPU(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    };
+    cfg((const void *)groupedAttentionPrefill2<true>);
+    cfg((const void *)groupedAttentionPrefill2<false>);
+    cfg((const void *)prefillQ8<true>);
+    cfg((const void *)prefillQ8<false>);
+    cfg((const void *)groupedAttention<false, true>);
 }
-void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw) {
-    runAttention<1>(d, l, m, local, output, mirror, raw);
+void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw,
+                 int q8GroupOffset) {
+    runAttention<1>(d, l, m, local, output, mirror, raw, q8GroupOffset);
 }
 #endif
 } // namespace fastmuse

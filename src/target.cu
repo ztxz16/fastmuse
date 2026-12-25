@@ -3,11 +3,14 @@
 #include <cuda_fp16.h>
 namespace fastmuse {
 #include "norm.cuh"
-template <bool Half = false, bool Q8 = false>
+template <bool Half = false, bool Q8 = false, bool Q8Out = false, bool PackHalf = false>
 __global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
-                    const B *features = nullptr, int limit = 0, B *mirror = nullptr) {
+                    const B *features = nullptr, int limit = 0, B *mirror = nullptr, int m = 0) {
     const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
     __shared__ float partial[32];
+#ifdef FASTMUSE_SM75
+    __shared__ __align__(16) __half2 q8Buf[Q8Out ? H / 2 : 1];
+#endif
     const auto *src = Q8 ? nullptr : (const MusePair *)(in + size_t(base) * H);
     auto *dst = (MusePair *)((B *)out + size_t(r) * H);
     if (rows && rows[r].feature >= 0)
@@ -34,6 +37,17 @@ __global__ void rms(const B *in, void *out, const float *w, const int *indices, 
         if (i < H / 2) {
             auto f = w ? ((const float2 *)w)[i] : make_float2(1, 1);
             auto outVal = __floats2bfloat162_rn(x[j].x * s * f.x, x[j].y * s * f.y);
+#ifdef FASTMUSE_SM75
+            if constexpr (Q8Out) {
+                q8Buf[i] = __float22half2_rn(__bfloat1622float2(outVal));
+                continue;
+            }
+            if constexpr (PackHalf) {
+                reinterpret_cast<__half2 *>(out)[(size_t(i >> 4) * m + r) * 16 + (i & 15)] =
+                    __float22half2_rn(__bfloat1622float2(outVal));
+                continue;
+            }
+#endif
             if constexpr (Half)
                 reinterpret_cast<__half2 *>(dst)[i] = __float22half2_rn(__bfloat1622float2(outVal));
             else
@@ -42,6 +56,12 @@ __global__ void rms(const B *in, void *out, const float *w, const int *indices, 
                 ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
         }
     }
+#ifdef FASTMUSE_SM75
+    if constexpr (Q8Out) {
+        __syncthreads();
+        storeQ8RowFromSmem(q8Buf, reinterpret_cast<Q8Tile *>(out), r, m);
+    }
+#endif
 }
 __global__ void greedy(const B *input, Result *result, const float *table) {
     __shared__ Result best[256];
@@ -128,6 +148,10 @@ void target(Device &d, int m, int outputs) {
         auto normalize = [&](Device &rank, B *src, const float *pre) {
             if (d.w8a8)
                 rms<false><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
+            else if (useQ8Mma(d, m, prefill))
+                rms<false, false, true><<<m, 1024, 0, rank.stream>>>(
+                    src, reinterpret_cast<Q8Tile *>(rank.t.mid) + ((m + 15) / 16) * (F / 32), pre, nullptr,
+                    nullptr, nullptr, 0, nullptr, m);
             else
                 rms<true><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
         };
@@ -145,7 +169,7 @@ void target(Device &d, int m, int outputs) {
 #ifdef FASTMUSE_SM75
         if (d.sent && next) {
             if (m > TuringSmallRows)
-                parallelNorm(d, m, post, next, capture, peerCapture);
+                parallelNorm(d, m, post, next, capture, peerCapture, prefill);
             else if (capture)
                 MusePostNormResidualKernel<false, true, true><<<m, 1024, 0, stream>>>(
                     (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,

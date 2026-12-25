@@ -919,4 +919,469 @@ __global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(
         reduceAndStore(b, m0, m1, l0, l1, oAcc);
     }
 }
+
+// TP2 Q8 prefill. Each warp owns one token and its 16 heads. Four warps
+// share 32 local or 64 global KV rows. Pack the gated output directly for
+// the next INT8 projection, including the remote rank's copy.
+template <bool Local>
+__global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
+    const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
+    const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
+    __nv_bfloat16 *__restrict__ out, __nv_bfloat16 *__restrict__ mirror, int batch, int windowLeft,
+    float scale, int q8GroupOffset) {
+    constexpr int qkvStride = Packed / 2, gateOffset = Q / 2 + KV;
+    constexpr int Warps = 4, BN = Local ? 32 : 64, Threads = Warps * 32, NB = BN / 8, Halves = BN / 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+
+    // Schedule longest-history CTAs first for optimal tail load balance.
+    const int numBlocks = (batch + Warps - 1) / Warps;
+    const int blkIdx = numBlocks - 1 - blockIdx.x;
+    const int bBase = blkIdx * Warps;
+    const int b = bBase + warp;
+
+    const Row rFirst = rows[bBase];
+    const int bLast = min(bBase + Warps - 1, batch - 1);
+    bool contiguous = true;
+    for (int k = 1; k <= bLast - bBase; ++k) {
+        Row rk = rows[bBase + k];
+        if (rk.slot != rFirst.slot || rk.pos != rFirst.pos + k)
+            contiguous = false;
+    }
+
+    auto emitHead = [&](int tokB, int h, float4 ov) {
+        const __nv_bfloat16 *gPtr =
+            qkv + size_t(tokB) * qkvStride + gateOffset + size_t(h) * 128 + lane * 4;
+        uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
+        float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
+        float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
+        float oArr[4] = {ov.x, ov.y, ov.z, ov.w};
+        float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
+        float vals[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
+            float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + __expf(-gArr[i]))));
+            vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
+        }
+        float a[4], maxv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a[i] = __half2float(__float2half_rn(vals[i]));
+            maxv = fmaxf(maxv, fabsf(a[i]));
+        }
+        maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffffu, maxv, 4));
+        maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffffu, maxv, 2));
+        maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffffu, maxv, 1));
+        float inv = maxv ? 127.f / maxv : 0.f;
+        uint32_t q4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            reinterpret_cast<signed char *>(&q4)[i] = __float2int_rn(a[i] * inv);
+        uint16_t s = __half_as_ushort(__float2half_rn(maxv * (1.f / 127.f)));
+        const int sg = lane >> 3, subLane = lane & 7;
+        const int tileIdx = (tokB >> 4) * (Q / 32) + q8GroupOffset + h * 4 + sg;
+        const int r = tokB & 15;
+        auto *dstQ8 = reinterpret_cast<Q8Tile *>(out) + tileIdx;
+        auto *mirQ8 = mirror ? (reinterpret_cast<Q8Tile *>(mirror) + tileIdx) : nullptr;
+        reinterpret_cast<uint32_t *>(dstQ8->q[r])[subLane] = q4;
+        if (mirQ8)
+            reinterpret_cast<uint32_t *>(mirQ8->q[r])[subLane] = q4;
+        if (subLane == 0) {
+            dstQ8->d[r] = s;
+            if (mirQ8)
+                mirQ8->d[r] = s;
+        }
+        if (tokB == batch - 1 && r < 15) {
+            for (int pad = r + 1; pad < 16; ++pad) {
+                reinterpret_cast<uint32_t *>(dstQ8->q[pad])[subLane] = q4;
+                if (mirQ8)
+                    reinterpret_cast<uint32_t *>(mirQ8->q[pad])[subLane] = q4;
+                if (subLane == 0) {
+                    dstQ8->d[pad] = s;
+                    if (mirQ8)
+                        mirQ8->d[pad] = s;
+                }
+            }
+        }
+    };
+
+    // Rare non-contiguous boundary CTA: each warp independently computes its own
+    // token across all 16 heads before any MMA tile registers are allocated.
+    if (!contiguous) {
+        if (b < batch) {
+            const Row myR = rows[b];
+            const int kvLen = myR.pos + 1;
+            const int kvStart = Local ? max(0, kvLen - 1 - windowLeft) : 0;
+            const size_t slotOff = size_t(myR.slot) * capacity;
+            for (int h = 0; h < 16; ++h) {
+                uint2 qRaw =
+                    *reinterpret_cast<const uint2 *>(qkv + size_t(b) * qkvStride + size_t(h) * 128 + lane * 4);
+                float2 q0 = __half22float2(*reinterpret_cast<const __half2 *>(&qRaw.x));
+                float2 q1 = __half22float2(*reinterpret_cast<const __half2 *>(&qRaw.y));
+                float mx = -INFINITY, den = 0.f;
+                float4 acc = {0.f, 0.f, 0.f, 0.f};
+                for (int tok = kvStart; tok < kvLen; ++tok) {
+                    size_t off = (slotOff + (tok % capacity)) * 128 + lane * 4;
+                    uint2 kRaw = __ldg(reinterpret_cast<const uint2 *>(pagedK + off));
+                    uint2 vRaw = __ldg(reinterpret_cast<const uint2 *>(pagedV + off));
+                    float2 k0 = __half22float2(*reinterpret_cast<const __half2 *>(&kRaw.x));
+                    float2 k1 = __half22float2(*reinterpret_cast<const __half2 *>(&kRaw.y));
+                    float dot = q0.x * k0.x + q0.y * k0.y + q1.x * k1.x + q1.y * k1.y;
+#pragma unroll
+                    for (int d = 16; d; d >>= 1)
+                        dot += __shfl_xor_sync(0xffffffffu, dot, d);
+                    float sc = dot * scale;
+                    float nm = fmaxf(mx, sc);
+                    float alpha = isinf(mx) ? 0.f : __expf(mx - nm);
+                    float p = __expf(sc - nm);
+                    den = den * alpha + p;
+                    float2 v0 = __half22float2(*reinterpret_cast<const __half2 *>(&vRaw.x));
+                    float2 v1 = __half22float2(*reinterpret_cast<const __half2 *>(&vRaw.y));
+                    acc.x = acc.x * alpha + p * v0.x;
+                    acc.y = acc.y * alpha + p * v0.y;
+                    acc.z = acc.z * alpha + p * v1.x;
+                    acc.w = acc.w * alpha + p * v1.y;
+                    mx = nm;
+                }
+                float invL = (den > 0.f) ? (1.f / den) : 0.f;
+                emitHead(b, h, {acc.x * invL, acc.y * invL, acc.z * invL, acc.w * invL});
+            }
+        }
+        return;
+    }
+
+    __shared__ union {
+        struct {
+            uint4 k[BN][16];
+            uint4 v[BN][16];
+        } kv;
+        float o[Local ? 2 : 4][2048];
+    } smem;
+    auto swiz = [](int r, int c) { return c ^ (r & 7); };
+
+    const bool active = (b < batch);
+    const int myPos = rFirst.pos + warp;
+    const int myKvLen = myPos + 1;
+    const int myKvStart = Local ? max(0, myKvLen - 1 - windowLeft) : 0;
+    const int ctaKvStart = Local ? max(0, rFirst.pos - windowLeft) : 0;
+    const int ctaKvEnd = rFirst.pos + (bLast - bBase) + 1;
+    const size_t slotOffset = size_t(rFirst.slot) * capacity;
+
+    uint32_t qReg[16][2];
+    if (active) {
+        const uint32_t *qRow0 = reinterpret_cast<const uint32_t *>(qkv + size_t(b) * qkvStride + size_t(g) * 128);
+        const uint32_t *qRow1 =
+            reinterpret_cast<const uint32_t *>(qkv + size_t(b) * qkvStride + size_t(g + 8) * 128);
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            qReg[d][0] = __ldg(qRow0 + d * 4 + t);
+            qReg[d][1] = __ldg(qRow1 + d * 4 + t);
+        }
+    }
+
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.f, l1 = 0.f;
+    float oAcc[16][4] = {};
+    const float scaleLog2 = scale * 1.4426950408889634f;
+    constexpr int LoadsPerThr = (BN * 16) / Threads; // 4 for Local, 8 for Global
+    const int ringBase = Local ? (ctaKvStart % capacity) : 0;
+    const int ringOff = Local ? (ringBase - ctaKvStart) : 0;
+    const int maxKv = ctaKvEnd - 1;
+
+    auto kvRowOff = [&](int tok) -> size_t {
+        // The local tile spans at most the window plus the current rows.
+        int rel = tok + ringOff;
+        if (rel >= capacity)
+            rel -= capacity;
+        return (slotOffset + rel) * 128;
+    };
+
+    uint4 tmpBuf[LoadsPerThr];
+
+    // Share the MMA and online softmax between the global interior, causal
+    // tail and sliding window. The full tiles avoid masking and ring indexing.
+    auto scoreTile = [&](float (&s)[NB][4]) {
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            uint32_t kAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.kv.k[lane][swiz(lane, d)]));
+            uint32_t frag[NB];
+#pragma unroll
+            for (int j = 0; j < NB; j += 4)
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(frag[j]), "=r"(frag[j + 1]), "=r"(frag[j + 2]), "=r"(frag[j + 3])
+                             : "r"(kAddr + j * 8 * 256));
+#pragma unroll
+            for (int j = 0; j < NB; ++j)
+                attentionMma(s[j], qReg[d][0], qReg[d][1], frag[j]);
+        }
+    };
+
+    auto accumulateTile = [&](const float (&s)[NB][4], bool interior) {
+        float rMax0 = -INFINITY, rMax1 = -INFINITY;
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            rMax0 = fmaxf(rMax0, fmaxf(s[nb][0], s[nb][1]));
+            rMax1 = fmaxf(rMax1, fmaxf(s[nb][2], s[nb][3]));
+        }
+        rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 1));
+        rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 2));
+        rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 1));
+        rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 2));
+
+        float newM0 = fmaxf(m0, rMax0 * scaleLog2);
+        float newM1 = fmaxf(m1, rMax1 * scaleLog2);
+        uint32_t pFrag[Halves][4];
+        float rowL0 = 0.f, rowL1 = 0.f;
+#pragma unroll
+        for (int half = 0; half < Halves; ++half) {
+            float pA0 = fastExp2(fmaf(s[half * 2][0], scaleLog2, -newM0));
+            float pA1 = fastExp2(fmaf(s[half * 2][1], scaleLog2, -newM0));
+            float pB0 = fastExp2(fmaf(s[half * 2 + 1][0], scaleLog2, -newM0));
+            float pB1 = fastExp2(fmaf(s[half * 2 + 1][1], scaleLog2, -newM0));
+            float pA2 = fastExp2(fmaf(s[half * 2][2], scaleLog2, -newM1));
+            float pA3 = fastExp2(fmaf(s[half * 2][3], scaleLog2, -newM1));
+            float pB2 = fastExp2(fmaf(s[half * 2 + 1][2], scaleLog2, -newM1));
+            float pB3 = fastExp2(fmaf(s[half * 2 + 1][3], scaleLog2, -newM1));
+            rowL0 += (pA0 + pA1) + (pB0 + pB1);
+            rowL1 += (pA2 + pA3) + (pB2 + pB3);
+            pFrag[half][0] = packHalf2(pA0, pA1);
+            pFrag[half][1] = packHalf2(pA2, pA3);
+            pFrag[half][2] = packHalf2(pB0, pB1);
+            pFrag[half][3] = packHalf2(pB2, pB3);
+        }
+        rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 1);
+        rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 2);
+        rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 1);
+        rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 2);
+        if (!interior || __any_sync(0xffffffffu, (newM0 != m0) | (newM1 != m1))) {
+            float alpha0 = fastExp2(m0 - newM0);
+            float alpha1 = fastExp2(m1 - newM1);
+            l0 = __fmul_rn(l0, alpha0) + rowL0;
+            l1 = __fmul_rn(l1, alpha1) + rowL1;
+            m0 = newM0;
+            m1 = newM1;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                oAcc[d][0] *= alpha0;
+                oAcc[d][1] *= alpha0;
+                oAcc[d][2] *= alpha1;
+                oAcc[d][3] *= alpha1;
+            }
+        } else {
+            l0 += rowL0;
+            l1 += rowL1;
+        }
+        const int vRowBase = lane & 15, dOff = lane >> 4;
+#pragma unroll
+        for (int half = 0; half < Halves; ++half) {
+            int vRow = half * 16 + vRowBase;
+#pragma unroll
+            for (int d = 0; d < 16; d += 2) {
+                uint32_t vAddr =
+                    static_cast<uint32_t>(__cvta_generic_to_shared(&smem.kv.v[vRow][swiz(vRow, d + dOff)]));
+                uint32_t vb0, vb1, vb2, vb3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3)
+                             : "r"(vAddr));
+                attentionPV(oAcc[d], oAcc[d + 1], pFrag[half], vb0, vb1, vb2, vb3);
+            }
+        }
+    };
+
+    if constexpr (!Local) {
+        const int r0 = tid >> 4, c0 = tid & 15;
+        uint4 *stK0 = &smem.kv.k[r0][swiz(r0, c0)];
+        uint4 *stV0 = &smem.kv.v[r0][swiz(r0, c0)];
+        auto fetchTile = [&](const __nv_bfloat16 *src, int baseTok) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int tok = min(baseTok + r0 + i * 8, maxKv);
+                tmpBuf[i] = __ldg(reinterpret_cast<const uint4 *>(src + kvRowOff(tok) + c0 * 8));
+            }
+        };
+        auto storeSmem = [&](uint4 *dst0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                dst0[i * 128] = tmpBuf[i];
+        };
+
+        const int linLimit = min(rFirst.pos + 1, capacity);
+        const int fastEnd = (linLimit / BN) * BN;
+        int baseTok = 0;
+
+        if (fastEnd > 0) {
+            const uint4 *pK = reinterpret_cast<const uint4 *>(pagedK + (slotOffset + r0) * 128) + c0;
+            const uint4 *pV = reinterpret_cast<const uint4 *>(pagedV + (slotOffset + r0) * 128) + c0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                tmpBuf[i] = __ldg(pK + i * 128);
+            storeSmem(stK0);
+            __syncthreads();
+
+#pragma unroll 1
+            for (; baseTok < fastEnd; baseTok += BN) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    tmpBuf[i] = __ldg(pV + i * 128);
+                pV += BN * 16;
+                pK += BN * 16;
+
+                float s[NB][4] = {};
+                if (active)
+                    scoreTile(s);
+                storeSmem(stV0);
+                __syncthreads();
+
+                const bool nextFast = (baseTok + BN < fastEnd);
+                if (nextFast) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        tmpBuf[i] = __ldg(pK + i * 128);
+                }
+
+                if (active)
+                    accumulateTile(s, true);
+                if (nextFast) {
+                    storeSmem(stK0);
+                    __syncthreads();
+                }
+            }
+        }
+
+        if (baseTok < ctaKvEnd) {
+            fetchTile(pagedK, baseTok);
+            storeSmem(stK0);
+            __syncthreads();
+#pragma unroll 1
+            for (; baseTok < ctaKvEnd; baseTok += BN) {
+                fetchTile(pagedV, baseTok);
+                float s[NB][4] = {};
+                if (active)
+                    scoreTile(s);
+                storeSmem(stV0);
+                const bool hasNext = (baseTok + BN < ctaKvEnd);
+                __syncthreads();
+                if (hasNext)
+                    fetchTile(pagedK, baseTok + BN);
+                if (active) {
+                    if (baseTok + BN > myKvLen) {
+#pragma unroll
+                        for (int nb = 0; nb < NB; ++nb) {
+                            int tok0 = baseTok + nb * 8 + 2 * t;
+                            int tok1 = tok0 + 1;
+                            if (tok0 >= myKvLen) {
+                                s[nb][0] = -INFINITY;
+                                s[nb][2] = -INFINITY;
+                            }
+                            if (tok1 >= myKvLen) {
+                                s[nb][1] = -INFINITY;
+                                s[nb][3] = -INFINITY;
+                            }
+                        }
+                    }
+                    accumulateTile(s, false);
+                }
+                if (hasNext) {
+                    storeSmem(stK0);
+                    __syncthreads();
+                }
+            }
+        }
+    } else {
+        auto fetchTileLocal = [&](const __nv_bfloat16 *src, int baseTok) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int idx = i * Threads + tid;
+                int r = idx >> 4, c = idx & 15;
+                int tok = min(baseTok + r, maxKv);
+                tmpBuf[i] = __ldg(reinterpret_cast<const uint4 *>(src + kvRowOff(tok) + c * 8));
+            }
+        };
+        auto storeSmemLocal = [&](uint4 sm[BN][16]) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int idx = i * Threads + tid;
+                int r = idx >> 4, c = idx & 15;
+                sm[r][swiz(r, c)] = tmpBuf[i];
+            }
+        };
+
+        fetchTileLocal(pagedK, ctaKvStart);
+        storeSmemLocal(smem.kv.k);
+        __syncthreads();
+
+#pragma unroll 1
+        for (int baseTok = ctaKvStart; baseTok < ctaKvEnd; baseTok += BN) {
+            fetchTileLocal(pagedV, baseTok);
+
+            float s[NB][4] = {};
+            if (active)
+                scoreTile(s);
+            storeSmemLocal(smem.kv.v);
+            const bool hasNext = (baseTok + BN < ctaKvEnd);
+            __syncthreads();
+
+            if (hasNext)
+                fetchTileLocal(pagedK, baseTok + BN);
+
+            if (active) {
+                if ((baseTok < myKvStart) || (baseTok + BN > myKvLen)) {
+#pragma unroll
+                    for (int nb = 0; nb < NB; ++nb) {
+                        int tok0 = baseTok + nb * 8 + 2 * t;
+                        int tok1 = tok0 + 1;
+                        if (tok0 < myKvStart || tok0 >= myKvLen) {
+                            s[nb][0] = -INFINITY;
+                            s[nb][2] = -INFINITY;
+                        }
+                        if (tok1 < myKvStart || tok1 >= myKvLen) {
+                            s[nb][1] = -INFINITY;
+                            s[nb][3] = -INFINITY;
+                        }
+                    }
+                }
+                accumulateTile(s, false);
+            }
+            if (hasNext) {
+                storeSmemLocal(smem.kv.k);
+                __syncthreads();
+            }
+        }
+    }
+
+    // Transpose in the KV buffer. Local tiles have room for two warps at a
+    // time, global tiles can emit all four together.
+    constexpr int WarpsPerPass = BN / 16;
+#pragma unroll
+    for (int pass = 0; pass < Warps; pass += WarpsPerPass) {
+        __syncthreads();
+        if (warp >= pass && warp < pass + WarpsPerPass && active) {
+            int slot = warp - pass;
+            float invL0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+            float invL1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+            float *dst = smem.o[slot];
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                int col = d * 8 + 2 * t;
+                dst[g * 128 + col] = oAcc[d][0] * invL0;
+                dst[g * 128 + col + 1] = oAcc[d][1] * invL0;
+                dst[(g + 8) * 128 + col] = oAcc[d][2] * invL1;
+                dst[(g + 8) * 128 + col + 1] = oAcc[d][3] * invL1;
+            }
+        }
+        __syncthreads();
+        constexpr int HeadsPerWarp = (16 * WarpsPerPass) / Warps;
+#pragma unroll 1
+        for (int hi = 0; hi < HeadsPerWarp; ++hi) {
+            int hGlobal = warp * HeadsPerWarp + hi;
+            int slot = hGlobal >> 4, h = hGlobal & 15;
+            int tokB = bBase + pass + slot;
+            if (tokB < batch) {
+                float4 ov = *reinterpret_cast<const float4 *>(smem.o[slot] + h * 128 + lane * 4);
+                emitHead(tokB, h, ov);
+            }
+        }
+    }
+}
 #endif

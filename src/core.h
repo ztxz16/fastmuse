@@ -215,15 +215,21 @@ void createPlans(Device &);
 #ifdef FASTMUSE_SM75
 // Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
+constexpr int Q8MmaMinRows = 192;
+// Verification emits a score for every row. It must keep the original
+// target activation precision even when the packed batch is large.
+inline bool useQ8Mma(const Device &d, int m, bool prefill) {
+    return d.gg.target == GGLayout::Q8Tiles && prefill && m >= Q8MmaMinRows;
+}
 bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
-void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
+void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw, int q8GroupOffset = -1);
 void parallelAttention(Device &, int, int, bool prefill);
 void parallelFfn(Device &, Layer &, int, bool prefill);
-void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
+void parallelNorm(Device &, int, const float *, const float *, B *capture, B *peerCapture, bool prefill);
 B *peerResidualBuffer(Device &, int m);
 void *rankInput(Device &);
 void initAttentionTuring();
@@ -231,7 +237,7 @@ float *stagePeerFloats(Device &, int m, const float *src, int count);
 void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
 void copyRowsToPeer(Device &, int m);
 void runDraftFcPrefill(Device &, int m);
-void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m);
+void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m, bool quantize);
 void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
 void projectTuring(Device &, Matrix, B *, B *, int);
 B *peerNormBuffer(Device &);
