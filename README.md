@@ -6,7 +6,7 @@ FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8 和 多种 GGUF 量化 编写�
 
 ## 公共运行时
 
-构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+构建使用 [cmake/Runtime.cmake](cmake/Runtime.cmake) 指定的 FastLLM Runtime 版本。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 的锁定提交。后续构建复用同一构建目录的缓存。Hub 的 C++ 接口随 Runtime 提供，无需克隆平台仓库。
 
 本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 
@@ -34,6 +34,7 @@ D=/data/models/Muse-Glimmer-30B-DFlash2
 F=./dist/bin/fastmuse
 "$F" "$M" --chat --prompt '用一句话解释月食。' --tokens 96
 "$F" "$M" --draft "$D" --lookahead 10 --tokens 128
+"$F" "$M" --draft "$D" --lookahead auto --tokens 128 --path-stats
 "$F" "$M" --device 0 --tp 1 --tokens 32
 "$F" "$M" --cpu --threads 40 --tokens 8
 ```
@@ -110,7 +111,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 | `--threads` | 16 | 读权重的工作线程数，CPU 模式也用于 OpenMP |
 | `--device` | 0 | CUDA 可见设备序号，`--tp 1` 指第二张卡的序号 |
 | `--draft` | 关闭 | 外部 BF16 DFlash2 或 GGUF DFlash。GGUF 和 FP8-block 主模型均支持单卡、双卡草稿 |
-| `--lookahead` | 7 | 最多 15 个候选，活跃请求超过 8 路时最多 7 个 |
+| `--lookahead` | 7 | 数字 1 至 15 使用固定长度。`auto` 自动选择最多 15 个候选，`auto:N` 指定自动模式的上限。超过 8 路时最多 7 个 |
 | `--full-kv` | 关闭 | 保留全部目标 KV 作为对照，局部层注意力仍遵守模型窗口 |
 | `--no-graph` | 关闭 | 禁用整步 CUDA Graph，保留预先录制的 cuBLASLt 单算子图 |
 
@@ -134,7 +135,11 @@ SM75 对 safetensors 在预热前分块重排权重，每张矩阵只保留一�
 
 SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半词表头，并行计算注意力和主要投影。解码和验证在满足图捕获条件时跨卡回放。超过 16 行时，主模型改用分块矩阵乘，直接读取 FP8 或 INT8 权重，在计算中合并激活及跨卡写入。SM75 的 safetensors 单卡和无双向 P2P 路径仍为大矩阵乘预留展开区。
 
-目标词表完整计算。DFlash2 共享目标嵌入与输出头，只对草稿选取前 16 个候选。验证阶段从目标分布采样，直至与确定性候选不符，逐路推进已接受位置。批形状和数值路径变化可能改变贪心结果。
+目标词表完整计算。DFlash2 共享目标嵌入与输出头，只对草稿选取前 16 个候选。验证阶段从目标分布采样，直至与确定性候选不符，逐路推进已接受位置。批形状和数值路径变化可能改变贪心结果，固定随机种子也不能保证不同宽度逐 token 一致。
+
+使用 `--draft` 时可加 `--lookahead auto`，或在 C++ 中设置 `Config::adaptiveDraft = true` 并用 `lookahead` 指定上限。每轮开始前，根据已完成轮次的接受率和耗时估算吞吐。默认自动档包括 0、3、7、15 个候选，指定上限时保留比上限小的档位和上限本身。0 表示普通解码，连续 6 轮后短暂重试草稿。各并发数独立统计，贪心和采样分开计时。同一批共用宽度，剩余上下文不足时逐档缩短。
+
+满足整图条件的档位在预热时捕获，共享最大宽度的工作区和 KV。切换宽度无需重新捕获。CLI 加 `--path-stats` 可查看 `adaptive_draft` 行，其中 `replays` 包含普通解码，`candidates` 按候选数列出轮次。Runtime 的验证图计数只包含实际执行草稿的轮次。
 
 默认启用原生窗口 KVMem。13 个全局层保留整个历史，39 个局部层保留 2048 个历史位置及一块写入余量。每路目标 KV 的字节数为 `1024 × (13 × context + 39 × min(context, 2048 + M))`。M 为预填充、解码和验证所需的最大工作区行数。每路 DFlash2 草稿 KV 的字节数为 `5 × 4096 × min(context, 2048 + M)`。视觉特征另计。具体容量计算见 [layout.h](src/layout.h)。
 
@@ -158,7 +163,7 @@ export FASTLLM_HUB_FASTMUSE_DIR="$M"
 fastllm-hub serve muse-glimmer --context 8K --concurrency 2 --dry-run
 ```
 
-以下示例使用匹配的 DFlash2 草稿，最后一条命令会实际启动本地服务。
+统一 CLI 选用 DFlash2 时，省略 `--draft-tokens` 或传入 `auto` 会在 0、3、7 个候选之间动态选择，计划中的 7 是上限。显式数字保持固定长度。以下示例使用匹配的 DFlash2 草稿，最后一条命令会实际启动本地服务。
 
 ```bash
 export FASTLLM_HUB_FASTMUSE_DFLASH_DIR="$D"

@@ -1,5 +1,5 @@
 #include "layout.h"
-#include "fastllm_hub_v1.h"
+#include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include "chat.h"
 #include <algorithm>
 #include <array>
@@ -279,7 +279,7 @@ struct Server {
                     metrics.active += client->offset + std::max(0, client->generated - 1);
             fhv1::Profile profile{"fastmuse", model,    c.context,
                                   c.batch,    c.prefix, false,
-                                  false,      false,    c.draft ? "dflash2" : "off"};
+                                  false,      false,    c.draft ? "dflash2" : "off", c.media > 0};
             x.out.add(jsonHeaders);
             x.out.add(snapshot.render(profile, meter, path != "GET /metrics", metrics));
         } else if (path == "POST /v1/chat/completions") {

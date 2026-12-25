@@ -32,7 +32,7 @@ int main() try {
     int argc = 5;
     char **argv = unified;
     Args mapped;
-    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, plans, 0);
+    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, r, plans, 0);
     auto arg = [&](const string &flag) {
         auto i = std::find(mapped.storage.begin(), mapped.storage.end(), flag);
         require(i != mapped.storage.end() && i + 1 != mapped.storage.end(), "missing option " + flag);
@@ -41,6 +41,18 @@ int main() try {
     require(argv[argc] == nullptr && arg("--serve") == "18321" && arg("--model-name") == "fastmuse" &&
                 arg("--batch") == "2" && arg("--draft") == "draft" && arg("--lookahead") == "7",
             "native argument mismatch");
+    auto checkDraft = [&](Request request) {
+        auto choices = search<Muse>(request, w, gpu, host);
+        mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, request, choices, 0);
+        return choices.front().width;
+    };
+    auto automatic = r;
+    automatic.width = 0;
+    require(checkDraft(automatic) == 7 && arg("--lookahead") == "auto:7", "automatic draft cap");
+    automatic.spec = "off";
+    require(checkDraft(automatic) == 0 &&
+                std::find(mapped.storage.begin(), mapped.storage.end(), "--lookahead") == mapped.storage.end(),
+            "unexpected draft arguments");
     r.budget = 1;
     require(search<Muse>(r, w, gpu, host).empty() && gpu > 0, "missing budget shortfall");
     r.cards = 2;
