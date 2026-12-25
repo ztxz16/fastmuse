@@ -1,4 +1,5 @@
 #include "device.cuh"
+#include "q8.cuh"
 #include <type_traits>
 #include <cub/block/block_radix_sort.cuh>
 namespace fastmuse {
@@ -595,7 +596,7 @@ template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result
         out[row * K + threadIdx.x] = {ids[0], ApplyCap ? softcap(vals[0]) : vals[0]};
 }
 __global__ void selectDraft(const B *pred, const B *succ, const B *features, const Result *top16,
-                            const Row *anchors, Row *proposals, int width) {
+                            const Row *anchors, Row *proposals, int width, bool q8Codes) {
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int start = blockIdx.x * width;
     Row anchor = anchors[blockIdx.x];
@@ -617,9 +618,11 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
         int r = blockIdx.x * (width - 1) + i - 1;
         auto candidate = top16[r * Top + warp];
         float dot = 0;
+        auto code = [&](const B *base, int token, int j) {
+            return float(q8Codes ? q8Embedding<Rank>(base, token, j) : base[token * Rank + j]);
+        };
         for (int j = lane; j < Rank; j += 32)
-            dot += float(pred[previous * Rank + j]) * float(features[r * Rank + j]) *
-                   float(succ[candidate.token * Rank + j]);
+            dot += code(pred, previous, j) * float(features[r * Rank + j]) * code(succ, candidate.token, j);
         dot = sumWarp(dot);
         if (!lane)
             scores[warp] = dot + candidate.score;
@@ -951,7 +954,7 @@ void propose(Device &d, int batch, int width) {
         joinPeer(d);
         mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
         selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row,
-                                               width);
+                                               width, w.q8Codes);
         return;
     }
 #endif
@@ -965,7 +968,8 @@ void propose(Device &d, int batch, int width) {
     top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
     mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
-    selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width);
+    selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width,
+                                           w.q8Codes);
 }
 
 void warmDense(Device &d, int m, int outputs) {

@@ -69,6 +69,7 @@ struct Draft {
     B *otherFc = nullptr;
     B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
     B *features, *dynamic, *projection;
+    bool q8Codes = false;
     int capacity = 0;
     Row *anchors;
     Result *candidates, *tiles;
@@ -77,7 +78,7 @@ struct VisionLayer {
     B *norm[2], *shift[2], *weight[4], *bias[4];
 };
 struct Vision {
-    bool mergedPatch = false;
+    bool mergedPatch = false, ijPositions = false;
     VisionLayer layer[VisionDepth]{};
     B *embedding, *pos, *pre, *preBias, *post, *postBias, *fc1, *fc2, *project;
     B *hidden, *normal, *packed, *att, *mid, *features;

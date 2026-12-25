@@ -821,7 +821,7 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
             d.t.quant = reinterpret_cast<uint8_t *>(p.weight);
             d.t.scales = arena.take<float>(m);
         }
-        if (!secondary && d.draft.selector && m > TuringSmallRows) {
+        if (!secondary && d.draft.selector && d.gg.draft == GGLayout::None && m > TuringSmallRows) {
             p.output = arena.take<float>(size_t(m) * Rank);
             if (arena.ptr) {
                 GPU(cublasSetWorkspace(p.blas, d.t.blasSpace, BlasBytes));
@@ -1819,6 +1819,8 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill) {
 // have each shard write its own output columns without a gather buffer.
 void densePair(Device &d, B *x, B *w, B *other, B *y, int m, int n, int k, bool peerReady) {
     if (!other) {
+        if (d.gg.draft == GGLayout::Q8Tiles && w == d.draft.selector)
+            return draftLinear(d, x, w, y, m, n, k, n);
         if (!d.gg.parts.empty() && ggLinear(d, w, x, y, m, n, k))
             return;
         linear<false>(d, x, w, nullptr, y, m, n, k);

@@ -206,7 +206,9 @@ void encodeFrame(Device &d, int slot, int offset, int h, int w) {
     int cols = v.mergedPatch ? Patch / 2 : Patch;
     patches<<<n, 256, 0, stream>>>(v.pixels, v.mid, w, h, cols);
     gemm(v.mid, v.embedding, v.normal, W, cols);
-    addPosition<<<n, 256, 0, stream>>>(v.normal, v.pos, h, w);
+    // Legacy Glimmer samples the table in xy order. Glimmer 1.5 uses
+    // row-major ij indexing, significant for non-square patch grids.
+    addPosition<<<n, 256, 0, stream>>>(v.normal, v.pos, v.ijPositions ? w : h, v.ijPositions ? h : w);
     layerNorm<<<n, 256, 0, stream>>>(v.normal, v.hidden, v.pre, v.preBias);
     for (int i = 0; i < VisionDepth; i++) {
         const auto &l = v.layer[i];

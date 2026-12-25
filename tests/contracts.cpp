@@ -18,6 +18,10 @@ template <class F> bool rejects(F f) {
 }
 bool testMetadata() {
     using namespace fastmuse::meta;
+    if (contextLimit(1048576) != MaxContext || contextLimit(Window) != Window ||
+        !rejects([] { contextLimit(Window - 1); }) || !rejects([] { contextLimit(8192.5); }) ||
+        !rejects([] { contextLimit(4294967296.); }))
+        return false;
     auto fp8 = parse(R"({"config_groups":{"FP8_BLOCK":{"weights":{"block_structure":[128,128]},
         "input_activations":{"group_size":128}}}})");
     auto i8 = parse(R"({"format":"int-quantized","config_groups":{"group_0":{

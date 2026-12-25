@@ -1,6 +1,7 @@
 #include "layout.h"
 #include "metadata.h"
 #include <initializer_list>
+#include <limits>
 
 namespace fastmuse::meta {
 namespace {
@@ -16,6 +17,13 @@ bool matches(const Value &v, std::initializer_list<int> expected) {
                       [](int a, const Value &b) { return b.IsInt() && a == b.GetInt(); });
 }
 } // namespace
+
+// A checkpoint may support longer sequences than the engine can schedule.
+int contextLimit(double declared) {
+    if (!(declared >= Window && declared <= std::numeric_limits<int>::max()) || int(declared) != declared)
+        throw std::invalid_argument("Invalid Muse context length");
+    return std::min(int(declared), MaxContext);
+}
 
 bool isW8A8(const Value &quant) {
     auto &groups = field(quant, "config_groups");
@@ -48,14 +56,15 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
-    int context = integer(get("max_position_embeddings"));
-    if (context < Window || context > MaxContext || integer(get("hidden_size")) != H ||
-        integer(get("intermediate_size")) != F ||
+    auto &eos = get("eos_token_id");
+    bool validEos = eos.IsInt() ? eos.GetInt() == 200001 : draft && matches(eos, {200001, 200008});
+    int context = contextLimit(integer(get("max_position_embeddings")));
+    if (integer(get("hidden_size")) != H || integer(get("intermediate_size")) != F ||
         integer(get("num_hidden_layers")) != (draft ? DraftLayers : L) || integer(get("vocab_size")) != Vocab ||
         integer(get("num_attention_heads")) != Q / D ||
         integer(get("num_key_value_heads")) != (draft ? DraftKV : KV) / D || integer(get("head_dim")) != D ||
         integer(get("sliding_window")) != Window || number(get("rms_norm_eps")) != 1.e-5 ||
-        integer(get("bos_token_id")) != 200000 || integer(get("eos_token_id")) != 200001)
+        integer(get("bos_token_id")) != 200000 || !validEos)
         throw std::invalid_argument("Unsupported Muse model dimensions or context");
 
     if (draft) {

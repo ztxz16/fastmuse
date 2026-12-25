@@ -26,10 +26,9 @@ int validateGGUF(const gguf::Reader &r, bool draft) {
     std::string arch = draft ? "dflash" : "muse-glimmer";
     require(strings.at("general.architecture") == arch, "Wrong GGUF architecture");
     auto get = [&](std::string key) { return numbers.at(arch + "." + key); };
-    double n = get("context_length");
-    require(n >= Window && n <= MaxContext && int(n) == n && get("embedding_length") == H &&
-                get("block_count") == (draft ? DraftLayers : L) && get("feed_forward_length") == F &&
-                get("attention.head_count") == Q / D &&
+    int context = meta::contextLimit(get("context_length"));
+    require(get("embedding_length") == H && get("block_count") == (draft ? DraftLayers : L) &&
+                get("feed_forward_length") == F && get("attention.head_count") == Q / D &&
                 get("attention.head_count_kv") == (draft ? DraftKV : KV) / D &&
                 get("attention.key_length") == D && get("attention.value_length") == D &&
                 get("attention.sliding_window") == Window && get("rope.freq_base") == 500000 &&
@@ -43,9 +42,13 @@ int validateGGUF(const gguf::Reader &r, bool draft) {
         require(pattern[i] == (draft || localLayer(i)), "Wrong sliding window pattern");
     if (draft) {
         require(get("block_size") == 16 && numbers.at("tokenizer.ggml.mask_token_id") == Mask &&
-                    arrays.at("dflash.target_layers") == std::vector<int64_t>{2, 14, 26, 38, 50} &&
-                    !numbers.count("dflash.conv_kernel_size") && !numbers.count("dflash.selector_rank"),
+                    arrays.at("dflash.target_layers") == std::vector<int64_t>{2, 14, 26, 38, 50},
                 "Expected Muse Glimmer assistant GGUF");
+        if (numbers.count("dflash.conv_kernel_size") || numbers.count("dflash.selector_rank") ||
+            r.tensors.count("selector_hidden.weight") || r.tensors.count("blk.0.attn_conv_base"))
+            require(get("conv_kernel_size") == 2 && get("conv_group_size") == 16 &&
+                        get("selector_rank") == Rank && get("selector_top_k") == 16,
+                    "Unsupported DFlash2 convolution or selector");
     } else {
         require(get("final_logit_softcapping") == 20 && get("logit_scale") == 0.19611613513818404f,
                 "Unsupported GGUF logits");
@@ -60,13 +63,14 @@ int validateGGUF(const gguf::Reader &r, bool draft) {
                         "Unsupported GGUF Q/K norm");
             }
     }
-    return int(n);
+    return context;
 }
 void validateVisionGGUF(const gguf::Reader &r) {
     const auto &strings = r.strings;
     const auto &numbers = r.numbers;
     require(strings.at("general.architecture") == "clip" &&
-                strings.at("clip.vision.projector_type") == "muse-glimmer" &&
+                (strings.at("clip.vision.projector_type") == "muse-glimmer" ||
+                 strings.at("clip.vision.projector_type") == "muse-glimmer-1.5") &&
                 numbers.at("clip.vision.block_count") == VisionDepth &&
                 numbers.at("clip.vision.patch_size") == 14 &&
                 numbers.at("clip.vision.attention.head_count") == 16 &&
@@ -478,6 +482,24 @@ struct Import {
             b = reinterpret_cast<B *>(m.other);
         };
         auto &r = *files.assistant;
+        const bool dflash2 = r.numbers.count("dflash.conv_kernel_size");
+        if (dflash2) {
+            w.selector = reinterpret_cast<B *>(ggMatrix(r, H, {{"selector_hidden", Rank}}, false).w);
+            // The selector gathers just 16 rows per position. Retain Q8 codebooks
+            // in file order and decode those rows directly in selectDraft.
+            auto table = [&](const char *name) {
+                const auto &t = r.tensor(name, {Vocab, Rank});
+                require(t.type == gguf::Q8_0 || t.type == gguf::BF16, "Unsupported candidate codebook");
+                auto *data = arena.take<uint8_t>(t.bytes);
+                importRows(t, 0, Vocab, Rank, data, 0, 0, GGLayout::Native);
+                return reinterpret_cast<B *>(data);
+            };
+            w.pred = table("selector_predecessor.weight");
+            w.succ = table("selector_successor.weight");
+            auto type = r.tensors.at("selector_predecessor.weight").type;
+            require(type == r.tensors.at("selector_successor.weight").type, "Mixed candidate codebooks");
+            w.q8Codes = type == gguf::Q8_0;
+        }
         assign(ggMatrix(r, H * DraftLayers, {{"fc", H}}), w.fc, w.otherFc);
         w.norm = vector(r, "output_norm.weight", H);
         w.hiddenNorm = vector(r, "enc.output_norm.weight", H);
@@ -488,6 +510,16 @@ struct Import {
             l.post = vector(r, p + "ffn_norm.weight", H);
             l.qnorm = vector(r, p + "attn_q_norm.weight", D);
             l.knorm = vector(r, p + "attn_k_norm.weight", D);
+            if (dflash2) {
+                for (int j = 0; j < 2; ++j) {
+                    auto key = p + (j ? "ffn_conv_" : "attn_conv_");
+                    assign(ggMatrix(r, H, {{key + "proj", Dynamic}}), l.kernel[j], l.otherKernel[j]);
+                    const auto &base = r.tensor(key + "base", {2, 2, H});
+                    require(gguf::format(base.type).block == 1, "Expected floating convolution kernel");
+                    l.base[j] = arena.take<B>(4 * H);
+                    importRows(base, 0, 4, H, l.base[j], 0);
+                }
+            }
             auto qkv = ggMatrix(r, H, {{p + "attn_q", Q}, {p + "attn_k", DraftKV}, {p + "attn_v", DraftKV}});
             assign(qkv, l.qkv, l.otherQkv);
             if (qkv.w && gg.draft == GGLayout::Native) {
@@ -507,6 +539,7 @@ struct Import {
     void planProjector(Vision &v) {
         auto &r = *files.projector;
         constexpr int W = VisionWidth;
+        v.ijPositions = r.strings.at("clip.vision.projector_type") == "muse-glimmer-1.5";
         v.mergedPatch = !r.tensors.count("v.patch_embd.weight.1");
         v.embedding = arena.take<B>(W * (v.mergedPatch ? Patch / 2 : Patch));
         for (int i = 0; i < (v.mergedPatch ? 1 : 2); ++i) {
