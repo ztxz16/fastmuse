@@ -1072,6 +1072,27 @@ void propose(Device &d, int batch, int width) {
 void warmDense(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &w = d.draft;
+#ifdef FASTMUSE_SM75
+    if (d.nvTarget && m >= 128) {
+        auto &l = d.model.layer[0];
+        auto warmNv = [&](Device &r, const B *inBuf, const void *gu, const void *dn) {
+            nvProject(r, inBuf, gu, r.t.mid, 128, d.sent ? F : 2 * F, H, F, nullptr, true, true);
+            nvProject(r, r.t.mid, dn, r.t.proj, 128, d.sent ? H / 2 : H, F, H, nullptr, false, true);
+            nvProject(r, inBuf, gu, r.t.mid, 128, d.sent ? F : 2 * F, H, F, nullptr, true, false);
+            nvProject(r, r.t.mid, dn, r.t.proj, 128, d.sent ? H / 2 : H, F, H, nullptr, false, false);
+        };
+        if (d.sent) {
+            auto &peer = *d.peer;
+            forkPeer(d);
+            warmNv(peer, peerNormBuffer(d), l.gateup.other, l.down.other);
+            GPU(cudaSetDevice(d.device));
+            warmNv(d, t.x, l.gateup.w, l.down.w);
+            joinPeer(d);
+        } else {
+            warmNv(d, t.x, l.gateup.w, l.down.w);
+        }
+    }
+#endif
 #ifndef FASTMUSE_SM75
     // Capture the activation bindings for native GGUF once per row count.
     // All layers share the tile buffer and read their own compressed blocks.

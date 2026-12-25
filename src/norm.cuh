@@ -191,14 +191,94 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     MusePair *normalized, float postEps, float nextEps, MusePair *peer = nullptr, MusePair *capture = nullptr,
     int captureStride = 0, MusePair *peerCapture = nullptr, int m = 0) {
     constexpr int pairs = 6656 / 2;
-    int offset = blockIdx.x * pairs;
+    const int tid = threadIdx.x;
+    const int offset = blockIdx.x * pairs;
     __shared__ float partial[2][32];
+#ifdef FASTMUSE_SM75
+    if constexpr (!PackHalf) {
+        const bool has3 = tid < (pairs - 3072);
+        float2 vf[4], hf[4], pw[4], nw[4];
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            int i = tid + j * 1024;
+            vf[j] = bf162ToFloat2Fast(__ldg(projected + offset + i));
+            hf[j] = bf162ToFloat2Fast(hidden[offset + i]);
+            pw[j] = __ldg(postWeight + i);
+            sum += vf[j].x * vf[j].x + vf[j].y * vf[j].y;
+        }
+        if (has3) {
+            int i = tid + 3072;
+            vf[3] = bf162ToFloat2Fast(__ldg(projected + offset + i));
+            hf[3] = bf162ToFloat2Fast(hidden[offset + i]);
+            pw[3] = __ldg(postWeight + i);
+            sum += vf[3].x * vf[3].x + vf[3].y * vf[3].y;
+        }
+        float scale = MuseRmsScale(sum, postEps, partial[0]);
+        sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            int i = tid + j * 1024;
+            MusePair post = floats2Bf162RnFast(vf[j].x * scale * pw[j].x, vf[j].y * scale * pw[j].y);
+            float2 b = bf162ToFloat2Fast(post);
+            MusePair res = floats2Bf162RnFast(hf[j].x + b.x, hf[j].y + b.y);
+            hidden[offset + i] = res;
+            if constexpr (Capture) {
+                capture[blockIdx.x * captureStride + i] = res;
+                if (peerCapture)
+                    peerCapture[blockIdx.x * captureStride + i] = res;
+            }
+            vf[j] = bf162ToFloat2Fast(res);
+            sum += vf[j].x * vf[j].x + vf[j].y * vf[j].y;
+            if (nextWeight)
+                nw[j] = __ldg(nextWeight + i);
+        }
+        if (has3) {
+            int i = tid + 3072;
+            MusePair post = floats2Bf162RnFast(vf[3].x * scale * pw[3].x, vf[3].y * scale * pw[3].y);
+            float2 b = bf162ToFloat2Fast(post);
+            MusePair res = floats2Bf162RnFast(hf[3].x + b.x, hf[3].y + b.y);
+            hidden[offset + i] = res;
+            if constexpr (Capture) {
+                capture[blockIdx.x * captureStride + i] = res;
+                if (peerCapture)
+                    peerCapture[blockIdx.x * captureStride + i] = res;
+            }
+            vf[3] = bf162ToFloat2Fast(res);
+            sum += vf[3].x * vf[3].x + vf[3].y * vf[3].y;
+            if (nextWeight)
+                nw[3] = __ldg(nextWeight + i);
+        }
+        if (!nextWeight)
+            return;
+        scale = MuseRmsScale(sum, nextEps, partial[1]);
+        auto emit = [&](int i, float2 v, float2 w) {
+            MusePair y = floats2Bf162RnFast(v.x * scale * w.x, v.y * scale * w.y);
+            if constexpr (Half) {
+                __half2 h2 = __float22half2_rn(bf162ToFloat2Fast(y));
+                reinterpret_cast<__half2 *>(normalized)[offset + i] = h2;
+                if constexpr (Broadcast)
+                    reinterpret_cast<__half2 *>(peer)[offset + i] = h2;
+            } else {
+                normalized[offset + i] = y;
+                if constexpr (Broadcast)
+                    peer[offset + i] = y;
+            }
+        };
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            emit(tid + j * 1024, vf[j], nw[j]);
+        if (has3)
+            emit(tid + 3072, vf[3], nw[3]);
+        return;
+    }
+#endif
     MusePair values[4], hid[4];
     float2 pw[4], nw[4];
     float sum = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int i = threadIdx.x + j * 1024;
+        int i = tid + j * 1024;
         if (i < pairs) {
             values[j] = __ldg(projected + offset + i);
             hid[j] = hidden[offset + i];
@@ -211,7 +291,7 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     sum = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int i = threadIdx.x + j * 1024;
+        int i = tid + j * 1024;
         if (i < pairs) {
             float2 v = __bfloat1622float2(values[j]);
             MusePair post = __floats2bfloat162_rn(v.x * scale * pw[j].x, v.y * scale * pw[j].y);
@@ -234,13 +314,13 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     scale = MuseRmsScale(sum, nextEps, partial[1]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int i = threadIdx.x + j * 1024;
+        int i = tid + j * 1024;
         if (i < pairs) {
             float2 v = __bfloat1622float2(values[j]);
             MusePair y = __floats2bfloat162_rn(v.x * scale * nw[j].x, v.y * scale * nw[j].y);
 #ifdef FASTMUSE_SM75
             if constexpr (PackHalf) {
-                __half2 h2 = __float22half2_rn(__bfloat1622float2(y));
+                __half2 h2 = __float22half2_rn(bf162ToFloat2Fast(y));
                 size_t dstIdx = (size_t(i >> 4) * m + blockIdx.x) * 16 + (i & 15);
                 reinterpret_cast<__half2 *>(normalized)[dstIdx] = h2;
                 if constexpr (Broadcast)
@@ -248,12 +328,16 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
                 continue;
             }
 #endif
-            if constexpr (Half)
-                reinterpret_cast<__half2 *>(normalized)[offset + i] = __float22half2_rn(__bfloat1622float2(y));
-            else
+            if constexpr (Half) {
+                __half2 h2 = __float22half2_rn(__bfloat1622float2(y));
+                reinterpret_cast<__half2 *>(normalized)[offset + i] = h2;
+                if constexpr (Broadcast)
+                    reinterpret_cast<__half2 *>(peer)[offset + i] = h2;
+            } else {
                 normalized[offset + i] = y;
-            if constexpr (Broadcast)
-                peer[offset + i] = y;
+                if constexpr (Broadcast)
+                    peer[offset + i] = y;
+            }
         }
     }
 }

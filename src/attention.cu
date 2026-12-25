@@ -32,7 +32,7 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     // cached operand used to be converted on every access, for every Q.
     auto operand = [](Pair pair) {
 #ifdef FASTMUSE_SM75
-        auto value = __float22half2_rn(__bfloat1622float2(pair));
+        auto value = __float22half2_rn(bf162ToFloat2Fast(pair));
         return *reinterpret_cast<Pair *>(&value);
 #else
         return pair;
@@ -44,7 +44,11 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         dst[32] = operand(read(32));
         return;
     }
+#ifdef FASTMUSE_SM75
+    float2 a = bf162ToFloat2Fast(read(0)), b = bf162ToFloat2Fast(read(32));
+#else
     float2 a = __bfloat1622float2(read(0)), b = __bfloat1622float2(read(32));
+#endif
     float l = a.x * a.x + a.y * a.y, h = b.x * b.x + b.y * b.y;
     for (int d = 16; d; d >>= 1) {
         l += __shfl_down_sync(0xffffffff, l, d);
@@ -52,6 +56,30 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     }
     float scale = rsqrtf(__shfl_sync(0xffffffff, l + h, 0) / 128.f + 1.e-5f);
     float w = head < 16 * Heads ? 3.87f : 1.f;
+#ifdef FASTMUSE_SM75
+    Pair left = floats2Bf162RnFast(a.x * scale * w, a.y * scale * w);
+    Pair right = floats2Bf162RnFast(b.x * scale * w, b.y * scale * w);
+    if (rotary) {
+        float2 lf = bf162ToFloat2Fast(left), rf = bf162ToFloat2Fast(right);
+        auto rotateF = [&](float &lo, float &hi, int d) {
+            float angle = float(row.pos) / powf(500000.f, float(d) / 64);
+            float c = cosf(angle), s = sinf(angle), x = lo, y = hi;
+            lo = roundBf16Fast(x * c - y * s);
+            hi = roundBf16Fast(__fmaf_rn(x, s, __fmul_rn(y, c)));
+        };
+        rotateF(lf.x, rf.x, 2 * lane);
+        rotateF(lf.y, rf.y, 2 * lane + 1);
+        Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
+        __half2 h0 = __floats2half2_rn(lf.x, lf.y);
+        __half2 h1 = __floats2half2_rn(rf.x, rf.y);
+        dst[0] = *reinterpret_cast<Pair *>(&h0);
+        dst[32] = *reinterpret_cast<Pair *>(&h1);
+        return;
+    }
+    Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
+    dst[0] = operand(left);
+    dst[32] = operand(right);
+#else
     Pair left = __floats2bfloat162_rn(a.x * scale * w, a.y * scale * w);
     Pair right = __floats2bfloat162_rn(b.x * scale * w, b.y * scale * w);
     if (rotary) {
@@ -67,6 +95,7 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
     dst[0] = operand(left);
     dst[32] = operand(right);
+#endif
 }
 template <int Heads>
 static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror = nullptr,
@@ -111,12 +140,42 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             return;
         }
     }
-    if (splitShard && m > 1)
-        groupedAttention<false, Heads == 1, true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
-            a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
-            Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
-            mirror);
+    auto runGrouped = [&](auto halfOut) {
+        constexpr bool HalfOut = decltype(halfOut)::value;
+        if (splitShard && m > 1)
+            groupedAttention<false, Heads == 1, true, HalfOut><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+                a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+                Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
+                mirror);
+        else
+            groupedAttention<false, Heads == 1, false, HalfOut><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+                a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+                Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
+                mirror);
+        if (splits == 1)
+            return;
+        const int Threads = (m <= 2 || (Heads == 1 && m <= 8)) ? 32 : (Heads == 1 && m <= 16) ? 64 : 128;
+        int blocks = Heads * m * 16 * 32 / Threads;
+        if (splits == 32)
+            mergeAttention<32, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+        else if (splits == 16)
+            mergeAttention<16, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+        else if (splits == 8)
+            mergeAttention<8, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+        else if (splits == 4)
+            mergeAttention<4, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+        else
+            mergeAttention<2, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+    };
+    if (d.nvTarget)
+        runGrouped(std::true_type{});
     else
+        runGrouped(std::false_type{});
 #else
     if (splits > 1)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
@@ -125,26 +184,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, a.partial, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
     else
-#endif
-    groupedAttention<false, Heads == 1><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
-        a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
-        Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
-        mirror);
-#ifdef FASTMUSE_SM75
-    if (splits == 1)
-        return;
-    const int Threads = (m <= 2) ? 32 : 128;
-    int blocks = Heads * m * 16 * 32 / Threads;
-    if (splits == 32)
-        mergeAttention<32, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
-    else if (splits == 16)
-        mergeAttention<16, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
-    else if (splits == 8)
-        mergeAttention<8, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
-    else if (splits == 4)
-        mergeAttention<4, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
-    else
-        mergeAttention<2, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+        groupedAttention<false, Heads == 1><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+            a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+            Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
+            mirror);
 #endif
 }
 void attend(Device &d, Layer &l, int m, bool local) {
@@ -159,8 +202,12 @@ void initAttentionTuring() {
     cfg((const void *)groupedAttentionPrefill2<false>);
     cfg((const void *)prefillQ8<true>);
     cfg((const void *)prefillQ8<false>);
-    cfg((const void *)groupedAttention<false, true, false>);
-    cfg((const void *)groupedAttention<false, true, true>);
+    cfg((const void *)groupedAttention<false, true, false, false>);
+    cfg((const void *)groupedAttention<false, true, true, false>);
+    cfg((const void *)groupedAttention<false, true, false, true>);
+    cfg((const void *)groupedAttention<false, true, true, true>);
+    cfg((const void *)groupedAttention<false, false, false, false>);
+    cfg((const void *)groupedAttention<false, false, false, true>);
 }
 void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw,
                  int q8GroupOffset) {

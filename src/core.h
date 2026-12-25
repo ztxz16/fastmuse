@@ -244,7 +244,7 @@ void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw, int q8GroupOffset = -1);
 void parallelAttention(Device &, int, int, bool prefill);
-void parallelFfn(Device &, Layer &, int, bool prefill);
+void parallelFfn(Device &, Layer &, int, bool prefill, const float *nextPre);
 void parallelNorm(Device &, int, const float *, const float *, B *capture, B *peerCapture, bool prefill);
 B *peerResidualBuffer(Device &, int m);
 void *rankInput(Device &);
@@ -263,7 +263,7 @@ void forkPeer(Device &);
 void joinPeer(Device &);
 void barrierPeer(Device &);
 void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool packedX = false);
-void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
+void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride, bool halfInput = false);
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m, int outOffset, bool packedX,
                  bool outPackHalf);
 void gatherScoresTuring(Device &, int rows);
