@@ -1,4 +1,5 @@
 #include "layout.h"
+#include "draft_width.h"
 #include "gguf.h"
 #include "metadata.h"
 #include <cstdio>
@@ -137,6 +138,54 @@ bool testGGUF() {
     shard(1, 99);
     return bad();
 }
+bool testDraftWidths() {
+    for (int cap = 1; cap <= 16; ++cap) {
+        DraftWidths fixed(cap, false), automatic(cap, true);
+        if (fixed.count != 1 + (cap > 1) || automatic.count > DraftWidths::capacity ||
+            automatic.rows[automatic.count - 1] != cap)
+            return false;
+        for (int remaining = 1; remaining <= 16; ++remaining) {
+            if (fixed.rows[fixed.fitting(remaining)] != (remaining >= cap ? cap : 1))
+                return false;
+            int expected = remaining >= cap ? cap : remaining >= 8 ? 8 : remaining >= 4 ? 4 : 1;
+            if (automatic.rows[automatic.fitting(remaining)] != expected)
+                return false;
+        }
+    }
+    DraftWidths w(16, true);
+    DraftHistory history;
+    const DraftWidths::Timings ms{10, 13, 14, 15};
+    auto choose = [&] { return history.choose(w, 3, ms); };
+    auto simulate = [&](bool accept) {
+        int i = choose();
+        Step result{};
+        result.count = accept ? w.rows[i] : 1;
+        history.observe(i, w.rows[i], &result, 1, ms[i]);
+    };
+    if (choose() != 2)
+        return false;
+    simulate(true);
+    if (choose() != 3 || history.positions[7].trials != 0 || history.choose(w, 1, ms) > 1)
+        return false;
+    // Warm estimates must yield to the measured cost of the full block.
+    Step full{};
+    full.count = 16;
+    history.observe(3, 16, &full, 1, 80);
+    if (choose() != 2)
+        return false;
+    history = DraftHistory{};
+    for (int i = 0; i < 12 && choose(); ++i)
+        simulate(false);
+    if (choose() || history.positions[1].trials)
+        return false;
+    for (int i = 0; i < DraftHistory::probeInterval; ++i)
+        simulate(false);
+    if (choose() != 1)
+        return false;
+    for (int i = 0; i < 16 && choose() != 3; ++i)
+        simulate(true);
+    return choose() == 3;
+}
 bool testLayout() {
     for (int context : {2, 17, 2048, 2049, 8192, MaxContext}) {
         for (int batch = 1; batch <= MaxBatch; batch++) {
@@ -177,6 +226,10 @@ int main() {
     }
     if (!testLayout()) {
         std::fprintf(stderr, "Workspace or prefix checks failed\n");
+        return 1;
+    }
+    if (!testDraftWidths()) {
+        std::fprintf(stderr, "Adaptive draft checks failed\n");
         return 1;
     }
     return 0;

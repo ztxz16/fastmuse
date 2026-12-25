@@ -20,7 +20,7 @@ struct Muse : LaunchDefaults {
         "  --profile auto|chat|agent|api|long --context 8K --concurrency 2 --devices 0\n"
         "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16\n"
         "  --precision auto|fp8 --prefix-cache auto|on|off --chunk N --threads N\n"
-        "  --speculative auto|off|dflash2 --draft-tokens 1..7\n"
+        "  --speculative auto|off|dflash2 --draft-tokens auto|1..7\n"
         "Omit options for automatic planning. DFlash2 uses FASTLLM_HUB_FASTMUSE_DFLASH_DIR.\n";
     static Weights inspect(const Path &dir) {
         Weights w;
@@ -72,7 +72,7 @@ struct Muse : LaunchDefaults {
             p.draft = w.draft +
                       mib(Size(DraftLayers) * (Size(p.batch) * layout.draftKv * 4 * DraftKV + Size(m) * 2 * H));
             p.arg("--draft", w.draftDir);
-            p.arg("--lookahead", p.width);
+            p.arg("--lookahead", (r.width ? "" : "auto:") + std::to_string(p.width));
         }
     }
 };

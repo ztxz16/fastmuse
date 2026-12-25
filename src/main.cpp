@@ -24,7 +24,7 @@ int number(std::string_view text, int lo, int hi) {
 }
 void usage() {
     puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
-         "    [--draft MODEL] [--lookahead 1..15] [--context N] [--threads N]\n"
+         "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
          "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
          "[--serve PORT] [--model-name ID]\n"
@@ -79,9 +79,15 @@ int main(int argc, char **argv) try {
             c.mmproj = next();
         else if (flag == "--draft")
             c.draft = next();
-        else if (flag == "--lookahead")
-            c.lookahead = number(next(), 1, 15);
-        else if (flag == "--device")
+        else if (flag == "--lookahead") {
+            std::string_view value = next();
+            constexpr std::string_view prefix = "auto:";
+            c.adaptiveDraft = value == "auto" || value.starts_with(prefix);
+            if (value == "auto")
+                c.lookahead = MaxLookahead;
+            else
+                c.lookahead = number(c.adaptiveDraft ? value.substr(prefix.size()) : value, 1, MaxLookahead);
+        } else if (flag == "--device")
             c.device = number(next(), 0, 63);
         else if (flag == "--batch")
             c.batch = number(next(), 1, MaxBatch);
@@ -183,9 +189,14 @@ int main(int argc, char **argv) try {
         }
         b += n;
     }
+    int candidates[MaxLookahead + 1]{}, replays = 0;
     auto first = Clock::now();
     while (live) {
         int width = engine.step(anchors, live, generated.data());
+        if (pathStats && c.adaptiveDraft) {
+            candidates[width - 1]++;
+            replays += engine.lastGraphReplay();
+        }
         int next = 0;
         rounds++;
         for (int i = 0; i < live; i++) {
@@ -219,6 +230,13 @@ int main(int argc, char **argv) try {
         }
     }
     puts("");
+    if (pathStats && c.adaptiveDraft) {
+        fprintf(stderr, "adaptive_draft replays=%d/%d candidates", replays, rounds);
+        for (int i = 0; i <= MaxLookahead; ++i)
+            if (candidates[i])
+                fprintf(stderr, " %d=%d", i, candidates[i]);
+        fputc('\n', stderr);
+    }
     fprintf(stderr, "batch=%d tokens=%d rounds=%d accepted=%d/%d ttft_ms=%.2f decode_tps=%.2f e2e_tps=%.2f\n",
             c.batch, total, rounds, accepted, proposed,
             std::chrono::duration<double, std::milli>(first - begin).count(),

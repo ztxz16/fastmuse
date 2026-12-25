@@ -4,7 +4,7 @@
 #include <memory>
 #include <string_view>
 namespace fastmuse {
-constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 131072;
+constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 131072, MaxLookahead = 15;
 struct Config {
     const char *model = nullptr;
     const char *draft = nullptr;
@@ -13,6 +13,7 @@ struct Config {
     int peer = -1, media = 0;
     bool window = true, graphs = true, cpu = false, prefix = false;
     const char *mmproj = nullptr;
+    bool adaptiveDraft = false; // Treat lookahead as a cap. Requires a draft.
 };
 struct Row {
     int id, slot, pos, feature = -1;
@@ -23,7 +24,7 @@ struct Sampling {
     uint64_t state = 12345;
 };
 struct Step {
-    int ids[16]{};
+    int ids[MaxLookahead + 1]{};
     int count = 0;
 };
 struct Result {
@@ -46,6 +47,7 @@ class Engine {
                           Sampling **sampling = nullptr);
     // One previously emitted token (anchor) per slot. The caller advances
     // each cursor by its own Step::count and may independently stop any slot.
+    // Returns the chosen width including the anchor (1 for ordinary decode).
     int step(const Row *anchors, int batch, Step *out, Sampling **sampling = nullptr);
     // Two interleaved RGB24 frames resized to a multiple of 28. The
     // projected features remain in this slot until its prompt is consumed.

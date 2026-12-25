@@ -26,7 +26,7 @@ constexpr int bucket(int rows) {
 // that survives a batched append. Depth excludes the anchor. Zero disables drafting.
 struct Layout {
     int context, depth, outputs, rows, localKv, draftKv;
-    int width(int active) const { return std::min({depth + 1, active <= 8 ? 16 : 8, context}); }
+    int width(int active) const { return std::min({depth + 1, active <= 8 ? MaxLookahead + 1 : 8, context}); }
     Layout(int batch, int limit, int chunk, int lookahead, bool window = true)
         : context(limit), depth(lookahead) {
         // A shrinking batch can verify more rows after it drops to eight slots.
