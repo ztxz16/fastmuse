@@ -94,6 +94,8 @@ struct Job {
     int outCols = 0;
 };
 struct Import {
+    // Tensor entries retain File pointers until transfer finishes.
+    std::map<std::string, File> shards;
     std::map<std::string, Tensor> entries;
     std::vector<Job> jobs;
     Allocation &arena;
@@ -128,6 +130,27 @@ struct Import {
                 t.shape.push_back(meta::integer(dim));
             require(entries.emplace(std::string(name), std::move(t)).second, "Duplicate tensor");
         }
+    }
+    void openTarget(const std::filesystem::path &dir) {
+        const auto manifest = dir / "model.safetensors.index.json";
+        if (!std::filesystem::exists(manifest)) {
+            // Original two-shard checkpoints can be installed without an index.
+            for (const char *name : {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"})
+                open(shards[name], (dir / name).string());
+            return;
+        }
+        const auto index = meta::shardIndex(meta::load(manifest));
+        for (const auto &[tensor, name] : index) {
+            auto [file, added] = shards.try_emplace(name);
+            if (added) {
+                require(shards.size() <= 4096, "Too many safetensors shards");
+                open(file->second, (dir / name).string());
+            }
+            const auto it = entries.find(tensor);
+            if (it == entries.end() || it->second.file != &file->second)
+                throw std::invalid_argument("Tensor does not match safetensors index: " + tensor);
+        }
+        require(entries.size() == index.size(), "Incomplete safetensors index");
     }
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
              bool expand = false, bool bias = false, void *other = nullptr, size_t split = 0,
@@ -656,14 +679,12 @@ GGFiles::GGFiles(const Config &c) {
 }
 void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, Allocation &other) {
     Import loader(arena, other, d, files);
-    File a, b, draft;
+    File draft;
 #ifdef FASTMUSE_SM75
     loader.w8a8 = d.w8a8;
 #endif
-    if (!files.target) {
-        loader.open(a, std::string(c.model) + "/model-00001-of-00002.safetensors");
-        loader.open(b, std::string(c.model) + "/model-00002-of-00002.safetensors");
-    }
+    if (!files.target)
+        loader.openTarget(c.model);
     if (c.draft && !files.assistant) {
         require(meta::validateConfig(c.draft, true, nullptr, &d.draft.logits) >= c.context,
                 "Context exceeds draft limit");

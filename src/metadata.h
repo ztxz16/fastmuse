@@ -3,6 +3,7 @@
 #include <rapidjson/document.h>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -78,6 +79,7 @@ inline Span tensorSpan(const Value &v, size_t available) {
     return {a[0].GetUint64(), a[1].GetUint64() - a[0].GetUint64()};
 }
 
+std::map<std::string, std::string> shardIndex(const Value &manifest);
 bool isW8A8(const Value &quant);
 DraftLogits draftLogits(const Value &config);
 

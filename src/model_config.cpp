@@ -18,6 +18,23 @@ bool matches(const Value &v, std::initializer_list<int> expected) {
 }
 } // namespace
 
+std::map<std::string, std::string> shardIndex(const Value &manifest) {
+    const auto &weights = field(manifest, "weight_map");
+    if (!weights.IsObject() || weights.ObjectEmpty())
+        throw std::invalid_argument("Invalid safetensors weight map");
+    std::map<std::string, std::string> index;
+    for (const auto &entry : weights.GetObject()) {
+        const auto name = text(entry.name), file = text(entry.value);
+        constexpr std::string_view suffix = ".safetensors";
+        if (file.size() <= suffix.size() || !file.ends_with(suffix) ||
+            file.find_first_of("/\\:") != file.npos || file.find('\0') != file.npos)
+            throw std::invalid_argument("Invalid safetensors shard filename");
+        if (name.empty() || name.find('\0') != name.npos || !index.emplace(name, file).second)
+            throw std::invalid_argument("Invalid or duplicate tensor in safetensors index");
+    }
+    return index;
+}
+
 bool isW8A8(const Value &quant) {
     auto &groups = field(quant, "config_groups");
     if (groups.IsObject() && groups.MemberCount() == 1 && !groups.HasMember("FP8_BLOCK") &&
@@ -69,13 +86,19 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8, Dra
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
     int context = integer(get("max_position_embeddings"));
+    // Glimmer 1.5 advertises 1M positions. Keep the existing runtime and KV limits.
+    if (context == 1048576)
+        context = MaxContext;
+    const auto &eos = get("eos_token_id");
+    const bool validEos = (eos.IsInt() && eos.GetInt() == 200001) ||
+                          (draft && eos.IsArray() && matches(eos, {200001, 200008}));
     if (context < Window || context > MaxContext || integer(get("hidden_size")) != H ||
         integer(get("intermediate_size")) != F ||
         integer(get("num_hidden_layers")) != (draft ? DraftLayers : L) || integer(get("vocab_size")) != Vocab ||
         integer(get("num_attention_heads")) != Q / D ||
         integer(get("num_key_value_heads")) != (draft ? DraftKV : KV) / D || integer(get("head_dim")) != D ||
         integer(get("sliding_window")) != Window || number(get("rms_norm_eps")) != 1.e-5 ||
-        integer(get("bos_token_id")) != 200000 || integer(get("eos_token_id")) != 200001)
+        integer(get("bos_token_id")) != 200000 || !validEos)
         throw std::invalid_argument("Unsupported Muse model dimensions or context");
 
     if (draft) {

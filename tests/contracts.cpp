@@ -38,6 +38,49 @@ bool testDraftLogits() {
     return true;
 }
 
+bool testDraftConfig() {
+    using namespace fastmuse::meta;
+    char path[] = "/tmp/fastmuse-draft-XXXXXX";
+    if (!mkdtemp(path))
+        return false;
+    const auto file = std::filesystem::path(path) / "config.json";
+    auto write = [&](int context, const char *eos) {
+        std::ofstream(file) << R"({"max_position_embeddings":)" << context << R"(,"eos_token_id":)" << eos
+                            << R"(,"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":5,
+            "vocab_size":202048,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+            "sliding_window":2048,"rms_norm_eps":1e-5,"bos_token_id":200000,"num_target_layers":52,
+            "is_causal":false,"rope_parameters":{"rope_theta":500000},"dflash_config":{
+            "mask_token_id":201818,"block_size":16,"conv_group_size":16,"conv_kernel_size":2,
+            "selector_rank":256,"selector_top_k":16,"target_layer_ids":[1,13,25,37,49]}})";
+    };
+    DraftLogits logits{2.f, 20.f};
+    write(1048576, "[200001,200008]");
+    bool valid = validateConfig(path, true, nullptr, &logits) == MaxContext && logits(3.f) == 3.f;
+    write(8192, "200001");
+    valid = valid && validateConfig(path, true) == 8192;
+    write(1048576, "[200001,42]");
+    valid = valid && rejects([&] { validateConfig(path, true); });
+    std::filesystem::remove(file);
+    std::filesystem::remove(path);
+    return valid;
+}
+
+bool testShardIndex() {
+    using namespace fastmuse::meta;
+    auto index = shardIndex(parse(R"({"weight_map":{
+        "x":"a.safetensors","y":"b.safetensors","z":"a.safetensors"}})"));
+    if (index.size() != 3 || index.at("y") != "b.safetensors" || index.at("x") != index.at("z"))
+        return false;
+    for (auto s : {R"({})", R"({"weight_map":{}})", R"({"weight_map":[]})", R"({"weight_map":{"a":1}})",
+                   R"({"weight_map":{"a":"x.safetensors","a":"y.safetensors"}})",
+                   R"({"weight_map":{"a":"../a.safetensors"}})", R"({"weight_map":{"a":"..\\a.safetensors"}})",
+                   R"({"weight_map":{"a":"C:a.safetensors"}})", R"({"weight_map":{"a":"a\u0000.safetensors"}})",
+                   R"({"weight_map":{"a":"a.bin"}})", R"({"weight_map":{"a":".safetensors"}})"})
+        if (!rejects([&] { shardIndex(parse(s)); }))
+            return false;
+    return true;
+}
+
 bool testMetadata() {
     using namespace fastmuse::meta;
     auto fp8 = parse(R"({"config_groups":{"FP8_BLOCK":{"weights":{"block_structure":[128,128]},
@@ -240,6 +283,14 @@ bool testLayout() {
 int main() {
     if (!testDraftLogits()) {
         std::fprintf(stderr, "DFlash2 logit checks failed\n");
+        return 1;
+    }
+    if (!testDraftConfig()) {
+        std::fprintf(stderr, "Draft configuration checks failed\n");
+        return 1;
+    }
+    if (!testShardIndex()) {
+        std::fprintf(stderr, "Safetensors index checks failed\n");
         return 1;
     }
     if (!testMetadata()) {

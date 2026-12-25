@@ -26,7 +26,9 @@ cmake --build build -j16
 cmake --install build --prefix "$PWD/dist"
 ```
 
-使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留原始两个 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
+使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留全部 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
+
+Muse Glimmer 1.5 可使用 `nullskymc/Muse-Glimmer-1.5-30B-FP8` 的 12 个分片及对应的 `model.safetensors.index.json`，搭配 `meta-models/Muse-Glimmer-1.5-30B-assistant`。将下方的 M 和 D 换成相应的本地目录即可。引擎仍限制每路最多 131072 个位置。
 
 ```bash
 M=/data/models/Muse-Glimmer-30B-FP8-block
