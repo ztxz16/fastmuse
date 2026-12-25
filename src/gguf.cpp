@@ -237,6 +237,10 @@ void Reader::read(const fs::path &path, bool vocabulary, int part) {
             elements *= d;
             shape[j] = int(d);
         }
+        // Some writers pad GGML tensors to four dimensions. Only remove
+        // outer singleton axes, preserving the innermost quantization width.
+        while (shape.size() > 1 && shape.front() == 1)
+            shape.erase(shape.begin());
         auto type = Type(c.get<uint32_t>());
         size_t stride = rowBytes(type, shape.back());
         if (!stride)

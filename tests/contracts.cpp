@@ -89,9 +89,13 @@ bool testGGUF() {
         put(2u);
         put(uint16_t(part));
         text(part ? "b" : "a");
-        put(2u);
+        put(part ? 4u : 2u);
         put(width);
         put(uint64_t(16));
+        if (part) {
+            put(uint64_t(1));
+            put(uint64_t(1));
+        }
         put(type);
         put(offset);
         while (out && out.tellp() % 32)
