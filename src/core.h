@@ -1,5 +1,6 @@
 #pragma once
 #include "layout.h"
+#include "draft_logits.h"
 #include "gguf.h"
 #include <cuda_runtime_api.h>
 #include <cuda_bf16.h>
@@ -69,6 +70,7 @@ struct Draft {
     B *otherFc = nullptr;
     B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
     B *features, *dynamic, *projection;
+    DraftLogits logits;
     int capacity = 0;
     Row *anchors;
     Result *candidates, *tiles;

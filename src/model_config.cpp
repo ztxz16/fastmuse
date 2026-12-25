@@ -1,6 +1,7 @@
 #include "layout.h"
 #include "metadata.h"
 #include <initializer_list>
+#include <limits>
 
 namespace fastmuse::meta {
 namespace {
@@ -42,9 +43,28 @@ bool isW8A8(const Value &quant) {
     return false;
 }
 
+DraftLogits draftLogits(const Value &config) {
+    const auto &params = field(config, "dflash_config");
+    if (!params.IsObject())
+        throw std::invalid_argument("Invalid dflash_config");
+    auto setting = [&](const char *key, float fallback) {
+        const auto &obj = params.HasMember(key) ? params : config;
+        if (!obj.HasMember(key) || obj[key].IsNull())
+            return fallback;
+        const double value = number(obj[key]);
+        if (value < 0 || value > std::numeric_limits<float>::max() || (value > 0 && float(value) == 0))
+            throw std::invalid_argument("Invalid DFlash2 logit parameter");
+        return float(value);
+    };
+    DraftLogits logits{setting("output_multiplier", 1.f), setting("final_logit_softcapping", 0.f)};
+    if (logits.scale == 0.f)
+        throw std::invalid_argument("Invalid DFlash2 logit transform");
+    return logits;
+}
+
 // Tensor shapes alone cannot distinguish different attention patterns,
 // rotary conventions or draft feature layers with the same hidden size.
-int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
+int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8, DraftLogits *logits) {
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
@@ -67,6 +87,9 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
             number(field(c, "selector_rank")) != Rank || number(field(c, "selector_top_k")) != 16 ||
             !matches(field(c, "target_layer_ids"), {1, 13, 25, 37, 49}))
             throw std::invalid_argument("Unsupported Muse DFlash2 configuration");
+        const auto scores = draftLogits(cfg);
+        if (logits)
+            *logits = scores;
         return context;
     }
     bool integerWeights = isW8A8(field(root, "quantization_config"));

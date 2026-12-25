@@ -328,7 +328,8 @@ __global__ void top(const B *scores, Result *tmp) {
         tmp[(row * Tiles + blockIdx.x) * Top + threadIdx.x] = {ids[0], vals[0]};
 }
 #endif
-template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result *tmp, Result *out) {
+template <int Count, int K, bool DraftScores>
+__global__ void mergeTop(const Result *tmp, Result *out, DraftLogits logits = {}) {
     constexpr int Items = 8;
     static_assert(Count * K <= Items * 256);
     using Sort = cub::BlockRadixSort<float, 256, Items, int>;
@@ -345,7 +346,7 @@ template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result
     }
     Sort(storage).SortDescendingBlockedToStriped(vals, ids);
     if (threadIdx.x < K)
-        out[row * K + threadIdx.x] = {ids[0], ApplyCap ? softcap(vals[0]) : vals[0]};
+        out[row * K + threadIdx.x] = {ids[0], DraftScores ? logits(vals[0]) : vals[0]};
 }
 __global__ void selectDraft(const B *pred, const B *succ, const B *features, const Result *top16,
                             const Row *anchors, Row *proposals, int width) {
@@ -675,7 +676,7 @@ void propose(Device &d, int batch, int width) {
         rankTile<Top, Tile, false><<<dim3(HalfTiles, n), 256, 0, stream>>>(
             a.scores, nullptr, nullptr, w.tiles, Vocab / 2, Vocab, 0, 0, 2 * HalfTiles);
         joinPeer(d);
-        mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
+        mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
         selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row,
                                                width);
         return;
@@ -690,7 +691,7 @@ void propose(Device &d, int batch, int width) {
 #else
     top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
-    mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
+    mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
     selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width);
 }
 

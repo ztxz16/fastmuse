@@ -16,6 +16,28 @@ template <class F> bool rejects(F f) {
     }
     return false;
 }
+bool testDraftLogits() {
+    using namespace fastmuse::meta;
+    const auto raw = draftLogits(parse(R"({"dflash_config":{}})"));
+    const auto legacy = draftLogits(parse(R"({"dflash_config":{
+        "output_multiplier":0.19611613513818404,"final_logit_softcapping":20}})"));
+    // The second candidate earns a transition bonus of 0.5.
+    if (raw(10.f) != 10.f || raw(10.f) <= raw(9.f) + .5f || legacy(10.f) >= legacy(9.f) + .5f ||
+        legacy.scale != 0.19611613513818404f || legacy.cap != 20.f || std::abs(legacy(10.f) - 1.9549f) > 1e-6f)
+        return false;
+    const auto scaled = draftLogits(parse(R"({"output_multiplier":2,"dflash_config":{
+        "output_multiplier":3,"final_logit_softcapping":null}})"));
+    if (scaled(-2.f) != -6.f || draftLogits(parse(R"({"output_multiplier":2,"dflash_config":{}})"))(3.f) != 6.f)
+        return false;
+    for (auto s : {R"({"dflash_config":{"output_multiplier":0}})", R"({"dflash_config":[]})",
+                   R"({"dflash_config":{"output_multiplier":1e90}})",
+                   R"({"dflash_config":{"final_logit_softcapping":-1}})",
+                   R"({"dflash_config":{"output_multiplier":"2"}})"})
+        if (!rejects([&] { draftLogits(parse(s)); }))
+            return false;
+    return true;
+}
+
 bool testMetadata() {
     using namespace fastmuse::meta;
     auto fp8 = parse(R"({"config_groups":{"FP8_BLOCK":{"weights":{"block_structure":[128,128]},
@@ -216,6 +238,10 @@ bool testLayout() {
 }
 } // namespace
 int main() {
+    if (!testDraftLogits()) {
+        std::fprintf(stderr, "DFlash2 logit checks failed\n");
+        return 1;
+    }
     if (!testMetadata()) {
         std::fprintf(stderr, "Metadata checks failed\n");
         return 1;
