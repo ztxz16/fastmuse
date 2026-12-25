@@ -77,9 +77,11 @@ inline Span tensorSpan(const Value &v, size_t available) {
     return {a[0].GetUint64(), a[1].GetUint64() - a[0].GetUint64()};
 }
 
+enum class Format { BF16, FP8, W8A8, NVFP4 };
+Format modelFormat(const Value &quant, bool draft);
 bool isW8A8(const Value &quant);
 int contextLimit(double declared);
 
 // Validate the same checkpoint contract for direct loads and FastLLM Hub plans.
-int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8 = nullptr);
+int validateConfig(const std::filesystem::path &dir, bool draft, Format *format = nullptr);
 } // namespace fastmuse::meta

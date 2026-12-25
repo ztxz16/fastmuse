@@ -6,6 +6,8 @@
 #include <fastllm_runtime/file.h>
 #include <cstring>
 #include <map>
+#include <set>
+#include <deque>
 
 namespace fastmuse {
 namespace {
@@ -96,18 +98,23 @@ struct Job {
     gguf::Type type = gguf::BF16;
     GGLayout layout = GGLayout::None;
     int outCols = 0;
+    int scaleFd = -1;
+    size_t scaleOffset = 0;
 };
 struct Import {
+    using Part = std::pair<std::string, int>;
     std::map<std::string, Tensor> entries;
     std::vector<Job> jobs;
     Allocation &arena;
     Allocation *peer;
     bool w8a8 = false;
     GGWeights &gg;
+    Device &primary;
     Device *other;
+    std::deque<File> shards;
     const GGFiles &files;
     Import(Allocation &a, Allocation &b, Device &d, const GGFiles &f)
-        : arena(a), peer(d.peer ? &b : nullptr), gg(d.gg), other(d.peer), files(f) {}
+        : arena(a), peer(d.peer ? &b : nullptr), gg(d.gg), primary(d), other(d.peer), files(f) {}
     void open(File &f, const std::string &path) {
         f.fd = flrt::io::openRead(path);
         const auto size = f.fd < 0 ? -1 : flrt::io::fileBytes(f.fd);
@@ -133,6 +140,112 @@ struct Import {
             require(entries.emplace(std::string(name), std::move(t)).second, "Duplicate tensor");
         }
     }
+    void openModel(const std::filesystem::path &dir) {
+        auto index = dir / "model.safetensors.index.json";
+        if (!std::filesystem::exists(index)) {
+            open(shards.emplace_back(), (dir / "model.safetensors").string());
+            return;
+        }
+        auto doc = meta::load(index);
+        auto &map = meta::field(doc, "weight_map");
+        require(map.IsObject() && !map.ObjectEmpty(), "Invalid safetensors index");
+        std::set<std::string> names;
+        for (auto &entry : map.GetObject()) {
+            auto name = meta::text(entry.value);
+            require(name.ends_with(".safetensors") && name.find_first_of("/\\") == name.npos &&
+                        name.find(char(0)) == name.npos,
+                    "Invalid safetensors shard name");
+            names.emplace(name);
+        }
+        for (auto &name : names)
+            open(shards.emplace_back(), (dir / name).string());
+    }
+#ifdef FASTMUSE_SM75
+    const Tensor &tensor(const std::string &name, const char *type, int n, int k, size_t size) {
+        auto it = entries.find(name);
+        if (it == entries.end() || it->second.dtype != type || it->second.size != size ||
+            it->second.shape != std::vector<int>{n, k})
+            throw std::invalid_argument("Invalid NVFP4 tensor: " + name);
+        return it->second;
+    }
+    // The two upload windows stage a stripe of codes and its scale plane.
+    // The first GPU write places both in their final 16-row tile.
+    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = true) {
+        int n = 0;
+        for (auto &[name, rows] : parts)
+            n += rows;
+        int ranks = peer && split ? 2 : 1;
+        size_t groups = k / 32;
+        size_t tiles = size_t(n / ranks / 16) * groups;
+        Matrix result{nullptr, nullptr, n, k};
+        float scale = 0.f;
+        for (int rank = 0; rank < ranks; ++rank) {
+            bool right = rank != 0;
+            auto *dst = (right ? *peer : arena).take<NvTile>(tiles);
+            (rank ? result.other : result.w) = reinterpret_cast<uint8_t *>(dst);
+            int row = 0;
+            for (auto &[name, rows] : parts) {
+                require(rows % (16 * ranks) == 0 && k % 32 == 0, "Invalid NVFP4 shard alignment");
+                auto key = name + ".weight";
+                auto &codes = tensor(key, "U8", rows, k / 2, size_t(rows) * k / 2);
+                auto &scales = tensor(key + "_scale", "F8_E4M3", rows, k / 16, size_t(rows) * k / 16);
+                auto it = entries.find(key + "_scale_2");
+                if (it == entries.end())
+                    throw std::invalid_argument("Missing NVFP4 scale: " + key + "_scale_2");
+                const auto &global = it->second;
+                float factor;
+                require(global.dtype == "F32" && global.size == 4 &&
+                            (global.shape.empty() || global.shape == std::vector<int>{1}) &&
+                            readExact(global.file->fd, &factor, 4, global.offset) && factor > 0.f &&
+                            std::isfinite(factor) && (!scale || factor == scale),
+                        "Invalid or inconsistent fused NVFP4 weight_scale_2");
+                scale = factor;
+                int local = rows / ranks;
+                if (dst) {
+                    int step = int(WindowBytes / (groups * sizeof(NvTile))) * 16;
+                    require(step > 0, "NVFP4 tile exceeds upload window");
+                    for (int i = 0; i < local; i += step) {
+                        size_t start = size_t(rank * local + i) * k;
+                        size_t bytes = size_t(std::min(step, local - i)) * k / 2;
+                        Job j{codes.file->fd, codes.offset + start / 2,
+                              bytes,          reinterpret_cast<char *>(dst + ((row + i) / 16) * groups),
+                              false,          false,
+                              right,          k};
+                        j.scaleFd = scales.file->fd;
+                        j.scaleOffset = scales.offset + start / 16;
+                        jobs.push_back(j);
+                    }
+                }
+                row += local;
+            }
+            if (dst)
+                (right ? *other : primary).nvScales.emplace(dst, scale);
+        }
+        return result;
+    }
+    void nvDraftLayer(DraftLayer &l, const std::string &prefix) {
+        auto assign = [](Matrix w, B *&left, B *&right) {
+            left = reinterpret_cast<B *>(w.w);
+            right = reinterpret_cast<B *>(w.other);
+        };
+        auto a = prefix + "self_attn.", f = prefix + "mlp.";
+        assign(nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}), l.qkv,
+               l.otherQkv);
+        auto kv = [](Device &rank, B *p, int q) {
+            auto *v = reinterpret_cast<NvTile *>(p) + size_t(q / 16) * (H / 32);
+            rank.nvScales.emplace(v, rank.nvScales.at(p));
+            return reinterpret_cast<B *>(v);
+        };
+        if (l.qkv) {
+            l.packedKv = kv(primary, l.qkv, peer ? Q / 2 : Q);
+            if (peer)
+                l.packedPeerKv = kv(*other, l.otherQkv, Q / 2);
+        }
+        assign(nvMatrix(Q, {{a + "o_proj", H}}), l.o, l.otherO);
+        assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}), l.gateup, l.otherGate);
+        assign(nvMatrix(F, {{f + "down_proj", H}}), l.down, l.otherDown);
+    }
+#endif
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
              bool expand = false, bool bias = false, void *other = nullptr, size_t split = 0,
              bool peerFirst = false) {
@@ -172,6 +285,14 @@ struct Import {
         int n = 0;
         for (auto &part : parts)
             n += part.second;
+#ifdef FASTMUSE_SM75
+        if (primary.nvTarget) {
+            std::vector<Part> keys;
+            for (const auto &[name, rows] : parts)
+                keys.emplace_back(prefix + name + "_proj", rows);
+            return nvMatrix(k, keys);
+        }
+#endif
         // Column parallel output tiles are contiguous in checkpoint order.
         // A rank owns entire 128-row scale blocks, even when a fused matrix
         // boundary cuts through one of the original projection tensors.
@@ -211,20 +332,30 @@ struct Import {
 #endif
     void plan(Model &m, bool direct, bool hasDraft) {
         const std::string root = "model.language_model.";
-        // Store the embedding on the other GPU when the main GPU also owns the draft.
-        if (direct && hasDraft) {
-            m.embed = peer->take<B>(size_t(Vocab) * H);
-            if (m.embed)
-                add(root + "embed_tokens.weight", {Vocab, H}, m.embed, false, false, false, m.embed, 0);
-        } else {
-            m.embed = bf(root + "embed_tokens.weight", Vocab, H);
-        }
+#ifdef FASTMUSE_SM75
+        if (primary.nvTarget) {
+            m.embed = reinterpret_cast<B *>(nvMatrix(H, {{root + "embed_tokens", Vocab}}, false).w);
+            auto head = nvMatrix(H, {{"lm_head", Vocab}});
+            m.head = reinterpret_cast<B *>(head.w);
+            m.otherHead = reinterpret_cast<B *>(head.other);
+        } else
+#endif
+        {
+            // Store the embedding on the other GPU when the main GPU also owns the draft.
+            if (direct && hasDraft) {
+                m.embed = peer->take<B>(size_t(Vocab) * H);
+                if (m.embed)
+                    add(root + "embed_tokens.weight", {Vocab, H}, m.embed, false, false, false, m.embed, 0);
+            } else {
+                m.embed = bf(root + "embed_tokens.weight", Vocab, H);
+            }
 #ifdef FASTMUSE_SM75
         if (direct)
             m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
         else
 #endif
             m.head = bf("lm_head.weight", Vocab, H);
+        }
         bool paired = false;
 #ifdef FASTMUSE_SM75
         paired = direct;
@@ -299,7 +430,14 @@ struct Import {
 #endif
             return bf(key, n, k);
         };
-        d.fc = projection("fc.weight", H, DraftLayers * H, d.otherFc);
+#ifdef FASTMUSE_SM75
+        if (primary.nvDraft) {
+            auto fc = nvMatrix(DraftLayers * H, {{"fc", H}});
+            d.fc = reinterpret_cast<B *>(fc.w);
+            d.otherFc = reinterpret_cast<B *>(fc.other);
+        } else
+#endif
+            d.fc = projection("fc.weight", H, DraftLayers * H, d.otherFc);
         d.hiddenNorm = vec("hidden_norm");
         d.norm = vec("norm");
         d.selector = bf("candidate_selector.hidden_projection.weight", Rank, H);
@@ -317,7 +455,13 @@ struct Import {
                 add(key + "base_kernel", {2, 2, H}, l.base[j]);
             }
             auto att = p + "self_attn.";
+            l.qnorm = vec(att + "q_norm", D);
+            l.knorm = vec(att + "k_norm", D);
 #ifdef FASTMUSE_SM75
+            if (primary.nvDraft) {
+                nvDraftLayer(l, p);
+                continue;
+            }
             if (direct) {
                 l.qkv = arena.take<B>(size_t(DraftQKV / 2) * H);
                 l.otherQkv = peer->take<B>(size_t(DraftQKV / 2) * H);
@@ -336,8 +480,6 @@ struct Import {
                 add(att + "k_proj.weight", {DraftKV, H}, l.qkv ? l.kv() : nullptr);
                 add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.kv() + size_t(DraftKV) * H : nullptr);
             }
-            l.qnorm = vec(att + "q_norm", D);
-            l.knorm = vec(att + "k_norm", D);
             l.o = projection(att + "o_proj.weight", H, Q, l.otherO);
 #ifdef FASTMUSE_SM75
             if (direct) {
@@ -400,7 +542,6 @@ struct Import {
             jobs.push_back({t.fd, t.offset, t.bytes, reinterpret_cast<char *>(v), false, false, 0});
         return v;
     }
-    using Part = std::pair<std::string, int>;
     Matrix ggMatrix(const gguf::Reader &reader, int k, std::initializer_list<Part> parts, bool split = true) {
         const bool target = &reader == files.target.get(), vision = &reader == files.projector.get();
         const auto layout = target ? gg.target : vision ? gg.projector : gg.draft;
@@ -613,11 +754,15 @@ struct Import {
         return count * 2;
     }
     void transfer(const Config &c) {
-        // Mapped Q8 transfers need only a few readers per PCIe link.
+        // Mapped tile transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
-        const bool mapped = gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
-                            gg.projector == GGLayout::Q8Tiles;
-        const int threads = files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
+        const bool mapped =
+#ifdef FASTMUSE_SM75
+            primary.nvTarget || primary.nvDraft ||
+#endif
+            gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
+            gg.projector == GGLayout::Q8Tiles;
+        const int threads = mapped || files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
         auto device = [&](const Job &j) {
             if (c.cpu) return -1;
             const int rank = j.rank ? c.peer : c.device;
@@ -625,42 +770,56 @@ struct Import {
             return rank;
         };
         const unsigned flags = cudaHostAllocPortable | (mapped ? cudaHostAllocMapped : 0);
-        flrt::io::loadByDevice(jobs, threads, device, [&](const Job &j, flrt::io::UploadWindows *windows) {
-            // BF16 expansion runs backwards, including in the final CPU storage.
-            const bool convert = windows && j.cols &&
-                (j.layout == GGLayout::None || (j.layout == GGLayout::Native && j.rope));
-            const auto window = windows ? windows->acquire(j.bytes) : flrt::io::UploadWindows::Window{j.dst, nullptr};
-            char *buf = window.data;
-            auto *input = buf + (convert ? WindowBytes / 2 : 0);
-            require(readExact(j.fd, input, j.bytes, j.offset), "Weight read failed");
-            if (j.expand) {
-                // Only quantization scales and RMS coefficients are expanded.
-                for (size_t k = j.bytes / 2; k-- > 0;) {
-                    uint16_t bits;
-                    memcpy(&bits, buf + 2 * k, 2);
-                    uint32_t raw = uint32_t(bits) << 16;
-                    float v;
-                    memcpy(&v, &raw, 4);
-                    if (j.bias)
-                        v += 1.f;
-                    memcpy(buf + 4 * k, &v, 4);
-                }
-            }
-            if (c.cpu) return;
+        flrt::io::loadByDevice(
+            jobs, threads, device,
+            [&](const Job &j, flrt::io::UploadWindows *windows) {
+        // BF16 expansion runs backwards, including in the final CPU storage.
 #ifdef FASTMUSE_SM75
-            if (j.layout == GGLayout::Q8Tiles) {
-                loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
-                return;
-            }
+                if (j.scaleFd >= 0) {
+                    auto win = windows->acquire(j.bytes + j.bytes / 8);
+                    require(readExact(j.fd, win.data, j.bytes, j.offset) &&
+                                readExact(j.scaleFd, win.data + j.bytes, j.bytes / 8, j.scaleOffset),
+                            "NVFP4 weight read failed");
+                    loadNvTiles(win.data, j.dst, j.cols / 32, int(j.bytes * 2 / j.cols), win.stream);
+                    return;
+                }
 #endif
-            size_t bytes = convert ? prepareGG(j, buf) : j.bytes * (j.expand ? 2 : 1);
-            if (j.outCols)
-                GPU(cudaMemcpy2DAsync(j.dst, j.outCols * 2, buf, j.cols * 2, j.cols * 2,
-                                      bytes / (j.cols * 2), cudaMemcpyHostToDevice,
-                                      window.stream));
-            else
-                GPU(cudaMemcpyAsync(j.dst, buf, bytes, cudaMemcpyHostToDevice, window.stream));
-        }, flags, WindowBytes);
+                const bool convert = windows && j.cols &&
+                                     (j.layout == GGLayout::None || (j.layout == GGLayout::Native && j.rope));
+                const auto window =
+                    windows ? windows->acquire(j.bytes) : flrt::io::UploadWindows::Window{j.dst, nullptr};
+                char *buf = window.data;
+                auto *input = buf + (convert ? WindowBytes / 2 : 0);
+                require(readExact(j.fd, input, j.bytes, j.offset), "Weight read failed");
+                if (j.expand) {
+                    // Only quantization scales and RMS coefficients are expanded.
+                    for (size_t k = j.bytes / 2; k-- > 0;) {
+                        uint16_t bits;
+                        memcpy(&bits, buf + 2 * k, 2);
+                        uint32_t raw = uint32_t(bits) << 16;
+                        float v;
+                        memcpy(&v, &raw, 4);
+                        if (j.bias)
+                            v += 1.f;
+                        memcpy(buf + 4 * k, &v, 4);
+                    }
+                }
+                if (c.cpu)
+                    return;
+#ifdef FASTMUSE_SM75
+                if (j.layout == GGLayout::Q8Tiles) {
+                    loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
+                    return;
+                }
+#endif
+                size_t bytes = convert ? prepareGG(j, buf) : j.bytes * (j.expand ? 2 : 1);
+                if (j.outCols)
+                    GPU(cudaMemcpy2DAsync(j.dst, j.outCols * 2, buf, j.cols * 2, j.cols * 2,
+                                          bytes / (j.cols * 2), cudaMemcpyHostToDevice, window.stream));
+                else
+                    GPU(cudaMemcpyAsync(j.dst, buf, bytes, cudaMemcpyHostToDevice, window.stream));
+            },
+            flags, WindowBytes);
     }
 };
 } // namespace
@@ -689,18 +848,20 @@ GGFiles::GGFiles(const Config &c) {
 }
 void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, Allocation &other) {
     Import loader(arena, other, d, files);
-    File a, b, draft;
 #ifdef FASTMUSE_SM75
     loader.w8a8 = d.w8a8;
 #endif
     if (!files.target) {
-        loader.open(a, std::string(c.model) + "/model-00001-of-00002.safetensors");
-        loader.open(b, std::string(c.model) + "/model-00002-of-00002.safetensors");
+        loader.openModel(c.model);
+        if (c.media) {
+            auto cfg = meta::load(std::filesystem::path(c.model) / "config.json");
+            auto &vision = meta::field(cfg, "vision_config");
+            d.vision.ijPositions =
+                vision.HasMember("use_ij_pos_encoding") && vision["use_ij_pos_encoding"].IsTrue();
+        }
     }
-    if (c.draft && !files.assistant) {
-        require(meta::validateConfig(c.draft, true) >= c.context, "Context exceeds draft limit");
-        loader.open(draft, std::string(c.draft) + "/model.safetensors");
-    }
+    if (c.draft && !files.assistant)
+        loader.openModel(c.draft);
     auto plan = [&] {
         if (files.target)
             loader.planGG(d.model, c.draft != nullptr);

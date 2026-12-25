@@ -50,9 +50,35 @@ bool isW8A8(const Value &quant) {
     return false;
 }
 
+Format modelFormat(const Value &quant, bool draft) {
+    if (quant.IsObject() && quant.HasMember("quant_method") && text(quant["quant_method"]) == "modelopt") {
+        auto algo = text(field(quant, "quant_algo"));
+        if (draft) {
+            if (algo != "W4A16_NVFP4" || integer(field(quant, "group_size")) != 16)
+                throw std::invalid_argument("Unsupported ModelOpt assistant");
+        } else {
+            const auto &layers = field(quant, "quantized_layers");
+            if (algo != "MIXED_PRECISION" || !layers.IsObject())
+                throw std::invalid_argument("Expected mixed ModelOpt NVFP4");
+            for (auto &item : layers.GetObject()) {
+                auto name = text(item.name);
+                if (!name.starts_with("model.language_model.") && name != "lm_head")
+                    continue;
+                auto a = text(field(item.value, "quant_algo"));
+                if ((a != "W4A16_NVFP4" && a != "NVFP4") || integer(field(item.value, "group_size")) != 16)
+                    throw std::invalid_argument("Expected NVFP4 text weights with 16-element groups");
+            }
+        }
+        return Format::NVFP4;
+    }
+    if (draft)
+        throw std::invalid_argument("Unsupported assistant quantization");
+    return isW8A8(quant) ? Format::W8A8 : Format::FP8;
+}
+
 // Tensor shapes alone cannot distinguish different attention patterns,
 // rotary conventions or draft feature layers with the same hidden size.
-int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
+int validateConfig(const std::filesystem::path &dir, bool draft, Format *format) {
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
@@ -67,6 +93,13 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
         integer(get("bos_token_id")) != 200000 || !validEos)
         throw std::invalid_argument("Unsupported Muse model dimensions or context");
 
+    auto weights = draft && !root.HasMember("quantization_config")
+                       ? Format::BF16
+                       : modelFormat(field(root, "quantization_config"), draft);
+    if (format)
+        *format = weights;
+    else if (weights != (draft ? Format::BF16 : Format::FP8))
+        throw std::invalid_argument("This backend requires FP8-block and a BF16 assistant");
     if (draft) {
         auto &c = get("dflash_config");
         if (integer(get("num_target_layers")) != L || !get("is_causal").IsFalse() ||
@@ -78,11 +111,6 @@ int validateConfig(const std::filesystem::path &dir, bool draft, bool *w8a8) {
             throw std::invalid_argument("Unsupported Muse DFlash2 configuration");
         return context;
     }
-    bool integerWeights = isW8A8(field(root, "quantization_config"));
-    if (w8a8)
-        *w8a8 = integerWeights;
-    else if (integerWeights)
-        throw std::invalid_argument("This backend requires an FP8-block model");
     if (text(field(root, "model_type")) != "muse_glimmer" || number(get("qk_scale_factor")) != 3.87 ||
         number(get("post_norm_eps")) != 1.e-8 || number(get("final_logit_softcapping")) != 20 ||
         number(get("output_multiplier")) != 0.19611613513818404)

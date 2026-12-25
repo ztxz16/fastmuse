@@ -111,10 +111,10 @@ int main(int argc, char **argv) {
     }
     Config c;
     c.model = argv[1];
-    bool w8a8 = false;
+    auto format = meta::Format::FP8;
     if (!tp && !gguf::modelFile(c.model))
-        meta::validateConfig(c.model, false, &w8a8);
-    if (tp || w8a8)
+        meta::validateConfig(c.model, false, &format);
+    if (tp || format == meta::Format::W8A8)
         c.peer = 1;
     if (draft || argc == 5)
         c.draft = argv[argc - 1];

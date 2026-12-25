@@ -81,7 +81,8 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             <<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
 #ifdef FASTMUSE_SM75
-    if (Heads == 1 && d.gg.target == GGLayout::Q8Tiles && m <= 8)
+    const bool splitShard = Heads == 1 && (d.gg.target == GGLayout::Q8Tiles || d.nvTarget);
+    if (splitShard && m <= 8)
         splits = m <= 2 ? 32 : m <= 4 ? 16 : 8;
 #endif
     const size_t heads = size_t(m) * (Heads * 16) * splits;
@@ -110,7 +111,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             return;
         }
     }
-    if (Heads == 1 && d.gg.target == GGLayout::Q8Tiles && m > 1)
+    if (splitShard && m > 1)
         groupedAttention<false, Heads == 1, true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
             a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,

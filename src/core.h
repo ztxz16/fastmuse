@@ -41,6 +41,12 @@ struct alignas(16) Q8Tile {
     uint16_t d[16];
 };
 static_assert(sizeof(Q8Tile) == 16 * 34);
+// Groups of 16 E2M1 codes retain their original E4M3 scale byte.
+// Repack the codes and scales once into the final row tiles, including the vocabulary.
+struct alignas(16) NvTile {
+    uint8_t q[16][16], scale[16][2];
+};
+static_assert(sizeof(NvTile) == 288);
 struct Matrix {
     uint8_t *w = nullptr;
     float *s = nullptr;
@@ -58,7 +64,7 @@ struct DraftLayer {
     B *otherGate = nullptr, *otherDown = nullptr;
     B *otherKernel[2]{}, *otherQkv = nullptr, *otherO = nullptr;
     // Head-sharded TP puts half of Q, K, and V on each rank.
-    // Set explicitly for packed GGUF shards, whose row stride is not H BF16 values.
+    // Set explicitly for packed GGUF and NVFP4 shards, whose row stride is not H BF16 values.
     B *packedKv = nullptr, *packedPeerKv = nullptr;
     B *kv() const { return packedKv ? packedKv : qkv + (otherQkv ? Q / 2 : Q) * H; }
     B *otherKv() const { return packedPeerKv ? packedPeerKv : otherQkv + (Q / 2) * H; }
@@ -131,6 +137,8 @@ struct Device {
     GGWeights gg;
 #ifdef FASTMUSE_SM75
     bool w8a8 = false;
+    bool nvTarget = false, nvDraft = false;
+    std::map<const void *, float> nvScales;
 #endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
@@ -227,6 +235,10 @@ inline bool useQ8Mma(const Device &d, int m, bool prefill) {
 }
 bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
+void loadNvTiles(const void *src, void *dst, int groups, int rows, cudaStream_t);
+void nvEmbedding(Device &, const Device &, const Row *, B *, int m, int width = 0);
+void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, int k, int stride,
+               B *mirror = nullptr, bool product = false, bool halfInput = false);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);

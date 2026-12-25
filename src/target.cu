@@ -127,6 +127,11 @@ void target(Device &d, int m, int outputs) {
             return;
         }
 #ifdef FASTMUSE_SM75
+        if (d.nvTarget) {
+            nvEmbedding(rank, d, rank.t.row, dst, m);
+            rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
+            return;
+        }
         if (d.gg.target == GGLayout::Q8Tiles) {
             rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
                                                           d.vision.features, d.vision.limit);
@@ -228,7 +233,10 @@ void target(Device &d, int m, int outputs) {
 #ifdef FASTMUSE_SM75
         if (d.sent)
             parallelFfn(d, l, m, prefill);
-        else
+        else if (d.nvTarget) {
+            nvProject(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F, nullptr, true);
+            project(d, l.down, t.mid, t.proj, m, prefill);
+        } else
 #endif
         {
             project(d, l.gateup, t.x, t.gateup, m, prefill);

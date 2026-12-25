@@ -197,7 +197,11 @@ struct Engine::Impl {
         a.packed = space.take<B>(m * packed);
         a.proj = space.take<B>(m * H);
         a.attention = space.take<B>(temporaryRows * Q);
-        a.gateup = space.take<B>(temporaryRows * 2 * F);
+#ifdef FASTMUSE_SM75
+        // Both NVFP4 feed-forward networks fuse the product into GateUp.
+        if (!d.nvTarget || (c.draft && !d.nvDraft))
+#endif
+            a.gateup = space.take<B>(temporaryRows * 2 * F);
         a.mid = space.take<B>(m * F);
         a.selected = space.take<B>(outputs * H);
         a.scores = space.take<B>(outputs * Vocab);
@@ -255,6 +259,8 @@ struct Engine::Impl {
         int canRead = 0;
         GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
         const bool direct = canRead && canWrite && selectTuringTP(files, d.gg);
+        require(!(d.nvTarget || d.nvDraft) || direct,
+                "NVFP4 TP requires bidirectional peer access and a compatible draft");
         require(!d.w8a8 || direct, "W8A8 requires compatible projections and bidirectional TP2 peer access");
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
@@ -366,13 +372,24 @@ struct Engine::Impl {
             d.gg.draft = GGLayout::Native;
         if (files.projector)
             d.gg.projector = GGLayout::Native;
-        bool w8a8 = false;
+        auto targetFormat = meta::Format::FP8, draftFormat = meta::Format::BF16;
+        if (c.draft && !files.assistant)
+            require(meta::validateConfig(c.draft, true, &draftFormat) >= c.context,
+                    "Context exceeds draft limit");
         if (!files.target)
-            require(meta::validateConfig(c.model, false, &w8a8) >= c.context, "Context exceeds target limit");
+            require(meta::validateConfig(c.model, false, &targetFormat) >= c.context,
+                    "Context exceeds target limit");
+        bool w8a8 = targetFormat == meta::Format::W8A8;
+        bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
 #ifdef FASTMUSE_SM75
         require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;
+        require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");
+        require(!nvDraft || (!files.target && !c.cpu), "NVFP4 assistant requires a CUDA safetensors target");
+        peer.nvTarget = d.nvTarget = nvTarget;
+        peer.nvDraft = d.nvDraft = nvDraft;
 #else
+        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM75 backend");
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
         if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
             for (const auto &[name, t] : files.target->tensors) {

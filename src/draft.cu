@@ -816,6 +816,11 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool packedX = 
         joinPeer(d);
         return;
     }
+    if (d.nvDraft) {
+        nvProject(d, a.proj, l.gateup, a.mid, m, 2 * F, H, F, nullptr, true);
+        nvProject(d, a.mid, l.down, a.proj, m, H, F, H);
+        return;
+    }
 #endif
     densePair(d, a.proj, l.gateup, l.otherGate, a.gateup, m, 2 * F, H);
     if (!warm)
@@ -830,6 +835,8 @@ void propose(Device &d, int batch, int width) {
     if (d.gg.target == GGLayout::Native)
         ggEmbed(d, w.anchors, a.hidden, m, width);
 #ifdef FASTMUSE_SM75
+    else if (d.nvTarget)
+        nvEmbedding(d, d, w.anchors, a.hidden, m, width);
     else if (d.gg.target == GGLayout::Q8Tiles)
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
 #endif
@@ -860,7 +867,7 @@ void propose(Device &d, int batch, int width) {
                 if (d.sent) {
                     auto &peer = *d.peer;
                     auto runDraftAttn = [&](Device &rank, B *qkvBuf, B *cacheBuf, B *outLocal, B *outMirror) {
-                        if (d.gg.target == GGLayout::Q8Tiles && width <= 8) {
+                        if ((d.gg.target == GGLayout::Q8Tiles || d.nvTarget) && width <= 8) {
                             const int slots = partialSlotsTuring(rank);
                             auto runMma = [&](auto count) {
                                 constexpr int splits = decltype(count)::value;

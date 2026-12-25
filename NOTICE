@@ -8,6 +8,8 @@ NVIDIA CUTLASS 4.1.0 (e51efbfe18fe4f4cbb66ab814c55bf4aa0185491) is
 vendored from the FastLLM snapshot, including its SM120 scale-tile changes,
 under third_party/cutlass/LICENSE.txt.
 Model weights and tokenizer files are provided separately by the user.
+The SM75 NVFP4 unpacker adapts the compact weight decoding approach of
+FastQ4 (https://github.com/ztxz16/fastq4, Apache License 2.0).
 Fixed-buffer HTTP JSON routines adapted from FastNano.
 FastLLM Hub Engine v1 from FastLLM Hub c603712. Launch v1 and CLI v1 adapted from
 the FastLLM Hub working tree based on c603712, with a shared RapidJSON reader,

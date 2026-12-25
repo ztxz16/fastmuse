@@ -29,6 +29,17 @@ bool testMetadata() {
         "input_activations":{"num_bits":8,"type":"int","symmetric":true,"dynamic":true,"strategy":"token"}}}})");
     if (isW8A8(fp8) || !isW8A8(i8))
         return false;
+    auto nv = parse(R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{
+        "lm_head":{"group_size":16,"quant_algo":"NVFP4"},
+        "model.language_model.embed_tokens":{"group_size":16,"quant_algo":"W4A16_NVFP4"}}})");
+    auto draft = parse(R"({"quant_method":"modelopt","quant_algo":"W4A16_NVFP4","group_size":16})");
+    if (modelFormat(nv, false) != Format::NVFP4 || modelFormat(draft, true) != Format::NVFP4 ||
+        !rejects([&] { modelFormat(nv, true); }) || !rejects([&] { modelFormat(i8, true); }))
+        return false;
+    nv["quantized_layers"]["lm_head"]["group_size"].SetInt(32);
+    draft["group_size"].SetInt(32);
+    if (!rejects([&] { modelFormat(nv, false); }) || !rejects([&] { modelFormat(draft, true); }))
+        return false;
     auto &group = i8["config_groups"]["group_0"];
     group.AddMember("output_activations", Value(), i8.GetAllocator());
     if (!isW8A8(i8))
