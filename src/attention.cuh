@@ -91,7 +91,7 @@ storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales
     }
 }
 
-template <bool FUSE_FP8_QUANT, bool SHARD = false>
+template <bool FUSE_FP8_QUANT, bool SHARD = false, bool CacheKV = false>
 __global__ __launch_bounds__(128, 2) void groupedAttention(
     const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
     const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
@@ -208,8 +208,10 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             for (int kh = 0; kh < 2; ++kh) {
                 int kOff = kh * 64 + t * 16;
 #ifdef FASTMUSE_SM75
-                uint4 k0a = loadStreaming(pagedK + offA + kOff);
-                uint4 k0b = loadStreaming(pagedK + offA + kOff + 8);
+                uint4 k0a = CacheKV ? __ldg(reinterpret_cast<const uint4 *>(pagedK + offA + kOff))
+                                    : loadStreaming(pagedK + offA + kOff);
+                uint4 k0b = CacheKV ? __ldg(reinterpret_cast<const uint4 *>(pagedK + offA + kOff + 8))
+                                    : loadStreaming(pagedK + offA + kOff + 8);
 #else
                 uint4 k0a = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff) : make_uint4(0, 0, 0, 0);
                 uint4 k0b = (tokA < kvLen) ? loadStreaming(pagedK + offA + kOff + 8) : make_uint4(0, 0, 0, 0);
@@ -220,8 +222,10 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                 MuseAttnMmaBf16F32(sA, qReg[idx + 2], k0b.x, k0b.y);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 3], k0b.z, k0b.w);
 #ifdef FASTMUSE_SM75
-                uint4 k1a = loadStreaming(pagedK + offB + kOff);
-                uint4 k1b = loadStreaming(pagedK + offB + kOff + 8);
+                uint4 k1a = CacheKV ? __ldg(reinterpret_cast<const uint4 *>(pagedK + offB + kOff))
+                                    : loadStreaming(pagedK + offB + kOff);
+                uint4 k1b = CacheKV ? __ldg(reinterpret_cast<const uint4 *>(pagedK + offB + kOff + 8))
+                                    : loadStreaming(pagedK + offB + kOff + 8);
 #else
                 uint4 k1a = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff) : make_uint4(0, 0, 0, 0);
                 uint4 k1b = (tokB < kvLen) ? loadStreaming(pagedK + offB + kOff + 8) : make_uint4(0, 0, 0, 0);
@@ -237,7 +241,9 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                 int v = c * 2 + (lane >> 4), col = (lane & 15) * 8;
                 int tok = baseTok + v;
                 size_t pos = getKvOffset(min(tok, kvLen - 1));
-                *reinterpret_cast<uint4 *>(&smem.vTile[warp][v][col]) = loadStreaming(pagedV + pos + col);
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][v][col]) =
+                    CacheKV ? __ldg(reinterpret_cast<const uint4 *>(pagedV + pos + col))
+                            : loadStreaming(pagedV + pos + col);
             }
 #endif
             if (baseTok + 2 * t >= kvLen) {
@@ -470,24 +476,28 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
 
 #ifdef FASTMUSE_SM75
 template <int numSplits, int Heads>
-__global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float *partialO,
-                               const float2 *partialML, int batch) {
+__global__ void mergeAttention(const B *__restrict__ qkv, B *__restrict__ outBf16, B *__restrict__ mirror,
+                               const float *__restrict__ partialO, const float2 *__restrict__ partialML,
+                               int batch) {
+    static_assert(numSplits <= 32);
     const int lane = threadIdx.x & 31;
-    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    const int pairIdx = i / 16, b = pairIdx / Heads, h = i % 16, qHeadBase = (pairIdx % Heads) * 16;
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int pairIdx = i >> 4, b = pairIdx / Heads, h = i & 15, qHeadBase = (pairIdx % Heads) * 16;
     const size_t pairBase = size_t(pairIdx) * numSplits;
-    {
-        float mMax = -INFINITY;
-        for (int s = 0; s < numSplits; ++s)
-            mMax = fmaxf(mMax, partialML[(pairBase + s) * 16 + h].x);
-        float lTot = 0.0f;
-        float4 oTot = {0.f, 0.f, 0.f, 0.f};
-        for (int s = 0; s < numSplits; ++s) {
-            float2 ml = partialML[(pairBase + s) * 16 + h];
-            if (isinf(ml.x) || ml.y == 0.0f)
-                continue;
-            float w = exp2f(ml.x - mMax);
-            lTot += ml.y * w;
+
+    float2 ml = (lane < numSplits) ? __ldg(partialML + (pairBase + lane) * 16 + h) : make_float2(-INFINITY, 0.f);
+    float mMax = ml.x;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        mMax = fmaxf(mMax, __shfl_xor_sync(0xffffffffu, mMax, d));
+    float wLane = (lane < numSplits && !isinf(ml.x) && ml.y != 0.f) ? exp2f(ml.x - mMax) : 0.f;
+    float lTot = 0.f;
+    float4 oTot = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < numSplits; ++s) {
+        float w = __shfl_sync(0xffffffffu, wLane, s);
+        if (w != 0.f) {
+            lTot += __shfl_sync(0xffffffffu, ml.y, s) * w;
             float4 os =
                 *reinterpret_cast<const float4 *>(partialO + ((pairBase + s) * 16 + h) * 128 + lane * 4);
             oTot.x = fmaf(os.x, w, oTot.x);
@@ -495,9 +505,9 @@ __global__ void mergeAttention(const B *qkv, B *outBf16, B *mirror, const float 
             oTot.z = fmaf(os.z, w, oTot.z);
             oTot.w = fmaf(os.w, w, oTot.w);
         }
-        storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, Heads * (Packed / 2), Heads * (Q / 2 + KV),
-                         qHeadBase, 16 * Heads, batch, b, h, oTot, lTot);
     }
+    storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, Heads * (Packed / 2), Heads * (Q / 2 + KV),
+                     qHeadBase, 16 * Heads, batch, b, h, oTot, lTot);
 }
 #endif
 

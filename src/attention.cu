@@ -79,7 +79,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     else
         scatterQkv<Heads>
             <<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
-    const int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
+    int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
+#ifdef FASTMUSE_SM75
+    if (Heads == 1 && d.gg.target == GGLayout::Q8Tiles && m <= 8)
+        splits = m <= 2 ? 32 : m <= 4 ? 16 : 8;
+#endif
     const size_t heads = size_t(m) * (Heads * 16) * splits;
     auto *ml = reinterpret_cast<float2 *>(a.partial + heads * 128);
     auto *done = reinterpret_cast<int *>(ml + heads);
@@ -106,6 +110,12 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             return;
         }
     }
+    if (Heads == 1 && d.gg.target == GGLayout::Q8Tiles && m > 1)
+        groupedAttention<false, Heads == 1, true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
+            a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+            Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
+            mirror);
+    else
 #else
     if (splits > 1)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
@@ -124,7 +134,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         return;
     const int Threads = (m <= 2) ? 32 : 128;
     int blocks = Heads * m * 16 * 32 / Threads;
-    if (splits == 8)
+    if (splits == 32)
+        mergeAttention<32, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+    else if (splits == 16)
+        mergeAttention<16, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
+    else if (splits == 8)
         mergeAttention<8, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
     else if (splits == 4)
         mergeAttention<4, Heads><<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, a.partial, ml, m);
@@ -144,7 +158,8 @@ void initAttentionTuring() {
     cfg((const void *)groupedAttentionPrefill2<false>);
     cfg((const void *)prefillQ8<true>);
     cfg((const void *)prefillQ8<false>);
-    cfg((const void *)groupedAttention<false, true>);
+    cfg((const void *)groupedAttention<false, true, false>);
+    cfg((const void *)groupedAttention<false, true, true>);
 }
 void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw,
                  int q8GroupOffset) {

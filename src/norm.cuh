@@ -185,11 +185,11 @@ __global__ __launch_bounds__(1024, 1) void MusePostNormResidualQ8TileKernel(
 }
 #endif
 
-template <bool Half = false, bool Broadcast = false, bool Capture = false>
+template <bool Half = false, bool Broadcast = false, bool Capture = false, bool PackHalf = false>
 __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     const MusePair *projected, MusePair *hidden, const float2 *postWeight, const float2 *nextWeight,
     MusePair *normalized, float postEps, float nextEps, MusePair *peer = nullptr, MusePair *capture = nullptr,
-    int captureStride = 0, MusePair *peerCapture = nullptr) {
+    int captureStride = 0, MusePair *peerCapture = nullptr, int m = 0) {
     constexpr int pairs = 6656 / 2;
     int offset = blockIdx.x * pairs;
     __shared__ float partial[2][32];
@@ -238,6 +238,16 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
         if (i < pairs) {
             float2 v = __bfloat1622float2(values[j]);
             MusePair y = __floats2bfloat162_rn(v.x * scale * nw[j].x, v.y * scale * nw[j].y);
+#ifdef FASTMUSE_SM75
+            if constexpr (PackHalf) {
+                __half2 h2 = __float22half2_rn(__bfloat1622float2(y));
+                size_t dstIdx = (size_t(i >> 4) * m + blockIdx.x) * 16 + (i & 15);
+                reinterpret_cast<__half2 *>(normalized)[dstIdx] = h2;
+                if constexpr (Broadcast)
+                    reinterpret_cast<__half2 *>(peer)[dstIdx] = h2;
+                continue;
+            }
+#endif
             if constexpr (Half)
                 reinterpret_cast<__half2 *>(normalized)[offset + i] = __float22half2_rn(__bfloat1622float2(y));
             else

@@ -216,6 +216,9 @@ void createPlans(Device &);
 // Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 constexpr int Q8MmaMinRows = 192;
+inline bool packSmallQ8(GGLayout layout, int m) {
+    return layout == GGLayout::Q8Tiles && m > 1 && m <= 8;
+}
 // Verification emits a score for every row. It must keep the original
 // target activation precision even when the packed batch is large.
 inline bool useQ8Mma(const Device &d, int m, bool prefill) {
@@ -233,6 +236,8 @@ void parallelNorm(Device &, int, const float *, const float *, B *capture, B *pe
 B *peerResidualBuffer(Device &, int m);
 void *rankInput(Device &);
 void initAttentionTuring();
+void initDraftTuring();
+int partialSlotsTuring(const Device &);
 float *stagePeerFloats(Device &, int m, const float *src, int count);
 void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
 void copyRowsToPeer(Device &, int m);
@@ -244,9 +249,10 @@ B *peerNormBuffer(Device &);
 void forkPeer(Device &);
 void joinPeer(Device &);
 void barrierPeer(Device &);
-void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
+void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool packedX = false);
 void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
-void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
+void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m, int outOffset, bool packedX,
+                 bool outPackHalf);
 void gatherScoresTuring(Device &, int rows);
 #endif
 void freePlans(Device &);

@@ -163,14 +163,30 @@ void target(Device &d, int m, int outputs) {
 #endif
     {
         embedding(d, t.hidden);
-        rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+#ifdef FASTMUSE_SM75
+        if (d.sent && packSmallQ8(d.gg.target, m))
+            rms<false, false, false, true>
+                <<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr, nullptr, 0, nullptr, m);
+        else
+#endif
+            rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
 #ifdef FASTMUSE_SM75
         if (d.sent && next) {
             if (m > TuringSmallRows)
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
-            else if (capture)
+            else if (packSmallQ8(d.gg.target, m)) {
+                if (capture)
+                    MusePostNormResidualKernel<false, true, true, true><<<m, 1024, 0, stream>>>(
+                        (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
+                        1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden, (MusePair *)capture, DraftLayers * (H / 2),
+                        (MusePair *)peerCapture, m);
+                else
+                    MusePostNormResidualKernel<false, true, false, true><<<m, 1024, 0, stream>>>(
+                        (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
+                        1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden, nullptr, 0, nullptr, m);
+            } else if (capture)
                 MusePostNormResidualKernel<false, true, true><<<m, 1024, 0, stream>>>(
                     (MusePair *)t.proj, (MusePair *)t.hidden, (float2 *)post, (float2 *)next, (MusePair *)t.x,
                     1.e-8f, 1.e-5f, (MusePair *)d.peer->t.hidden, (MusePair *)capture, DraftLayers * (H / 2),

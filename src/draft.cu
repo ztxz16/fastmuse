@@ -1,5 +1,5 @@
-#include "core.h"
-#include "q8.cuh"
+#include "device.cuh"
+#include <type_traits>
 #include <cub/block/block_radix_sort.cuh>
 namespace fastmuse {
 namespace {
@@ -9,7 +9,7 @@ __device__ float sumWarp(float x) {
         x += __shfl_xor_sync(0xffffffff, x, i);
     return x;
 }
-template <bool SkipAnchor = false>
+template <bool SkipAnchor = false, bool PackHalf = false>
 __global__ void normalize(const B *x, const B *weight, B *y, int width = 0, B *mirror = nullptr) {
     const int tid = threadIdx.x, row = blockIdx.x;
     int base = row * H;
@@ -35,9 +35,17 @@ __global__ void normalize(const B *x, const B *weight, B *y, int width = 0, B *m
     for (int j = 0; j < 13; ++j) {
         int i = tid + j * 512;
         B outVal = B(vals[j] * inv * vw[j]);
-        y[row * H + i] = outVal;
-        if (mirror)
-            mirror[row * H + i] = outVal;
+        if constexpr (PackHalf) {
+            size_t dstIdx = (size_t(i >> 5) * gridDim.x + row) * 32 + (i & 31);
+            __half hv = __float2half_rn(float(outVal));
+            reinterpret_cast<__half *>(y)[dstIdx] = hv;
+            if (mirror)
+                reinterpret_cast<__half *>(mirror)[dstIdx] = hv;
+        } else {
+            y[row * H + i] = outVal;
+            if (mirror)
+                mirror[row * H + i] = outVal;
+        }
     }
 }
 // The same K/V rows of the original QKV weight serve both accepted target
@@ -105,10 +113,27 @@ __global__ void residual(B *hidden, const B *projection, int n) {
         hidden[i] = __hadd(hidden[i], projection[i]);
 }
 #ifdef FASTMUSE_SM75
-__global__ void embedQ8(const B *tokens, B *hidden, const Row *anchors, int width) {
-    int r = blockIdx.x, id = r % width ? Mask : anchors[r / width].id;
-    for (int i = threadIdx.x; i < H; i += blockDim.x)
-        hidden[r * H + i] = q8Embedding(tokens, id, i);
+__global__ void embedQ8(const B *__restrict__ tokens, B *__restrict__ hidden, const Row *anchors, int width) {
+    const int r = blockIdx.x;
+    const int id = r % width ? Mask : anchors[r / width].id;
+    const auto *rowBase = reinterpret_cast<const uint16_t *>(tokens) + size_t(id) * (H / 32) * 17;
+    uint4 *dst = reinterpret_cast<uint4 *>(hidden + size_t(r) * H);
+    for (int idx = threadIdx.x; idx < H / 8; idx += blockDim.x) {
+        const int grp = idx >> 2, sub = idx & 3;
+        const uint16_t *block = rowBase + grp * 17;
+        const float scale = __half2float(__ushort_as_half(__ldg(block)));
+        uint16_t q16[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            q16[k] = __ldg(block + 1 + sub * 4 + k);
+        const int8_t *q8 = reinterpret_cast<const int8_t *>(q16);
+        uint4 out;
+        auto *ov = reinterpret_cast<B *>(&out);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            ov[k] = B(scale * float(q8[k]));
+        dst[idx] = out;
+    }
 }
 #endif
 __global__ void embed(const B *__restrict__ tokens, B *__restrict__ hidden, const Row *__restrict__ anchors,
@@ -254,6 +279,9 @@ __global__ void draftMerge(const float *p, B *out, B *mirror = nullptr) {
 #pragma unroll
     for (int i = 0; i < Splits; ++i) {
         const auto *v = p + i * (D + 2);
+        // Empty splits write only their statistics. Their value lanes may be stale.
+        if (v[D + 1] == 0.f)
+            continue;
         float a = __expf(v[D] - mx);
         s += a * v[j];
         den += a * v[D + 1];
@@ -263,6 +291,225 @@ __global__ void draftMerge(const float *p, B *out, B *mirror = nullptr) {
     out[r * Q + h * D + j] = res;
     if (mirror)
         mirror[r * Q + h * D + j] = res;
+}
+
+// Software-pipelined HMMA Shared-KV Draft Attention for SM75 TP2 (width <= 8):
+// Each CTA owns 1 KV head x up to 8 tokens (2 warps x 4 tokens x 4 Q heads = 16 MMA rows/warp),
+// sharing one 16-token K/V tile across the active rows.
+template <int Splits>
+__global__ __launch_bounds__(64, 3) void draftGroupedMma(const B *__restrict__ qkv, const B *__restrict__ cache,
+                                                         const Row *rows, int cap, int width, float *partial) {
+    constexpr int QH = 16, KVHalf = DraftKV / 2, QKVStride = DraftQKV / 2, BN = 16;
+    const int kvH = blockIdx.x & 3;
+    const int slot = blockIdx.x >> 2;
+    const int split = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const Row anchor = rows[slot];
+    const int tokBase = slot * width + warp * 4;
+    const int kvStart = max(0, anchor.pos - Window + 1);
+    const int kvEnd = anchor.pos + width;
+    const int totalTiles = (kvEnd - kvStart + BN - 1) / BN;
+    const int tileStart = (totalTiles * split) / Splits;
+    const int tileEnd = (totalTiles * (split + 1)) / Splits;
+
+    const int hBase = kvH * 4;
+    if (tileStart >= tileEnd) {
+        if (lane < 16) {
+            int rLocal = lane >> 2, hLocal = lane & 3;
+            if (warp * 4 + rLocal < width) {
+                int r = tokBase + rLocal;
+                auto *dst = partial + ((r * QH + hBase + hLocal) * Splits + split) * (D + 2);
+                dst[D] = -INFINITY;
+                dst[D + 1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    int r0Local = warp * 4 + (g >> 2), h0Local = g & 3;
+    int r1Local = warp * 4 + ((g + 8) >> 2), h1Local = (g + 8) & 3;
+    int r0 = slot * width + min(r0Local, width - 1);
+    int r1 = slot * width + min(r1Local, width - 1);
+    const B *qPtr0 = qkv + size_t(r0) * QKVStride + size_t(hBase + h0Local) * D;
+    const B *qPtr1 = qkv + size_t(r1) * QKVStride + size_t(hBase + h1Local) * D;
+    uint32_t qReg[16][2];
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        qReg[d][0] = halves(__ldg(reinterpret_cast<const unsigned *>(qPtr0 + d * 8 + t * 2)));
+        qReg[d][1] = halves(__ldg(reinterpret_cast<const unsigned *>(qPtr1 + d * 8 + t * 2)));
+    }
+
+    __shared__ union {
+        struct {
+            uint4 k[BN][16];
+            uint4 v[BN][16];
+        } kv;
+        float o[2][2048];
+    } smem;
+    auto swiz = [](int r, int c) { return c ^ (r & 7); };
+
+    const B *past = cache + (size_t(anchor.slot) * cap) * (2 * KVHalf) + kvH * D;
+    const B *block = qkv + size_t(slot) * width * QKVStride + QH * D + kvH * D;
+
+    uint4 buf[4];
+    auto fetchTile = [&](int baseTok, bool isV) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = i * 64 + tid;
+            int rr = idx >> 4, cc = idx & 15;
+            int tok = min(baseTok + rr, kvEnd - 1);
+            const B *ptr = (tok < anchor.pos) ? (past + size_t(tok % cap) * (2 * KVHalf))
+                                              : (block + size_t(tok - anchor.pos) * QKVStride);
+            if (isV)
+                ptr += KVHalf;
+            buf[i] = __ldg(reinterpret_cast<const uint4 *>(ptr + cc * 8));
+        }
+    };
+    auto storeTile = [&](uint4 dst[BN][16]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = i * 64 + tid;
+            int rr = idx >> 4, cc = idx & 15;
+            dst[rr][swiz(rr, cc)] = bf16x8ToHalf(buf[i]);
+        }
+    };
+
+    const float scaleLog2 = 0.0883883476483f * 1.4426950408889634f;
+    const int myStart0 = max(0, anchor.pos + min(r0Local, width - 1) - Window + 1);
+    const int myStart1 = max(0, anchor.pos + min(r1Local, width - 1) - Window + 1);
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    float oAcc[16][4] = {};
+
+    fetchTile(kvStart + tileStart * BN, false);
+    storeTile(smem.kv.k);
+    __syncthreads();
+
+#pragma unroll 1
+    for (int tile = tileStart; tile < tileEnd; ++tile) {
+        const int baseTok = kvStart + tile * BN;
+        fetchTile(baseTok, true);
+
+        float s[2][4] = {};
+        const int kRow = lane & 15;
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            uint32_t qa0 = qReg[d][0], qa1 = qReg[d][1];
+            uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.kv.k[kRow][swiz(kRow, d)]));
+            uint32_t b0, b1;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(b0), "=r"(b1)
+                         : "r"(addr));
+            attentionMma(s[0], qa0, qa1, b0);
+            attentionMma(s[1], qa0, qa1, b1);
+        }
+
+        storeTile(smem.kv.v);
+        const bool hasNext = (tile + 1 < tileEnd);
+        __syncthreads();
+        if (hasNext)
+            fetchTile(baseTok + BN, false);
+
+        if (baseTok < myStart1 || baseTok + BN > kvEnd) {
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+                int t0 = baseTok + nb * 8 + 2 * t, t1 = t0 + 1;
+                if (t0 < myStart0 || t0 >= kvEnd)
+                    s[nb][0] = -INFINITY;
+                if (t1 < myStart0 || t1 >= kvEnd)
+                    s[nb][1] = -INFINITY;
+                if (t0 < myStart1 || t0 >= kvEnd)
+                    s[nb][2] = -INFINITY;
+                if (t1 < myStart1 || t1 >= kvEnd)
+                    s[nb][3] = -INFINITY;
+            }
+        }
+        float rMax0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+        float rMax1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+        rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 1));
+        rMax0 = fmaxf(rMax0, __shfl_xor_sync(0xffffffffu, rMax0, 2));
+        rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 1));
+        rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 2));
+        float newM0 = fmaxf(m0, rMax0 * scaleLog2);
+        float newM1 = fmaxf(m1, rMax1 * scaleLog2);
+        float alpha0 = (isinf(m0) || isinf(newM0)) ? 0.f : fastExp2(m0 - newM0);
+        float alpha1 = (isinf(m1) || isinf(newM1)) ? 0.f : fastExp2(m1 - newM1);
+        float pA0 = isinf(s[0][0]) ? 0.f : fastExp2(fmaf(s[0][0], scaleLog2, -newM0));
+        float pA1 = isinf(s[0][1]) ? 0.f : fastExp2(fmaf(s[0][1], scaleLog2, -newM0));
+        float pB0 = isinf(s[1][0]) ? 0.f : fastExp2(fmaf(s[1][0], scaleLog2, -newM0));
+        float pB1 = isinf(s[1][1]) ? 0.f : fastExp2(fmaf(s[1][1], scaleLog2, -newM0));
+        float pA2 = isinf(s[0][2]) ? 0.f : fastExp2(fmaf(s[0][2], scaleLog2, -newM1));
+        float pA3 = isinf(s[0][3]) ? 0.f : fastExp2(fmaf(s[0][3], scaleLog2, -newM1));
+        float pB2 = isinf(s[1][2]) ? 0.f : fastExp2(fmaf(s[1][2], scaleLog2, -newM1));
+        float pB3 = isinf(s[1][3]) ? 0.f : fastExp2(fmaf(s[1][3], scaleLog2, -newM1));
+        float rowL0 = (pA0 + pA1) + (pB0 + pB1), rowL1 = (pA2 + pA3) + (pB2 + pB3);
+        rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 1);
+        rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 2);
+        rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 1);
+        rowL1 += __shfl_xor_sync(0xffffffffu, rowL1, 2);
+        l0 = __fmul_rn(l0, alpha0) + rowL0;
+        l1 = __fmul_rn(l1, alpha1) + rowL1;
+        m0 = newM0;
+        m1 = newM1;
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            oAcc[d][0] *= alpha0;
+            oAcc[d][1] *= alpha0;
+            oAcc[d][2] *= alpha1;
+            oAcc[d][3] *= alpha1;
+        }
+        uint32_t pFrag[4] = {packHalf2(pA0, pA1), packHalf2(pA2, pA3), packHalf2(pB0, pB1),
+                             packHalf2(pB2, pB3)};
+        const int vr = lane & 15, dOff = lane >> 4;
+#pragma unroll
+        for (int d = 0; d < 16; d += 2) {
+            uint32_t addr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(&smem.kv.v[vr][swiz(vr, d + dOff)]));
+            uint32_t vb0, vb1, vb2, vb3;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3)
+                         : "r"(addr));
+            attentionPV(oAcc[d], oAcc[d + 1], pFrag, vb0, vb1, vb2, vb3);
+        }
+        if (hasNext) {
+            __syncthreads();
+            storeTile(smem.kv.k);
+            __syncthreads();
+        }
+    }
+    __shared__ float sM[2][16], sL[2][16];
+    if (t == 0) {
+        sM[warp][g] = m0 * 0.6931471805599453f;
+        sM[warp][g + 8] = m1 * 0.6931471805599453f;
+        sL[warp][g] = l0;
+        sL[warp][g + 8] = l1;
+    }
+    // Both warps must finish reading V before reusing the union for output.
+    __syncthreads();
+    float *dstO = smem.o[warp];
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        int col = d * 8 + 2 * t;
+        dstO[g * 128 + col] = oAcc[d][0];
+        dstO[g * 128 + col + 1] = oAcc[d][1];
+        dstO[(g + 8) * 128 + col] = oAcc[d][2];
+        dstO[(g + 8) * 128 + col + 1] = oAcc[d][3];
+    }
+    __syncthreads();
+    for (int i = 0; i < 16; ++i) {
+        int rLocal = warp * 4 + (i >> 2), hLocal = i & 3;
+        if (rLocal < width) {
+            int r = slot * width + rLocal;
+            auto *dst = partial + ((r * QH + hBase + hLocal) * Splits + split) * (D + 2);
+            float4 v = *reinterpret_cast<const float4 *>(smem.o[warp] + i * 128 + lane * 4);
+            *reinterpret_cast<float2 *>(dst + lane * 4) = make_float2(v.x, v.y);
+            *reinterpret_cast<float2 *>(dst + lane * 4 + 2) = make_float2(v.z, v.w);
+            if (lane == 0) {
+                dst[D] = sM[warp][i];
+                dst[D + 1] = sL[warp][i];
+            }
+        }
+    }
 }
 #else
 __global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, int cap, int width, B *out) {
@@ -476,6 +723,16 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
     w.candidates = space.take<Result>(outputs * Top);
     w.tiles = space.take<Result>(outputs * Top * tileSlots);
 }
+#ifdef FASTMUSE_SM75
+void initDraftTuring() {
+    auto cfg = [](const void *fn) {
+        GPU(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    };
+    cfg((const void *)draftGroupedMma<8>);
+    cfg((const void *)draftGroupedMma<16>);
+    cfg((const void *)draftGroupedMma<32>);
+}
+#endif
 void appendDraft(Device &d, int m) {
     auto &w = d.draft;
     auto &a = d.t;
@@ -538,20 +795,21 @@ void appendDraft(Device &d, int m) {
             <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
     }
 }
-static void draftFfn(Device &d, DraftLayer &l, int m, bool warm) {
+static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool packedX = false) {
     auto &a = d.t;
 #ifdef FASTMUSE_SM75
     if (d.sent) {
         auto &peer = *d.peer;
+        const bool packMid = packSmallQ8(d.gg.draft, m);
         forkPeer(d);
-        draftGateUp(peer, peerNormBuffer(d), l.otherGate, peer.t.mid + F / 2, a.mid + F / 2, m);
+        draftGateUp(peer, peerNormBuffer(d), l.otherGate, peer.t.mid, a.mid, m, F / 2, packedX, packMid);
         GPU(cudaSetDevice(d.device));
-        draftGateUp(d, a.proj, l.gateup, a.mid, peer.t.mid, m);
+        draftGateUp(d, a.proj, l.gateup, a.mid, peer.t.mid, m, 0, packedX, packMid);
         barrierPeer(d);
         GPU(cudaSetDevice(peer.device));
-        draftLinear(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H);
+        draftLinear(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H, packMid);
         GPU(cudaSetDevice(d.device));
-        draftLinear(d, a.mid, l.down, a.proj, m, H / 2, F, H);
+        draftLinear(d, a.mid, l.down, a.proj, m, H / 2, F, H, packMid);
         joinPeer(d);
         return;
     }
@@ -579,11 +837,16 @@ void propose(Device &d, int batch, int width) {
         for (int j = 0; j < 2; j++) {
 #ifdef FASTMUSE_SM75
             B *peerIn = d.sent ? peerNormBuffer(d) : nullptr;
+            const bool packQ8 = d.sent && !l.kernel[j] && packSmallQ8(d.gg.draft, m);
 #else
             B *peerIn = nullptr;
+            constexpr bool packQ8 = false;
 #endif
-            normalize<>
-                <<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0, peerIn);
+            if (packQ8)
+                normalize<false, true><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, a.proj, 0, peerIn);
+            else
+                normalize<><<<m, 512, 0, stream>>>(
+                    a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0, peerIn);
             if (l.kernel[j]) {
                 densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
                 convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.x, w.dynamic, l.base[j], a.proj, width, 0,
@@ -593,34 +856,45 @@ void propose(Device &d, int batch, int width) {
 #ifdef FASTMUSE_SM75
                 if (d.sent) {
                     auto &peer = *d.peer;
+                    auto runDraftAttn = [&](Device &rank, B *qkvBuf, B *cacheBuf, B *outLocal, B *outMirror) {
+                        if (d.gg.target == GGLayout::Q8Tiles && width <= 8) {
+                            const int slots = partialSlotsTuring(rank);
+                            auto runMma = [&](auto count) {
+                                constexpr int splits = decltype(count)::value;
+                                draftGroupedMma<splits><<<dim3(batch * 4, splits), 64, 0, rank.stream>>>(
+                                    qkvBuf, cacheBuf, w.anchors, w.capacity, width, rank.t.partial);
+                                draftMerge<splits, true><<<16 * m, 128, 0, rank.stream>>>(
+                                    rank.t.partial, outLocal, outMirror);
+                            };
+                            if (batch == 1 && m * 32 <= slots)
+                                return runMma(std::integral_constant<int, 32>{});
+                            if (batch <= 2 && m * 16 <= slots)
+                                return runMma(std::integral_constant<int, 16>{});
+                            if (m * 8 <= slots)
+                                return runMma(std::integral_constant<int, 8>{});
+                        }
+                        if (m <= 16) {
+                            draftGrouped<4, true, 16><<<dim3(4 * m, 4), 256, 0, rank.stream>>>(
+                                qkvBuf, cacheBuf, w.anchors, w.capacity, width, outLocal, rank.t.partial,
+                                outMirror);
+                            draftMerge<4, true>
+                                <<<16 * m, 128, 0, rank.stream>>>(rank.t.partial, outLocal, outMirror);
+                        } else {
+                            draftGrouped<1, true, 16><<<4 * m, 256, 0, rank.stream>>>(
+                                qkvBuf, cacheBuf, w.anchors, w.capacity, width, outLocal, nullptr, outMirror);
+                        }
+                    };
                     forkPeer(d);
-                    draftLinear(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H, DraftQKV / 2);
+                    draftLinear(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H, DraftQKV / 2, packQ8);
                     positions<false, true><<<dim3(m, 6), 128, 0, peer.stream>>>(
                         peer.t.packed, l.qnorm, l.knorm, nullptr, w.anchors, w.capacity, width);
-                    if (m <= 16) {
-                        draftGrouped<4, true, 16><<<dim3(4 * m, 4), 256, 0, peer.stream>>>(
-                            peer.t.packed, peer.draft.layers[li].cache, w.anchors, w.capacity, width,
-                            peer.t.mid + Q / 2, peer.t.partial, a.attention + Q / 2);
-                        draftMerge<4, true><<<16 * m, 128, 0, peer.stream>>>(peer.t.partial, peer.t.mid + Q / 2,
-                                                                             a.attention + Q / 2);
-                    } else {
-                        draftGrouped<1, true, 16><<<4 * m, 256, 0, peer.stream>>>(
-                            peer.t.packed, peer.draft.layers[li].cache, w.anchors, w.capacity, width,
-                            peer.t.mid + Q / 2, nullptr, a.attention + Q / 2);
-                    }
+                    runDraftAttn(peer, peer.t.packed, peer.draft.layers[li].cache, peer.t.mid + Q / 2,
+                                 a.attention + Q / 2);
                     GPU(cudaSetDevice(d.device));
-                    draftLinear(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2);
+                    draftLinear(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2, packQ8);
                     positions<false, true><<<dim3(m, 6), 128, 0, stream>>>(a.packed, l.qnorm, l.knorm, nullptr,
                                                                            w.anchors, w.capacity, width);
-                    if (m <= 16) {
-                        draftGrouped<4, true, 16>
-                            <<<dim3(4 * m, 4), 256, 0, stream>>>(a.packed, l.cache, w.anchors, w.capacity,
-                                                                 width, a.attention, a.partial, peer.t.mid);
-                        draftMerge<4, true><<<16 * m, 128, 0, stream>>>(a.partial, a.attention, peer.t.mid);
-                    } else {
-                        draftGrouped<1, true, 16><<<4 * m, 256, 0, stream>>>(
-                            a.packed, l.cache, w.anchors, w.capacity, width, a.attention, nullptr, peer.t.mid);
-                    }
+                    runDraftAttn(d, a.packed, l.cache, a.attention, peer.t.mid);
                     barrierPeer(d);
                     GPU(cudaSetDevice(peer.device));
                     draftLinear(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H);
@@ -649,7 +923,7 @@ void propose(Device &d, int batch, int width) {
                     densePair(d, a.attention, l.o, l.otherO, a.proj, m, H, Q);
                 }
             } else {
-                draftFfn(d, l, m, false);
+                draftFfn(d, l, m, false, packQ8);
             }
             if (l.kernel[j])
                 convolve<<<dim3(H / 256, m), 256, 0, stream>>>(a.proj, w.dynamic, l.base[j], a.hidden, width,
