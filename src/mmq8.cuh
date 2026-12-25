@@ -204,6 +204,343 @@ __global__ __launch_bounds__(512, 1) void mmq8(const Q8Tile *__restrict__ a, con
     }
 }
 
+template <int GroupN> __device__ __forceinline__ void fp8TileCoordN(int tilesM, int tilesN, int &bm, int &bn) {
+    int linear = blockIdx.x, groupSize = GroupN * tilesM, groupId = linear / groupSize;
+    int firstN = groupId * GroupN, curGroupN = min(GroupN, tilesN - firstN), inGroup = linear % groupSize;
+    bn = firstN + (inGroup % curGroupN);
+    bm = inGroup / curGroupN;
+}
+
+template <int I2F_Pairs> __device__ __forceinline__ bool mmq8UseBias(int i, int z) {
+    int idx = i * 4 + z;
+    return (((idx + 1) * I2F_Pairs) / 32) == ((idx * I2F_Pairs) / 32);
+}
+
+__device__ __forceinline__ void immaInit(int d[2], unsigned a, unsigned b, int init) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};"
+                 : "=r"(d[0]), "=r"(d[1])
+                 : "r"(a), "r"(b), "r"(init), "r"(init));
+}
+
+// Four warps, 64x64 results each. Interleave IMMA and conversion of the
+// previous row. PipeMode 0 uses the simple loop, 1 overlaps rows and 2 also
+// moves the inter-tile barrier between the two halves of the warp tile.
+template <int K, bool Product, bool Dual>
+__global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a, const Q8Tile *__restrict__ w,
+                                                    B *__restrict__ local, B *__restrict__ remote, int m, int n,
+                                                    int stride) {
+    constexpr int Rows = 128, Cols = 128, Width = Product ? Cols / 2 : Cols;
+    constexpr int Groups = K / 32;
+    constexpr int Group = Product ? 4 : 8;
+    constexpr int PipeMode = K == Q ? 1 : (!Product && K == H ? 2 : 0);
+    constexpr int I2F_Pairs = K == Q ? 16 : (!Product && K == H ? 18 : 14);
+    constexpr bool MidBar = PipeMode == 2;
+    static_assert(Groups >= 2 && Groups % 2 == 0);
+    int bm, bn;
+    if constexpr (Product)
+        fp8TileCoordN<Group>((m + Rows - 1) / Rows, n / Cols, bm, bn);
+    else
+        fp8TileCoord<Group>((m + Rows - 1) / Rows, n / Cols, bm, bn);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 1, wn = warp & 1;
+
+    extern __shared__ uint4 sm[];
+    float *scales = reinterpret_cast<float *>(sm + 1024); // 2 * 256 floats = 2048 B
+    auto dataAddr = [&](int r, int c) -> unsigned {
+        return unsigned(__cvta_generic_to_shared(sm + r * 2 + (c ^ ((r >> 2) & 1))));
+    };
+
+    const int r0 = tid >> 1, r1 = r0 + 64, col = tid & 1, inT = r0 & 15;
+    const int t0 = r0 >> 4, t1 = r1 >> 4;
+    const Q8Tile *pa0 = a + min(bm * 8 + t0, (m - 1) / 16) * Groups;
+    const Q8Tile *pa1 = a + min(bm * 8 + t1, (m - 1) / 16) * Groups;
+    const int w0Idx = bn * (Width / 16) + t0;
+    const int w1Idx = bn * (Width / 16) + (Product ? ((t1 - 4) + n / 32) : t1);
+    const Q8Tile *pw0 = w + w0Idx * Groups;
+    const Q8Tile *pw1 = w + w1Idx * Groups;
+
+    const uint8_t *pA0 = reinterpret_cast<const uint8_t *>(pa0->q[inT]) + col * 16;
+    const uint8_t *pA1 = reinterpret_cast<const uint8_t *>(pa1->q[inT]) + col * 16;
+    const uint8_t *pB0 = reinterpret_cast<const uint8_t *>(pw0->q[inT]) + col * 16;
+    const uint8_t *pB1 = reinterpret_cast<const uint8_t *>(pw1->q[inT]) + col * 16;
+    const uint8_t *pS0 = reinterpret_cast<const uint8_t *>(((col == 0) ? pa0 : pw0)->d + inT);
+    const uint8_t *pS1 = reinterpret_cast<const uint8_t *>(((col == 0) ? pa1 : pw1)->d + inT);
+
+    const unsigned stA0 = dataAddr(r0, col);
+    auto permA = [](int r) { return (r & ~31) + (r & 7) * 4 + ((r & 31) >> 3); };
+    auto permB = [](int r) { return 128 + (r & ~31) + ((r >> 1) & 3) * 8 + ((r >> 3) & 3) * 2 + (r & 1); };
+    const int sr0 = (col == 0) ? permA(r0) : permB(r0);
+
+    const unsigned la0 = dataAddr(wm * 64 + lane, 0), la0H = la0 ^ 16u;
+    const unsigned lb0 = dataAddr(128 + wn * 32 + lane, 0), lb0H = lb0 ^ 16u;
+    const int sOffA0 = wm * 64 + (lane >> 2) * 4;
+    const int sOffB0 = 128 + wn * 32 + (lane & 3) * 8;
+
+    float acc[8][8][2] = {};
+    uint4 rA0, rA1, rB0, rB1;
+    uint16_t rS0, rS1;
+
+    auto fetch = [&]() {
+        rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
+        rA1 = __ldg(reinterpret_cast<const uint4 *>(pA1));
+        rB0 = __ldg(reinterpret_cast<const uint4 *>(pB0));
+        rB1 = __ldg(reinterpret_cast<const uint4 *>(pB1));
+        rS0 = __ldg(reinterpret_cast<const uint16_t *>(pS0));
+        rS1 = __ldg(reinterpret_cast<const uint16_t *>(pS1));
+        pA0 += sizeof(Q8Tile);
+        pA1 += sizeof(Q8Tile);
+        pB0 += sizeof(Q8Tile);
+        pB1 += sizeof(Q8Tile);
+        pS0 += sizeof(Q8Tile);
+        pS1 += sizeof(Q8Tile);
+    };
+    auto put = [&](unsigned noff, int nst) {
+        unsigned sb = stA0 + noff;
+        fp8StU4(sb, rA0);
+        fp8StU4(sb + 2048u, rA1);
+        fp8StU4(sb + 4096u, rB0);
+        fp8StU4(sb + 6144u, rB1);
+        float *scDst = scales + nst * 256 + sr0;
+        scDst[0] = __half2float(__ushort_as_half(rS0));
+        scDst[64] = __half2float(__ushort_as_half(rS1));
+    };
+
+    // The 32-term INT8 dot product fits inside +/- 2^19. Biasing the
+    // accumulator at 1.5 * 2^23 makes each integer step one FP32 ULP.
+    constexpr int Offset = 0x4b400000;
+    auto doHalfStd = [&](int nb, const unsigned al[8], const unsigned ah[8], const unsigned bl[4],
+                         const unsigned bh[4], const float s[8], const float t[4][2], bool doPut, int putRow,
+                         unsigned noff, int nst) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (doPut && i == putRow)
+                put(noff, nst);
+            int v[4][2];
+            float sc0[4], sc1[4];
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool bias = mmq8UseBias<I2F_Pairs>(i, z);
+                immaInit(v[z], al[i], bl[z], bias ? Offset : 0);
+                sc0[z] = s[i] * t[z][0];
+                sc1[z] = s[i] * t[z][1];
+            }
+#pragma unroll
+            for (int z = 0; z < 4; ++z)
+                imma(v[z], ah[i], bh[z]);
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool bias = mmq8UseBias<I2F_Pairs>(i, z);
+                acc[i][nb * 4 + z][0] +=
+                    (bias ? __int_as_float(v[z][0]) - __int_as_float(Offset) : float(v[z][0])) * sc0[z];
+                acc[i][nb * 4 + z][1] +=
+                    (bias ? __int_as_float(v[z][1]) - __int_as_float(Offset) : float(v[z][1])) * sc1[z];
+            }
+        }
+    };
+
+    auto doHalfPipe = [&](int nb, const unsigned al[8], const unsigned ah[8], const unsigned bl[4],
+                          const unsigned bh[4], const float s[8], const float t[4][2], bool doPut, int putRow,
+                          unsigned noff, int nst) {
+        int vp[4][2];
+        float scp0[4], scp1[4];
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            const bool bias = mmq8UseBias<I2F_Pairs>(0, z);
+            immaInit(vp[z], al[0], bl[z], bias ? Offset : 0);
+            scp0[z] = s[0] * t[z][0];
+            scp1[z] = s[0] * t[z][1];
+        }
+#pragma unroll
+        for (int z = 0; z < 4; ++z)
+            imma(vp[z], ah[0], bh[z]);
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            if (doPut && i == putRow)
+                put(noff, nst);
+            int vc[4][2];
+            float scc0[4], scc1[4];
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool bias = mmq8UseBias<I2F_Pairs>(i, z);
+                immaInit(vc[z], al[i], bl[z], bias ? Offset : 0);
+                scc0[z] = s[i] * t[z][0];
+                scc1[z] = s[i] * t[z][1];
+            }
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const bool biasP = mmq8UseBias<I2F_Pairs>(i - 1, z);
+                acc[i - 1][nb * 4 + z][0] +=
+                    (biasP ? __int_as_float(vp[z][0]) - __int_as_float(Offset) : float(vp[z][0])) * scp0[z];
+                acc[i - 1][nb * 4 + z][1] +=
+                    (biasP ? __int_as_float(vp[z][1]) - __int_as_float(Offset) : float(vp[z][1])) * scp1[z];
+                imma(vc[z], ah[i], bh[z]);
+                vp[z][0] = vc[z][0];
+                vp[z][1] = vc[z][1];
+                scp0[z] = scc0[z];
+                scp1[z] = scc1[z];
+            }
+        }
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            const bool biasP = mmq8UseBias<I2F_Pairs>(7, z);
+            acc[7][nb * 4 + z][0] +=
+                (biasP ? __int_as_float(vp[z][0]) - __int_as_float(Offset) : float(vp[z][0])) * scp0[z];
+            acc[7][nb * 4 + z][1] +=
+                (biasP ? __int_as_float(vp[z][1]) - __int_as_float(Offset) : float(vp[z][1])) * scp1[z];
+        }
+    };
+
+    fetch();
+    put(0u, 0);
+    __syncthreads();
+    if constexpr (MidBar)
+        fetch(); // pre-fetch j = 1
+
+#pragma unroll 1
+    for (int j = 0; j < Groups; ++j) {
+        const int st = j & 1;
+        const unsigned off = unsigned(st) * 8192u;
+        const unsigned noff = off ^ 8192u;
+        const float *sc = scales + st * 256;
+        const bool hasNext = (j + 1 < Groups);
+        const bool hasNext2 = (j + 2 < Groups);
+
+        if constexpr (!MidBar) {
+            if (hasNext)
+                fetch();
+        }
+
+        const unsigned la = la0 + off, laH = la0H + off;
+        const unsigned lb = lb0 + off, lbH = lb0H + off;
+
+        unsigned al[8], ah[8];
+        fp8LdM4(al, la);
+        fp8LdM4(ah, laH);
+        fp8LdM4(al + 4, la + 1024u);
+        fp8LdM4(ah + 4, laH + 1024u);
+        alignas(16) float s[8];
+        *reinterpret_cast<float4 *>(s) = *reinterpret_cast<const float4 *>(sc + sOffA0);
+        *reinterpret_cast<float4 *>(s + 4) = *reinterpret_cast<const float4 *>(sc + sOffA0 + 32);
+
+        if constexpr (MidBar) {
+            {
+                unsigned bl[4], bh[4];
+                fp8LdM4(bl, lb);
+                fp8LdM4(bh, lbH);
+                alignas(16) float t[4][2];
+                const float *tb = sc + sOffB0;
+                *reinterpret_cast<float4 *>(&t[0][0]) = *reinterpret_cast<const float4 *>(tb);
+                *reinterpret_cast<float4 *>(&t[2][0]) = *reinterpret_cast<const float4 *>(tb + 4);
+                doHalfPipe(0, al, ah, bl, bh, s, t, hasNext, 6, noff, st ^ 1);
+            }
+            {
+                unsigned bl[4], bh[4];
+                fp8LdM4(bl, lb + 2048u);
+                fp8LdM4(bh, lbH + 2048u);
+                alignas(16) float t[4][2];
+                const float *tb = sc + sOffB0 + 64;
+                *reinterpret_cast<float4 *>(&t[0][0]) = *reinterpret_cast<const float4 *>(tb);
+                *reinterpret_cast<float4 *>(&t[2][0]) = *reinterpret_cast<const float4 *>(tb + 4);
+                if (hasNext)
+                    __syncthreads();
+                if (hasNext2)
+                    fetch();
+                doHalfPipe(1, al, ah, bl, bh, s, t, false, 0, 0u, 0);
+            }
+        } else {
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+                unsigned bl[4], bh[4];
+                fp8LdM4(bl, lb + unsigned(nb) * 2048u);
+                fp8LdM4(bh, lbH + unsigned(nb) * 2048u);
+                alignas(16) float t[4][2];
+                const float *tb = sc + sOffB0 + nb * 64;
+                *reinterpret_cast<float4 *>(&t[0][0]) = *reinterpret_cast<const float4 *>(tb);
+                *reinterpret_cast<float4 *>(&t[2][0]) = *reinterpret_cast<const float4 *>(tb + 4);
+                if constexpr (PipeMode == 1)
+                    doHalfPipe(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, 4, noff, st ^ 1);
+                else
+                    doHalfStd(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, 4, noff, st ^ 1);
+            }
+            if (hasNext)
+                __syncthreads();
+        }
+    }
+
+    // Single-pass epilogue with packed 32-bit SMEM stores (STS.32)
+    __syncthreads();
+    auto *tile = reinterpret_cast<B *>(sm);
+    auto swiz = [](int r, int c) { return ((r & 3) * 8) ^ c; };
+    const int wc0 = wn * 32 + 2 * (lane & 3), wrBase = wm * 64 + (lane >> 2);
+    if constexpr (Product) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = wrBase + 8 * i;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                int c = wc0 + 8 * l;
+                B x0 = B(acc[i][l][0]), y0 = B(acc[i][l + 4][0]);
+                B x1 = B(acc[i][l][1]), y1 = B(acc[i][l + 4][1]);
+                float fx0 = float(x0), fx1 = float(x1);
+                float v0 = float(B(fx0 / (1.f + __expf(-fx0)) * float(y0)));
+                float v1 = float(B(fx1 / (1.f + __expf(-fx1)) * float(y1)));
+                *reinterpret_cast<__half2 *>(reinterpret_cast<__half *>(tile) + r * Width + swiz(r, c)) =
+                    __float22half2_rn(make_float2(v0, v1));
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int idx = k * 128 + tid, r = idx >> 3, c = (idx & 7) * 8, gr = bm * Rows + r;
+            uint4 v = *reinterpret_cast<uint4 *>(tile + r * Width + swiz(r, c));
+            int tileIndex = (bm * (Rows / 16) + r / 16) * (stride / 32) + bn * (Width / 32) + c / 32;
+            if ((gr & ~15) < m)
+                storeGroup<true>(v, reinterpret_cast<Q8Tile *>(local) + tileIndex,
+                                 reinterpret_cast<Q8Tile *>(remote) + tileIndex, r & 15);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = wrBase + 8 * i;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                int c = wc0 + 8 * l;
+                *reinterpret_cast<__nv_bfloat162 *>(tile + r * Cols + swiz(r, c)) =
+                    __floats2bfloat162_rn(acc[i][l][0], acc[i][l][1]);
+                *reinterpret_cast<__nv_bfloat162 *>(tile + r * Cols + swiz(r, c + Cols / 2)) =
+                    __floats2bfloat162_rn(acc[i][l + 4][0], acc[i][l + 4][1]);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            int idx = k * 128 + tid, r = idx >> 4, c = (idx & 15) * 8, gr = bm * Rows + r;
+            if (gr < m) {
+                uint4 v = *reinterpret_cast<uint4 *>(tile + r * Cols + swiz(r, c));
+                int pos = gr * stride + bn * Width + c;
+                *reinterpret_cast<uint4 *>(local + pos) = v;
+                if constexpr (Dual)
+                    *reinterpret_cast<uint4 *>(remote + pos) = v;
+            }
+        }
+    }
+}
+
+template <bool Product> constexpr int Q8SharedBytes = Product ? 18432 : 32768;
+
+template <int K, bool Product, bool Dual> void initQ8Projection() {
+    auto fn = mmq8_128t<K, Product, Dual>;
+    GPU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8SharedBytes<Product>));
+    GPU(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+}
+void initQ8Turing() {
+    initQ8Projection<H, true, true>();
+    initQ8Projection<F, false, true>();
+    initQ8Projection<H, false, false>();
+    initQ8Projection<Q, false, true>();
+    initQ8Projection<H * DraftLayers, false, true>();
+}
+
 template <int K, bool Product, bool Dual, bool PackedInput = false>
 void q8Project(Device &d, const __half *src, const uint8_t *w, void *out, void *mirror, int m, int n,
                int stride, int start) {
@@ -222,11 +559,17 @@ void q8Project(Device &d, const __half *src, const uint8_t *w, void *out, void *
     if constexpr (Product)
         start = (start / 32) * sizeof(Q8Tile) / sizeof(B);
     int grid = ((m + 127) / 128) * (n / 128);
+    auto *dstL = static_cast<B *>(out) + start;
+    auto *dstR = Dual ? static_cast<B *>(mirror) + start : nullptr;
+    if (grid > 68) {
+        mmq8_128t<K, Product, Dual><<<grid, 128, Q8SharedBytes<Product>, d.stream>>>(
+            a, reinterpret_cast<const Q8Tile *>(w), dstL, dstR, m, n, stride);
+        return;
+    }
     // Reuse the same memory for coalescing the epilogue.
     constexpr size_t shared = 2 * 128 * 4 * (32 + sizeof(float));
     static_assert(shared >= 128 * 128 * sizeof(B));
     mmq8<K, Product, Dual, 4>
-        <<<grid, 512, shared, d.stream>>>(a, reinterpret_cast<const Q8Tile *>(w), static_cast<B *>(out) + start,
-                                          Dual ? static_cast<B *>(mirror) + start : nullptr, m, n, stride);
+        <<<grid, 512, shared, d.stream>>>(a, reinterpret_cast<const Q8Tile *>(w), dstL, dstR, m, n, stride);
 }
 } // namespace

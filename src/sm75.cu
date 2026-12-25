@@ -761,9 +761,14 @@ void initFp8DirectTuring() {
     cfg((const void *)bf16GemmBf16_128<4, H, false, true>);
 }
 
+namespace {
+void initQ8Turing();
+}
+
 void createPlans(Device &d) {
     initAttentionTuring();
     initFp8DirectTuring();
+    initQ8Turing();
     d.plans = new DensePlans;
     GPU(cublasCreate(&d.plans->blas));
     GPU(cublasLtCreate(&d.plans->lt));
