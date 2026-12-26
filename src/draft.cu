@@ -1891,7 +1891,7 @@ void warmDense(Device &d, int m, int outputs) {
     // All layers share the tile buffer and read their own compressed blocks.
     if (d.gg.prefill || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
-        for (int n = d.gg.prefill ? GGPrefillMin : Fp8PanelMin; n <= m; n = panelRows(n + 1)) {
+        for (int n = d.gg.prefill ? GGPrefillMin : LongPanelMin; n <= m; n = panelRows(n + 1)) {
             project(d, l.qkv, t.x, t.packed, n);
             project(d, l.o, t.attention, t.proj, n);
             project(d, l.gateup, t.x, t.gateup, n);

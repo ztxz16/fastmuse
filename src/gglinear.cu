@@ -1,5 +1,5 @@
 #include <fastllm_runtime/paths.h>
-#include "core.h"
+#include "device.cuh"
 #include "ggdecode.cuh"
 #include <mma.h>
 
@@ -382,7 +382,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
 #ifndef FASTMUSE_SM75
                 // For short prompts MMA can reuse the original tiles without
                 // writing and rereading an expanded BF16 panel.
-                const int threshold = part->second.mma ? GGMmaPrefillMin : GGPrefillMin;
+                const int threshold = part->second.mma ? MmaPrefillMin : GGPrefillMin;
                 if (opts.prefill && d.gg.prefill && m >= threshold && k % 256 == 0 && !out.bias && !out.gelu &&
                     !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k, part->second.mma)) {
                     flrt::paths::hit(flrt::paths::Gemm);

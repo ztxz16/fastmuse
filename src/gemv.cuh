@@ -104,72 +104,23 @@ __global__ __launch_bounds__(128, 4) void GemvBF16FP8Cs128Kernel(const __nv_bflo
     }
 }
 
-#if FASTMUSE_SM == 120
-// Preserve BF16 activations on the ragged tail between GEMV and the
-// block-scaled FP8 path. E4M3 values, including subnormals, are exact in
-// both FP16 and BF16. Apply one FP32 scale per 128 terms.
+// Preserve BF16 activations for short FP8 projections. E4M3 values,
+// including subnormals, are exact in BF16.
 __device__ __forceinline__ unsigned fp8Pair(unsigned x) {
+#if __CUDA_ARCH__ < 890
+    // Move each E4M3 field into the corresponding BF16 field. A single
+    // non-FTZ multiply restores the bias (127 - 7), even for subnormals.
+    unsigned u = __byte_perm(x, 0, 0x4140);
+    unsigned v = ((u & 0x007f007f) << 4) | ((u & 0x00800080) << 8), out;
+    asm("fma.rn.bf16x2 %0,%1,%2,%3;" : "=r"(out) : "r"(v), "r"(0x7b807b80u), "r"(0u));
+    return out;
+#else
     __half2 v = __nv_cvt_fp8x2_to_halfraw2(static_cast<unsigned short>(x), __NV_E4M3);
     auto f = __half22float2(v);
     auto p = __floats2bfloat162_rn(f.x, f.y);
     return *reinterpret_cast<unsigned *>(&p);
-}
-template <int Warps>
-__global__ void fp8Short(const B *__restrict__ x, const uint8_t *__restrict__ w,
-                         const float *__restrict__ scale, B *y, int m, int n, int k) {
-    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4;
-    int col = blockIdx.x * 16 + g, row = 2 * (lane % 4);
-    float4 acc{};
-    for (int b = warp; b < k / 128; b += Warps) {
-        float s = scale[col / 128 * (k / 128) + b];
-        float4 d{};
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            int off = b * 128 + j * 64 + (lane % 4) * 16;
-            uint4 a = loadStreaming(w + size_t(col) * k + off);
-            uint4 z = loadStreaming(w + size_t(col + 8) * k + off);
-            auto *v = reinterpret_cast<const uint4 *>(x + min(g, m - 1) * k + off);
-            uint4 lo = v[0], hi = v[1];
-            auto dot = [&](unsigned u, unsigned p, unsigned x0, unsigned x1) {
-                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                    : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                    : "r"(fp8Pair(u)), "r"(fp8Pair(p)), "r"(fp8Pair(u >> 16)), "r"(fp8Pair(p >> 16)), "r"(x0),
-                      "r"(x1));
-            };
-            dot(a.x, z.x, lo.x, lo.y);
-            dot(a.y, z.y, lo.z, lo.w);
-            dot(a.z, z.z, hi.x, hi.y);
-            dot(a.w, z.w, hi.z, hi.w);
-        }
-        acc.x += d.x * s;
-        acc.y += d.y * s;
-        acc.z += d.z * s;
-        acc.w += d.w * s;
-    }
-    __shared__ float4 partial[Warps][32];
-    partial[warp][lane] = acc;
-    __syncthreads();
-    if (warp)
-        return;
-#pragma unroll
-    for (int i = 1; i < Warps; i++) {
-        float4 a = partial[i][lane];
-        acc.x += a.x;
-        acc.y += a.y;
-        acc.z += a.z;
-        acc.w += a.w;
-    }
-    if (row < m) {
-        y[row * n + col] = B(acc.x);
-        y[row * n + col + 8] = B(acc.z);
-    }
-    if (row + 1 < m) {
-        y[(row + 1) * n + col] = B(acc.y);
-        y[(row + 1) * n + col + 8] = B(acc.w);
-    }
-}
 #endif
+}
 
 // Expand two adjacent E4M3 values to half at 1/256 of their value, including
 // subnormals. Restore the combined exponent bias once per 128-wide dot product.
@@ -214,7 +165,7 @@ __device__ __forceinline__ void mma32(float4 &d, unsigned a, unsigned b, unsigne
 }
 
 // FP8 tensor core decode for a single tile of 8 to 16 rows.
-template <int BT, int WARPS>
+template <int BT, int WARPS, bool BF16 = false>
 __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
     const uint8_t *__restrict__ x, const uint8_t *__restrict__ w, const float *__restrict__ sx,
     const float *__restrict__ sw, __nv_bfloat16 *__restrict__ out, int B, int K, int N) {
@@ -249,7 +200,7 @@ __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
 
 #pragma unroll 1
     for (int g = warp; g < groups; g += WARPS) {
-        const float wScale = __ldg(swRow + g) * ScaleCorrection;
+        const float wScale = __ldg(swRow + g) * (BF16 ? 1.f : ScaleCorrection);
         const int nextG = g + WARPS;
         uint4 nw0a, nw1a, nw0b, nw1b;
         if (nextG < groups) {
@@ -263,16 +214,34 @@ __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
 #pragma unroll
         for (int bt = 0; bt < BT; ++bt) {
             float4 d = {0.f, 0.f, 0.f, 0.f};
-            uint4 lxa = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0);
-            uint4 lxb = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0 + 64);
-            mma32(d, lw0a.x, lw1a.x, lw0a.y, lw1a.y, lxa.x, lxa.y);
-            mma32(d, lw0a.z, lw1a.z, lw0a.w, lw1a.w, lxa.z, lxa.w);
-            mma32(d, lw0b.x, lw1b.x, lw0b.y, lw1b.y, lxb.x, lxb.y);
-            mma32(d, lw0b.z, lw1b.z, lw0b.w, lw1b.w, lxb.z, lxb.w);
-            int t0 = min(bt * 8 + quad * 2, B - 1);
-            int t1 = min(bt * 8 + quad * 2 + 1, B - 1);
-            float s0 = __ldg(sx + size_t(g) * B + t0) * wScale;
-            float s1 = __ldg(sx + size_t(g) * B + t1) * wScale;
+            float s0 = wScale, s1 = wScale;
+            if constexpr (BF16) {
+                auto *p = reinterpret_cast<const __nv_bfloat16 *>(x) + size_t(tok[bt]) * K + k0;
+                auto dot = [&](unsigned u, unsigned v, unsigned x0, unsigned x1) {
+                    mmaBF16(d, fp8Pair(u), fp8Pair(v), fp8Pair(u >> 16), fp8Pair(v >> 16), x0, x1);
+                };
+                auto four = [&](uint4 a, uint4 b, const __nv_bfloat16 *v) {
+                    auto lo = *reinterpret_cast<const uint4 *>(v);
+                    auto hi = *reinterpret_cast<const uint4 *>(v + 8);
+                    dot(a.x, b.x, lo.x, lo.y);
+                    dot(a.y, b.y, lo.z, lo.w);
+                    dot(a.z, b.z, hi.x, hi.y);
+                    dot(a.w, b.w, hi.z, hi.w);
+                };
+                four(lw0a, lw1a, p);
+                four(lw0b, lw1b, p + 64);
+            } else {
+                uint4 lxa = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0);
+                uint4 lxb = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0 + 64);
+                mma32(d, lw0a.x, lw1a.x, lw0a.y, lw1a.y, lxa.x, lxa.y);
+                mma32(d, lw0a.z, lw1a.z, lw0a.w, lw1a.w, lxa.z, lxa.w);
+                mma32(d, lw0b.x, lw1b.x, lw0b.y, lw1b.y, lxb.x, lxb.y);
+                mma32(d, lw0b.z, lw1b.z, lw0b.w, lw1b.w, lxb.z, lxb.w);
+                int t0 = min(bt * 8 + quad * 2, B - 1);
+                int t1 = min(bt * 8 + quad * 2 + 1, B - 1);
+                s0 = __ldg(sx + size_t(g) * B + t0) * wScale;
+                s1 = __ldg(sx + size_t(g) * B + t1) * wScale;
+            }
             sum[bt].x = fmaf(d.x, s0, sum[bt].x);
             sum[bt].y = fmaf(d.y, s1, sum[bt].y);
             sum[bt].z = fmaf(d.z, s0, sum[bt].z);
@@ -283,30 +252,5 @@ __global__ __launch_bounds__(WARPS * 32, 4) void Fp8DecodeNoSmemPrefetchKernel(
         lw0b = nw0b;
         lw1b = nw1b;
     }
-    __shared__ float4 sm[BT][WARPS][32];
-#pragma unroll
-    for (int bt = 0; bt < BT; ++bt)
-        sm[bt][warp][lane] = sum[bt];
-    __syncthreads();
-    if (warp < BT) {
-        int bt = warp;
-        float4 v = sm[bt][0][lane];
-#pragma unroll
-        for (int wIdx = 1; wIdx < WARPS; ++wIdx) {
-            float4 tmp = sm[bt][wIdx][lane];
-            v.x += tmp.x;
-            v.y += tmp.y;
-            v.z += tmp.z;
-            v.w += tmp.w;
-        }
-        int t0 = bt * 8 + quad * 2;
-        if (t0 < B) {
-            out[size_t(t0) * N + col + row] = __float2bfloat16_rn(v.x);
-            out[size_t(t0) * N + col + row + 8] = __float2bfloat16_rn(v.z);
-        }
-        if (t0 + 1 < B) {
-            out[size_t(t0 + 1) * N + col + row] = __float2bfloat16_rn(v.y);
-            out[size_t(t0 + 1) * N + col + row + 8] = __float2bfloat16_rn(v.w);
-        }
-    }
+    finishMma<WARPS>(sum, B, [&](int r, int c, float v) { out[r * N + c] = __float2bfloat16_rn(v); });
 }

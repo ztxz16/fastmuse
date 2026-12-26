@@ -33,10 +33,15 @@ bool checkProjection(int m, bool panel = false) {
     Device d;
     Matrix mat;
     B *result, *input = nullptr;
-    // Decode uses the original BF16 activations below eight rows. Supply
-    // exactly the same values as the scaled FP8 test fixture for comparison.
+    // Supply exactly the same values as the scaled FP8 fixture when the
+    // backend consumes the original BF16 activations.
     std::vector<B> activations;
-    if (m < 8 || panel) {
+#ifdef FASTMUSE_SM75
+    const bool bf16 = m < 8;
+#else
+    const bool bf16 = m < Fp8PackMin || panel;
+#endif
+    if (bf16) {
         activations.resize(m * k);
         for (int i = 0; i < m * k; ++i) {
             float v = (x[i] & 127) == 0x38 ? 1.f : 2.f;
@@ -44,7 +49,7 @@ bool checkProjection(int m, bool panel = false) {
         }
     }
     auto plan = [&] {
-        if (m < 8 || panel)
+        if (bf16)
             input = upload(arena, activations);
         if (panel)
             d.t.blasSpace = arena.take<B>(n * k);
@@ -132,7 +137,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
 #if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
-    if (!checkProjection(Fp8PanelMin, true))
+    if (!checkProjection(1) || !checkProjection(7) || !checkProjection(LongPanelMin, true))
         return 1;
 #endif
 #if FASTMUSE_SM == 120

@@ -294,7 +294,7 @@ constexpr int AttentionPrefillMin = 128;
 constexpr int AttentionPrefillMin = 257;
 #endif
 #ifndef FASTMUSE_SM75
-constexpr int GGPrefillMin = 128, GGMmaPrefillMin = 192;
+constexpr int GGPrefillMin = 128, MmaPrefillMin = 192;
 #if FASTMUSE_SM == 120
 constexpr int Fp8DownTile64Min = 65;
 #endif
@@ -304,12 +304,13 @@ constexpr int panelRows(int m) {
     return (m + step - 1) / step * step;
 }
 constexpr size_t PanelBytes = 128u << 20;
-constexpr int Fp8PanelMin = 896;
+constexpr int LongPanelMin = 896;
+constexpr int Fp8PackMin = FASTMUSE_SM < 89 ? 17 : 8;
 inline bool fp8Panel(const Device &d, int m) {
-    return FASTMUSE_SM < 89 && m >= Fp8PanelMin && !d.peer && d.gg.target == GGLayout::None;
+    return FASTMUSE_SM < 89 && m >= LongPanelMin && !d.peer && d.gg.target == GGLayout::None;
 }
 inline bool packActivation(const Device &d, int m) {
-    return m >= 8 && !d.peer && d.gg.target == GGLayout::None && !fp8Panel(d, m);
+    return m >= Fp8PackMin && !d.peer && d.gg.target == GGLayout::None && !fp8Panel(d, m);
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
 // Share one bounded expansion buffer and the same pre-recorded GEMMs

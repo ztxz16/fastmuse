@@ -102,22 +102,17 @@ __device__ __forceinline__ U lo4(U v, U bias) {
 __device__ __forceinline__ U lo8(U v) {
     return subtract((v & 0x007f007f) | 0x43004300u, (v & 0x00800080) | 0x43004300u);
 }
-__device__ __forceinline__ void mma(float4 &d, U a, U b, U c, U e, U x, U y) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-        : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
-}
 template <Type T> __device__ __forceinline__ float4 dot4(U a, U b, uint4 x) {
     float4 d = {};
     constexpr U bias = T == Q4_K ? 0x43004300u : 0x43084308u;
-    mma(d, lo4(a, bias), lo4(b, bias), lo4(a >> 4, bias), lo4(b >> 4, bias), x.x, x.y);
-    mma(d, lo4(a >> 8, bias), lo4(b >> 8, bias), lo4(a >> 12, bias), lo4(b >> 12, bias), x.z, x.w);
+    mmaBF16(d, lo4(a, bias), lo4(b, bias), lo4(a >> 4, bias), lo4(b >> 4, bias), x.x, x.y);
+    mmaBF16(d, lo4(a >> 8, bias), lo4(b >> 8, bias), lo4(a >> 12, bias), lo4(b >> 12, bias), x.z, x.w);
     return d;
 }
 __device__ __forceinline__ float4 dot8(uint4 a, uint4 x) {
     float4 d = {};
-    mma(d, lo8(a.x), lo8(a.y), lo8(a.x >> 8), lo8(a.y >> 8), x.x, x.y);
-    mma(d, lo8(a.z), lo8(a.w), lo8(a.z >> 8), lo8(a.w >> 8), x.z, x.w);
+    mmaBF16(d, lo8(a.x), lo8(a.y), lo8(a.x >> 8), lo8(a.y >> 8), x.x, x.y);
+    mmaBF16(d, lo8(a.z), lo8(a.w), lo8(a.z >> 8), lo8(a.w >> 8), x.z, x.w);
     return d;
 }
 __device__ __forceinline__ float halfBits(U i) {
@@ -235,37 +230,7 @@ __global__ void mul(const uint4 *__restrict__ data, const B *__restrict__ x, con
             }
         }
     }
-    __shared__ float4 tmp[R][W][32];
-    if constexpr (W > 1) {
-#pragma unroll
-        for (int r = 0; r < R; r++)
-            tmp[r][warp][lane] = total[r];
-        __syncthreads();
-        if (warp)
-            return;
-    }
-#pragma unroll
-    for (int t = 0; t < R; t++) {
-        auto acc = total[t];
-#pragma unroll
-        for (int i = 1; i < W; i++) {
-            auto b = tmp[t][i][lane];
-            acc.x += b.x;
-            acc.y += b.y;
-            acc.z += b.z;
-            acc.w += b.w;
-        }
-        int c = blockIdx.x * 16 + g;
-        int r = row + t * 8 + 2 * l;
-        if (r < m) {
-            out.put(r, c, acc.x);
-            out.put(r, c + 8, acc.z);
-        }
-        if (r + 1 < m) {
-            out.put(r + 1, c, acc.y);
-            out.put(r + 1, c + 8, acc.w);
-        }
-    }
+    finishMma<W>(total, m, [&](int r, int c, float v) { out.put(r, c, v); });
 }
 template <Type T> void launch(Device &d, const uint8_t *w, B *x, Output out, int m, int n, int k) {
     auto *weights = reinterpret_cast<const uint4 *>(w);

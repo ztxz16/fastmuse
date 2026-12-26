@@ -84,6 +84,19 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
     projectTuring(d, w, x, y, m);
 #else
     auto &a = d.t;
+    if (m < Fp8PackMin && (FASTMUSE_SM < 89 || (FASTMUSE_SM == 120 && m > 4))) {
+        auto *input = reinterpret_cast<const uint8_t *>(x);
+        if (m > 8)
+            Fp8DecodeNoSmemPrefetchKernel<2, 4, true>
+                <<<w.n / 16, 128, 0, d.stream>>>(input, w.w, nullptr, w.s, y, m, w.k, w.n);
+        else if (FASTMUSE_SM == 120 && w.n >= F)
+            Fp8DecodeNoSmemPrefetchKernel<1, 8, true>
+                <<<w.n / 16, 256, 0, d.stream>>>(input, w.w, nullptr, w.s, y, m, w.k, w.n);
+        else
+            Fp8DecodeNoSmemPrefetchKernel<1, 4, true>
+                <<<w.n / 16, 128, 0, d.stream>>>(input, w.w, nullptr, w.s, y, m, w.k, w.n);
+        return;
+    }
     if (m == 1)
         GemvBF16FP8Cs128Kernel<1, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
     else if (m == 2)
@@ -95,15 +108,8 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
         // for ragged tails instead of rereading the entire model per row.
         if (m <= 4)
             GemvBF16FP8Cs128Kernel<4, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
-#if FASTMUSE_SM == 120
-        else if (w.n >= F)
-            fp8Short<8><<<w.n / 16, 256, 0, d.stream>>>(x, w.w, w.s, y, m, w.n, w.k);
-        else
-            fp8Short<4><<<w.n / 16, 128, 0, d.stream>>>(x, w.w, w.s, y, m, w.n, w.k);
-#else
         else
             GemvBF16FP8Cs128Kernel<8, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
-#endif
     } else {
         if (x)
             groupQuant<false><<<(m * w.k + 511) / 512, 128, 0, d.stream>>>(x, a.quant, a.scales, m, w.k);

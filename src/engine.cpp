@@ -644,10 +644,16 @@ void Engine::warm() {
 #else
     // A later layer can use a different quantization than the first one.
     const int prefillRows = s.d.gg.prefill ? GGPrefillMin : 192;
+#ifdef FASTMUSE_PORTABLE
+    // Short chunks can reach the 64-row portable FP8 tile without
+    // reaching either of the larger prefill warmup shapes.
+    if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+        warmRows(33);
+#endif
     if (s.d.gg.prefill && maxRows < AttentionPrefillMin)
-        warmRows(GGMmaPrefillMin);
+        warmRows(MmaPrefillMin);
     if (fp8Panel(s.d, maxRows))
-        warmRows(Fp8PanelMin);
+        warmRows(LongPanelMin);
 #if FASTMUSE_SM == 120
     if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
         warmRows(Fp8DownTile64Min);
