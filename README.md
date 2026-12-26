@@ -115,7 +115,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 - 服务只监听回环地址。支持 `/health`、`/v1/models`、`/v1/capabilities`、`/metrics` 和 `/v1/chat/completions`。每个 HTTP 连接处理一个请求，发送 JSON 请求时请提供 Content-Length。
-- 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。已进入解码的请求每轮先执行一步，再处理一块待预填充输入。断开连接会释放槽位。满载返回 HTTP 503。
+- 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content`、`temperature`、`top_p`、`top_k`、`seed`。HTTP 默认使用 high 思考强度，`reasoning_effort` 可取 none、low、medium、high。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
 - 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。文本请求上限约 1 MiB，开启媒体时约 16 MiB，含请求头。

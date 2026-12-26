@@ -456,6 +456,24 @@ struct Server {
         }
         handle(x, line.substr(0, version), in.p.get() + at + 4, size);
     }
+    void flush(Client &x, Clock::time_point now) {
+        if (x.fd < 0 || x.sent >= x.out.n)
+            return;
+        auto n = send(x.fd, x.out.p.get() + x.sent, x.out.n - x.sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n == 0 || (errno != EAGAIN && errno != EINTR))
+                release(x);
+            return;
+        }
+        x.sent += n;
+        x.touched = now;
+        if (x.sent == x.out.n) {
+            x.sent = 0;
+            x.out.clear();
+            if (x.phase == Sending)
+                release(x);
+        }
+    }
     void network(bool busy) {
         events[0] = {listener, POLLIN, 0};
         int i = 1;
@@ -480,23 +498,7 @@ struct Server {
                 x.touched = now;
                 read(x);
             }
-            if (x.fd >= 0 && x.sent < x.out.n) {
-                auto n = send(x.fd, x.out.p.get() + x.sent, x.out.n - x.sent, MSG_NOSIGNAL);
-                if (n < 0 && errno != EAGAIN && errno != EINTR) {
-                    release(x);
-                    continue;
-                }
-                if (n > 0) {
-                    x.sent += n;
-                    x.touched = now;
-                }
-                if (x.sent == x.out.n) {
-                    x.sent = 0;
-                    x.out.clear();
-                    if (x.phase == Sending)
-                        release(x);
-                }
-            }
+            flush(x, now);
         }
         for (auto &x : clients)
             if (x.fd < 0 && events[0].revents & POLLIN) {
@@ -542,6 +544,10 @@ struct Server {
                     }
                     for (int j = 0; j < g.count && x.active; j++)
                         emit(x, g.ids[j]);
+                    // Send completed events before another slot's long prefill.
+                    // The next poll drains any remainder after a short write.
+                    if (x.stream)
+                        flush(x, Clock::now());
                 }
             }
             int m = 0;
