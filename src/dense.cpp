@@ -26,9 +26,11 @@ struct Plan {
             GPU(cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, tokens, k));
             GPU(cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, n, tokens, stride ? stride : n));
         };
-        // Keep the reduction order stable across prompt lengths. The shared
-        // buffer holds weights, so no part of it can serve as GEMM scratch.
-        layout(stride ? 4096 : m);
+        // The narrow down-projection panels benefit from wider tiles once
+        // there are enough token rows to fill the GPU. Only hint the search.
+        // Validate with the actual shape below and keep split-K disabled.
+        const int panelHint = k == F && m > 512 ? 16384 : 4096;
+        layout(stride ? panelHint : m);
         GPU(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t trans = CUBLAS_OP_T;
         GPU(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
