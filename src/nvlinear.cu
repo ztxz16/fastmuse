@@ -49,7 +49,7 @@ void nvLinear(Device &d, B *x, const void *weights, B *y, int m, int n, int k, b
         return;
     auto run = [&](auto size) {
         constexpr int R = decltype(size)::value;
-        constexpr int W = R == 4 ? 4 : 8;
+        constexpr int W = 8;
         nv::mul<R, W><<<dim3(n / 16, (m + 8 * R - 1) / (8 * R)), W * 32, 0, d.stream>>>(
             w, reinterpret_cast<const uint4 *>(x), y, m, n, k, factor);
     };

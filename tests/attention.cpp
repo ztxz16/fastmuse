@@ -7,9 +7,9 @@ using namespace fastmuse;
 namespace {
 // Zero Q and K give an exact uniform distribution. Put impulses on both
 // sides of each mask boundary so even a one-token error changes the result.
-template <typename Cache>
+template <typename Cache, int n = AttentionPrefillMin>
 bool checkMask(bool local) {
-    constexpr int n = AttentionPrefillMin, start = 2 * Window + 17;
+    constexpr int start = 2 * Window + 17;
     constexpr int pulses[] = {start - Window, start - Window + 1, start - 1, start + 1, start + n - 1};
     Device d{};
     d.batch = 2;
@@ -25,6 +25,8 @@ bool checkMask(bool local) {
         a.packed = mem.take<B>(n * Packed);
         a.attention = mem.take<B>(n * Q);
         a.partial = mem.take<float>(n * (32 * 130 + 2));
+        if constexpr (n < AttentionPrefillMin)
+            a.blasSpace = mem.take<char>(BlasBytes);
         a.mid = mem.take<B>(n * F);
     };
     plan();
@@ -155,6 +157,10 @@ int main() {
 #endif
     if (!checkMask<__nv_fp8_e4m3>(false))
         return 1;
+#if FASTMUSE_SM >= 80
+    if (!checkMask<B, 128>(true) || !checkMask<__nv_fp8_e4m3, 128>(false))
+        return 1;
+#endif
     for (bool local : {false, true}) {
         if (!checkMask<Native>(local))
             return 1;

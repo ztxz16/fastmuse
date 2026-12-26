@@ -603,8 +603,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
     float *scratch = a.partial;
 #if FASTMUSE_SM >= 80
-    // Keep a fixed reduction order across single-token and speculative decode.
-    if ((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin) && m <= 16) {
+    // Use the same KV partitioning for a decode row and its verification
+    // tree. At 16 slots the widest graph has 128 rows and fits in BLAS scratch.
+    constexpr int verifyRows = 128;
+    static_assert(verifyRows * 8 * Heads * 16 * (D + 2) * sizeof(float) <= BlasBytes);
+    if ((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin) && m <= verifyRows) {
         splits = 8;
         if (m * splits > 64)
             scratch = static_cast<float *>(a.blasSpace);

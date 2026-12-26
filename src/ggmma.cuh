@@ -252,9 +252,8 @@ template <Type T> void launch(Device &d, const uint8_t *w, B *x, Output out, int
                 mul<T, W, R><<<dim3(n / 16, blocks), W * 32, 0, d.stream>>>(
                     weights, R == 1 ? x : packed, reinterpret_cast<const float2 *>(sums), out, k, count);
             };
-            if constexpr (R == 4)
-                dot(std::integral_constant<int, 2>{});
-            else if (k == H)
+            // Partition K identically for ordinary and speculative batches.
+            if (k == H)
                 dot(std::integral_constant<int, 7>{});
             else
                 dot(std::integral_constant<int, 8>{});
