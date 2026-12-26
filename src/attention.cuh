@@ -29,9 +29,9 @@ storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales
     float vals[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
-        float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
-        vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
+        float ob = voltaRoundBF(oArr[i]);
+        float gp = voltaRoundBF(1.f / (1.f + expf(-gArr[i])));
+        vals[i] = voltaRoundBF(ob * gp);
     }
     if constexpr (FUSE_FP8_QUANT) {
         float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));

@@ -330,6 +330,12 @@ float *voltaPrefillScratch(const Device &d, size_t &bytes) {
     return reinterpret_cast<float *>(d.plans->weight);
 }
 
+B *voltaReplica(Device &d, Layer &layer) {
+    auto *p = d.plans->partner;
+    return p ? p->rank.model.layer[&layer - d.model.layer].cache : nullptr;
+}
+void verifyVoltaPair(Device &d, Device &aux, Layer &l, uint64_t *values, uint64_t *mail, uint64_t *slots,
+                     uint64_t *auxSlots, B *other, B *far);
 void attendVoltaReady(Device &d, Layer &l, bool local, B *out, B *mirror, cudaEvent_t ready,
                       B *remote0 = nullptr, B *remote1 = nullptr, uint64_t *values = nullptr);
 void attendVoltaPush(Device &d, Layer &l, int m, bool local, B *out, B *mirror, B *remote0, B *remote1,
@@ -340,7 +346,7 @@ void voltaPrefillRows(cudaStream_t stream, const B *qBase, int qStride, const B 
 
 // Partition queries by their causal lengths on device. The partner reads
 // the copied KV data and its own slice of the queries from local memory.
-bool voltaPrefillPair(Device &d, B *keys, int capacity, int m, bool local, B *out, B *mirror) {
+bool voltaPrefillPair(Device &d, B *keys, B *replica, int capacity, int m, bool local, B *out, B *mirror) {
     auto &p = *d.plans->partner;
     Device &rank = p.rank;
     size_t kv = size_t(capacity) * D;
@@ -352,16 +358,19 @@ bool voltaPrefillPair(Device &d, B *keys, int capacity, int m, bool local, B *ou
     size_t qElems = size_t(maxN) * (Q / 2);
     size_t rowElems = (size_t(m) * sizeof(Row) + sizeof(B) - 1) / sizeof(B);
     // Avoid staging an entire long cache for a small prompt or a short final chunk.
-    if (capacity > 32 * m || 2 * kv + qElems + rowElems > size_t(rank.plans->maxRows) * F)
+    size_t staging = replica ? 0 : 2 * kv;
+    if (capacity > 32 * m || staging + qElems + rowElems > size_t(rank.plans->maxRows) * F)
         return false;
-    auto *cache = reinterpret_cast<B *>(rank.plans->converted);
-    auto *qBuf = cache + 2 * kv;
+    auto *work = reinterpret_cast<B *>(rank.plans->converted);
+    auto *cache = replica ? replica : work;
+    auto *qBuf = work + staging;
     auto *rowBuf = reinterpret_cast<Row *>(qBuf + qElems);
     auto fan = d.plans->attention;
     GPU(cudaEventRecord(p.ready, d.stream));
     GPU(cudaSetDevice(rank.device));
     GPU(cudaStreamWaitEvent(rank.stream, p.ready, 0));
-    GPU(cudaMemcpyAsync(cache, keys, 2 * kv * sizeof(B), cudaMemcpyDeviceToDevice, rank.stream));
+    if (!replica)
+        GPU(cudaMemcpyAsync(cache, keys, 2 * kv * sizeof(B), cudaMemcpyDeviceToDevice, rank.stream));
     GPU(cudaMemcpy2DAsync(qBuf, (Q / 2) * sizeof(B), d.t.packed, (Packed / 2) * sizeof(B), (Q / 2) * sizeof(B),
                           maxN, cudaMemcpyDeviceToDevice, rank.stream));
     GPU(cudaMemcpyAsync(rowBuf, d.t.row, size_t(m) * sizeof(Row), cudaMemcpyDeviceToDevice, rank.stream));
@@ -808,7 +817,7 @@ template <class T> __global__ void transposeMiddle(T *v, size_t quarter) {
         v[2 * quarter + i] = x;
     }
 }
-// TP4 Down and QKVG store each group of eight output columns in K=64 stripes.
+// TP4 Down, GateUp and QKVG store each group of eight output columns in K=64 stripes.
 // Each CTA permutes one 16-byte plane (or all four scales) in place.
 template <int K, class T, int Planes> __global__ void stripeProjection4(T *data) {
     constexpr int stripes = K / 64;
@@ -852,6 +861,17 @@ static void setupPartner(Device &d, Device &r, bool right) {
         a.t.x = p->scratch.take<B>(size_t(m) * (d.draft.loaded() ? H * DraftLayers : F));
         a.t.mid = p->scratch.take<B>(size_t(m) * F);
         planTuring(a, p->scratch, m, true, false, true);
+        // Four-row verification needs a local KV read on each partner. Only
+        // mirror aligned single-slot caches, with a 1 GiB budget per partner.
+        const int cap = r.model.layer[3].cap, ring = r.model.layer[0].cap;
+        size_t bytes = (size_t(GlobalLayers) * cap + size_t(L - GlobalLayers) * ring) * 2 * D * sizeof(B);
+        if (r.nvTarget && d.draft.loaded() && d.batch == 1 && cap > 8192 && !((cap | ring) & 15) &&
+            bytes <= (size_t(1) << 30)) {
+            for (int i = 0; i < L; ++i)
+                a.model.layer[i].cache = p->scratch.take<B>(size_t(r.model.layer[i].cap) * 2 * D);
+            a.t.packed = p->scratch.take<B>(8 * (Packed / 2));
+            a.t.row = p->scratch.take<Row>(8);
+        }
     };
     allocate();
     p->scratch.reserve();
@@ -876,6 +896,11 @@ static void setupPartner(Device &d, Device &r, bool right) {
         stripeProjection4<K, uint4, 2><<<dim3(n / 8, 2), 256, 0, r.stream>>>(reinterpret_cast<uint4 *>(w));
         stripeProjection4<K, unsigned, 1><<<n / 8, 256, 0, r.stream>>>(reinterpret_cast<unsigned *>(s));
     };
+    auto gatePair = [&](uint8_t *w, uint8_t *scales) {
+        pair(w, size_t(F) * (H / 2));
+        pair(scales, size_t(F) * (H / 16));
+        stripe(std::integral_constant<int, H>{}, F, w, scales);
+    };
     if (d.nvTarget) {
         for (auto &l : d.model.layer) {
             stripe(std::integral_constant<int, F>{}, H / 2, right ? l.down.other : l.down.w,
@@ -883,8 +908,7 @@ static void setupPartner(Device &d, Device &r, bool right) {
             stripe(std::integral_constant<int, H>{}, Packed / 2, right ? l.qkv.other : l.qkv.w,
                    right ? l.qkv.otherS4 : l.qkv.s4);
             auto &w = l.gateup;
-            pair(right ? w.other : w.w, size_t(F) * (H / 2));
-            pair(right ? w.otherS4 : w.s4, size_t(F) * (H / 16));
+            gatePair(right ? w.other : w.w, right ? w.otherS4 : w.s4);
         }
     } else {
         for (auto &l : d.model.layer) {
@@ -913,8 +937,8 @@ static void setupPartner(Device &d, Device &r, bool right) {
             for (auto &l : d.draft.layers) {
                 stripe(std::integral_constant<int, F>{}, H / 2, right ? l.down4.other : l.down4.w,
                        right ? l.down4.otherS : l.down4.s);
-                pair(right ? l.gateup4.other : l.gateup4.w, size_t(F) * (H / 2));
-                pair(right ? l.gateup4.otherS : l.gateup4.s, size_t(F) * (H / 16));
+                auto &g = l.gateup4;
+                gatePair(right ? g.other : g.w, right ? g.otherS : g.s);
             }
         } else {
             for (auto &l : d.draft.layers)
@@ -2040,7 +2064,7 @@ void prefillNVFP4(Device &d, const B *x, const uint8_t *w, const uint8_t *s, flo
         int gap = Product ? (n - cols) / 2 : 0;
         const uint8_t *wSrc = w + size_t(offset) * (k >> 1);
         const uint8_t *sSrc = s + size_t(offset) * (k >> 4);
-        if ((k == F && n == H / 4) || (Target && k == H && n == Packed / 4))
+        if ((k == F && n == H / 4) || (Product && n == F / 2) || (Target && k == H && n == Packed / 4))
             expandStripeNVFP4<true>
                 <<<dim3(k / 256, cols / 8), 128, 0, d.stream>>>(wSrc, sSrc, p.weight, cols, k, gap);
         else
@@ -2099,6 +2123,11 @@ void localLinearNVFP4(Device &d, const B *x, const uint8_t *w, const uint8_t *s,
                 <<<cols / 4, 256, 0, d.stream>>>(x, w, s, scale2, y, mirror, cols, k);
             return;
         }
+        if (Product && n == F / 2) {
+            nvfp4Dot4<true, false, false, false, 2, true>
+                <<<cols / 4, 256, 0, d.stream>>>(x, w, s, scale2, y, mirror, cols, k, fan);
+            return;
+        }
         if (Product || k == F)
             nvfp4Dot4<Product, false, false, false, 2>
                 <<<(cols + 3) / 4, 256, 0, d.stream>>>(x, w, s, scale2, y, mirror, cols, k, fan);
@@ -2116,6 +2145,11 @@ void localLinearNVFP4(Device &d, const B *x, const uint8_t *w, const uint8_t *s,
         constexpr int MinB = (M == 8) ? 4 : 3;
         dim3 grid1(n / (Product ? 16 : 8) + stage.extra(), (m + M - 1) / M);
         if constexpr (Product) {
+            if (n == F / 2) {
+                batchDotNVFP4<true, false, H, M, MinB, Push, false, true>
+                    <<<grid1, 256, 0, d.stream>>>(x, w, s, scale2, y, m, n, stride, mirror, fan, stage);
+                return;
+            }
             batchDotNVFP4<true, false, H, M, MinB, Push>
                 <<<grid1, 256, 0, d.stream>>>(x, w, s, scale2, y, m, n, stride, mirror, fan, stage);
         } else {
@@ -2430,10 +2464,9 @@ __global__ __launch_bounds__(832, Preload ? 1 : 2) void normResidual832(
         pw1 = __ldg(reinterpret_cast<const float4 *>(postWeight) + tid * 2 + 1);
     }
     auto addPost = [&](float2 p, unsigned hbits, float wx, float wy) -> MusePair {
-        MusePair post = __floats2bfloat162_rn(p.x * scale * wx, p.y * scale * wy);
+        float2 b = make_float2(voltaRoundBF(p.x * scale * wx), voltaRoundBF(p.y * scale * wy));
         float2 a = __bfloat1622float2(*reinterpret_cast<const MusePair *>(&hbits));
-        float2 b = __bfloat1622float2(post);
-        return __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+        return voltaRoundBF2(a.x + b.x, a.y + b.y);
     };
     MusePair r0 = addPost(p0, hv.x, pw0.x, pw0.y);
     MusePair r1 = addPost(p1, hv.y, pw0.z, pw0.w);
@@ -2467,12 +2500,12 @@ __global__ __launch_bounds__(832, Preload ? 1 : 2) void normResidual832(
         nw1 = __ldg(reinterpret_cast<const float4 *>(nextWeight) + tid * 2 + 1);
     }
     auto normOut = [&](float2 y, float wx, float wy) -> unsigned {
-        MusePair n = __floats2bfloat162_rn(y.x * scale2 * wx, y.y * scale2 * wy);
+        float a = voltaRoundBF(y.x * scale2 * wx), b = voltaRoundBF(y.y * scale2 * wy);
         if constexpr (Half) {
-            __half2 h = __float22half2_rn(__bfloat1622float2(n));
+            __half2 h = __floats2half2_rn(a, b);
             return *reinterpret_cast<const unsigned *>(&h);
         }
-        return *reinterpret_cast<const unsigned *>(&n);
+        return __byte_perm(__float_as_uint(a), __float_as_uint(b), 0x7632);
     };
     uint4 outN = make_uint4(normOut(y0, nw0.x, nw0.y), normOut(y1, nw0.z, nw0.w), normOut(y2, nw1.x, nw1.y),
                             normOut(y3, nw1.z, nw1.w));
@@ -2614,6 +2647,12 @@ void preloadNorm() {
     load(nvfp4Dot4<false, false, false, false, 2>);
     load(nvfp4Dot4<false, false, false, false, 2, true>);
     load(nvfp4Dot4<true, false, false, false, 2>);
+    load(nvfp4Dot4<true, false, false, false, 2, true>);
+    load(nvfp4Dot4<true, true, false, false, 2, true>);
+    load(batchDotNVFP4<true, false, H, 8, 4, false, false, true>);
+    load(batchDotNVFP4<true, false, H, 16, 3, false, false, true>);
+    load(batchDotNVFP4<true, false, H, 8, 4, true, false, true>);
+    load(batchDotNVFP4<true, false, H, 16, 3, true, false, true>);
     load(nvfp4Dot4<false, true, false, false, 1>);
     load(nvfp4Dot4<false, true, false, false, 2>);
     load(nvfp4Dot4<false, true, false, false, 2, true>);
@@ -2876,6 +2915,8 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
     }
     const bool push = d.plans->pushDecode;
     const bool pushB = d.plans->pushBatch;
+    const bool share =
+        !Ffn && pushB && m == 8 && left.model.layer[index].cache && right.model.layer[index].cache;
     if (first || (!push && !pushB)) {
         GPU(cudaEventRecord(d.sent, d.stream));
         auto start = [&](Device &rank, B *x) {
@@ -2883,6 +2924,9 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
             GPU(cudaStreamWaitEvent(rank.stream, d.sent, 0));
             if (first) {
                 copyPeerBytes(rank, d.t.x, x, m * H / 8);
+                if (share && rank.device >= 2)
+                    copyPeerBytes(rank, reinterpret_cast<const B *>(d.t.row), reinterpret_cast<B *>(rank.t.row),
+                                  m);
                 if (pushB && d.nvTarget)
                     copyPeerBytes(rank, d.t.hidden, rank.device == 1 ? peerResidual(peer, m) : rank.t.hidden,
                                   m * H / 8);
@@ -2922,27 +2966,29 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
                 return reinterpret_cast<B *>(d.plans->norm.rank[(rank.device + delta) % 4]) + off;
             };
             NormStage stage{};
-            // For fused O, the two ranks without heads staged the weights at receive time.
-            if (rank.device && (Ffn || !fuse || rank.device == 1))
+            // Only receive-only ranks already staged the norm vectors.
+            if (rank.device && (Ffn || !fuse || share || rank.device == 1))
                 stage = {Ffn ? l.out : l.post, Ffn ? (&l)[1].pre : l.ff,
                          reinterpret_cast<float *>(rank.plans->weight)};
             localLinearNVFP4<false, true, true>(rank, rank.t.mid, w, s4, w2.scale2, rank.t.proj + off, m, n2,
                                                 w2.k, H, slot(1), true, false, {slot(2), slot(3)}, true, stage);
         };
         if constexpr (!Ffn) {
-            // Scatter the local Q and K while the partner publishes V and the gates.
+            // During paired verification the two producers exchange QK and
+            // V/gates in their epilogues. Both keep their own result in place.
+            static_assert(TuringSmallRows * (Packed / 16) >= 8 * (Packed / 8));
             GPU(cudaSetDevice(right.device));
             if (nv4)
                 localLinearNVFP4<false, true, true>(
-                    right, right.t.x, wR, s4R, w1.scale2, nullptr, m, n1, w1.k, Packed / 4,
-                    reinterpret_cast<B *>(peer.plans->exchange + BatchVal), halfIn1);
+                    right, right.t.x, wR, s4R, w1.scale2, share ? right.t.proj : nullptr, m, n1, w1.k,
+                    Packed / 4, reinterpret_cast<B *>(peer.plans->exchange + BatchVal), halfIn1);
             else
                 localLinear<true, false, true>(right, right.t.x, wR, sR, nullptr, m, n1, w1.k, Packed / 4,
                                                reinterpret_cast<B *>(peer.plans->exchange + BatchVal), halfIn1);
             GPU(cudaSetDevice(left.device));
             if (nv4)
                 localLinearNVFP4<false, true, true>(
-                    left, left.t.x, wL, s4L, w1.scale2, nullptr, m, n1, w1.k, Packed / 4,
+                    left, left.t.x, wL, s4L, w1.scale2, share ? left.t.proj : nullptr, m, n1, w1.k, Packed / 4,
                     reinterpret_cast<B *>(d.plans->exchange + BatchVal), halfIn1);
             else
                 localLinear<true, false, true>(left, left.t.x, wL, sL, nullptr, m, n1, w1.k, Packed / 4,
@@ -2952,24 +2998,38 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
             };
             GPU(cudaSetDevice(peer.device));
             if (nv4)
-                localLinearNVFP4<false, false, true>(peer, peer.t.hidden, w1.other, w1.otherS4, w1.scale2,
-                                                     peer.t.packed, m, n1, w1.k, stride1, nullptr, halfIn1);
+                localLinearNVFP4<false, true, true>(
+                    peer, peer.t.hidden, w1.other, w1.otherS4, w1.scale2, peer.t.packed, m, n1, w1.k, stride1,
+                    share ? reinterpret_cast<B *>(right.plans->exchange + BatchVal) : nullptr, halfIn1);
             else
                 localLinear<true, false>(peer, peer.t.hidden, w1.other, w1.otherScales, peer.t.packed, m, n1,
                                          w1.k, stride1, nullptr, halfIn1);
-            attendVoltaPush(peer, peer.model.layer[index], m, localLayer(index), peer.t.mid + Q / 2,
-                            attnEx(d, Q / 2), attnEx(left, Q / 2), attnEx(right, Q / 2),
-                            peer.plans->exchange + BatchVal, fuse ? peer.plans->exchange + BatchAttn : nullptr);
+            auto pair = [&](Device &rank, Device &aux, Device &other, Device &far, int off) {
+                verifyVoltaPair(rank, aux, rank.model.layer[index], rank.plans->exchange + BatchVal,
+                                aux.plans->exchange + BatchVal, rank.plans->exchange + BatchAttn,
+                                aux.plans->exchange + BatchAttn, attnEx(other, off), attnEx(far, off));
+            };
+            if (share)
+                pair(peer, right, d, left, Q / 2);
+            else
+                attendVoltaPush(peer, peer.model.layer[index], m, localLayer(index), peer.t.mid + Q / 2,
+                                attnEx(d, Q / 2), attnEx(left, Q / 2), attnEx(right, Q / 2),
+                                peer.plans->exchange + BatchVal,
+                                fuse ? peer.plans->exchange + BatchAttn : nullptr);
             GPU(cudaSetDevice(d.device));
             if (nv4)
-                localLinearNVFP4<false, false, true>(d, d.t.x, w1.w, w1.s4, w1.scale2, d.t.packed, m, n1, w1.k,
-                                                     stride1, nullptr, halfIn1);
+                localLinearNVFP4<false, true, true>(
+                    d, d.t.x, w1.w, w1.s4, w1.scale2, d.t.packed, m, n1, w1.k, stride1,
+                    share ? reinterpret_cast<B *>(left.plans->exchange + BatchVal) : nullptr, halfIn1);
             else
                 localLinear<true, false>(d, d.t.x, w1.w, w1.s, d.t.packed, m, n1, w1.k, stride1, nullptr,
                                          halfIn1);
-            attendVoltaPush(d, d.model.layer[index], m, localLayer(index), d.t.mid, attnEx(peer, 0),
-                            attnEx(left, 0), attnEx(right, 0), d.plans->exchange + BatchVal,
-                            fuse ? d.plans->exchange + BatchAttn : nullptr);
+            if (share)
+                pair(d, left, peer, right, 0);
+            else
+                attendVoltaPush(d, d.model.layer[index], m, localLayer(index), d.t.mid, attnEx(peer, 0),
+                                attnEx(left, 0), attnEx(right, 0), d.plans->exchange + BatchVal,
+                                fuse ? d.plans->exchange + BatchAttn : nullptr);
 
             // In the fused path, each attention merge already gathered the opposite half.
             constexpr int phase = BatchNorm0;
@@ -2979,11 +3039,11 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
             auto recvAttnAndO = [&](Device &rank, int colOff, const uint8_t *weight, const float *scales,
                                     const uint8_t *scales4, B *nextX, int recvStartVec, int recvColsVec) {
                 GPU(cudaSetDevice(rank.device));
-                if (fuse && recvColsVec == Q / 8) {
+                if (!share && fuse && recvColsVec == Q / 8) {
                     NormStage stage{l.post, l.ff, reinterpret_cast<float *>(rank.plans->weight)};
                     receiveAttention4<<<NormStage::blocks + (m * (Q / 8) + 255) / 256, 256, 0, rank.stream>>>(
                         rank.plans->exchange + BatchAttn, rank.t.mid, m * (Q / 8), stage);
-                } else if (recvColsVec == Q / 8)
+                } else if (!share && recvColsVec == Q / 8)
                     receiveVec16Kernel<<<(m * (Q / 8) + 127) / 128, 128, 0, rank.stream>>>(
                         rank.plans->exchange + BatchAttn, rank.t.mid, m * (Q / 8));
                 else if (!fuse)
@@ -3093,7 +3153,7 @@ template <bool Ffn> static void pairedSmall4(Device &d, Layer &l, int index, int
                                              offset);
             };
             if (nv4)
-                nvfp4Dot4<true, true, false, false, 2><<<(n1 / 2 + 3) / 4, 256, 0, rank.stream>>>(
+                nvfp4Dot4<true, true, false, false, 2, true><<<(n1 / 2 + 3) / 4, 256, 0, rank.stream>>>(
                     x, w, scale4, w1.scale2, rank.t.mid + offset, slot(o1), n1 / 2, H, {slot(o2), slot(o3)});
             else
                 fp8Dot<H, true, true><<<n1 / 2, 256, 0, rank.stream>>>(x, w, scale, rank.t.mid + offset,

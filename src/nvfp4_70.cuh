@@ -137,7 +137,7 @@ __global__ void expandStripeNVFP4(const uint8_t *__restrict__ w, const uint8_t *
         // One warp reads a contiguous stripe of 8 columns x 64 K values.
         col = blockIdx.y * 8 + ((threadIdx.x >> 2) & 7);
         at = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 64 + (threadIdx.x & 3) * 16;
-        pos = blockIdx.y * 8 * k + (blockIdx.x * 128 + threadIdx.x) * 16;
+        pos = (blockIdx.y * 8 + (col >= n / 2 ? pairOffset : 0)) * k + (blockIdx.x * 128 + threadIdx.x) * 16;
     } else {
         col = blockIdx.y;
         at = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
@@ -175,14 +175,14 @@ __global__ void nvfp4Dot4(const B *__restrict__ x, const uint8_t *__restrict__ w
     const float scFinal = scale2 * 256.f;
 
     auto dotRow = [&](int row) -> float {
-        static_assert(!Striped || (!Product && H % 16 == 0 && Packed % 16 == 0));
+        static_assert(!Striped || (H % 16 == 0 && Packed % 16 == 0 && F % 32 == 0));
         if (!Striped && row >= (Product ? 2 * cols : cols))
             return 0.f;
         int ldLane = lane, ldPart = kPart;
         if constexpr (Striped) {
             // Read four adjacent output columns together. Undo the thread
             // permutation before the original ordered FP32 reduction.
-            row = base + ((threadIdx.x >> 1) & 3);
+            row = row - cIdx + ((threadIdx.x >> 1) & 3);
             ldLane = ((threadIdx.x >> 2) & 30) | (threadIdx.x & 1);
             ldPart = threadIdx.x >> 7;
         }
@@ -219,9 +219,11 @@ __global__ void nvfp4Dot4(const B *__restrict__ x, const uint8_t *__restrict__ w
         float sum = s0 + s1;
         if constexpr (Striped) {
             __shared__ float ordered[4][WarpsPerCol][34];
-            ordered[row - base][ldPart][ldLane] = sum;
+            ordered[row & 3][ldPart][ldLane] = sum;
             __syncthreads();
             sum = ordered[cIdx][kPart][lane];
+            if constexpr (Product)
+                __syncthreads();
         }
 #pragma unroll
         for (int d = 16; d; d >>= 1)
@@ -392,7 +394,7 @@ __device__ __forceinline__ void nvfp4ProjectionStep(float *acc, uint4 w, uint16_
 
 // Eight warps reduce disjoint K stripes with the original FP32 addition order.
 template <bool Product, bool TwoCols, int Fixed, int Rows, int MinBlocks = 3, bool Push = false,
-          bool Gather = false, bool StripedQkv = false>
+          bool Gather = false, bool StripedH = false>
 __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
     const B *__restrict__ x, const uint8_t *__restrict__ w, const uint8_t *__restrict__ s, float scale2, B *out,
     int m, int n, int stride, B *mirror, Fanout fan = {}, NormStage stage = {}, uint64_t *gateSlots = nullptr,
@@ -435,14 +437,23 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
     const int colOff = Product ? (n / 2) : 8;
     const size_t wRowStride = size_t(Fixed) >> 1;
     const size_t sRowStride = size_t(Fixed) >> 4;
-    // Only the TP4 target QKVG and TP4 Down shards use K=64 stripes.
+    // TP4 uses K=64 stripes for target QKVG, GateUp and Down.
     // Draft QKV has the same K as target QKVG, but retains its row-major layout.
-    static_assert(!StripedQkv || (Fixed == H && !TwoCols && !Product));
-    constexpr bool striped = StripedQkv || (Fixed == F && !TwoCols && !Product);
+    static_assert(!StripedH || (Fixed == H && !TwoCols));
+    constexpr bool striped = Gather || StripedH || (Fixed == F && !TwoCols && !Product);
     const uint8_t *wPtr0 = w + size_t(base) * wRowStride + r * (striped ? 32 : wRowStride);
     const uint8_t *sPtr0 = s + size_t(base) * sRowStride + r * (striped ? 4 : sRowStride);
-    const uint8_t *wPtr1 = (Parts == 2) ? (w + size_t(base + r + colOff) * wRowStride) : nullptr;
-    const uint8_t *sPtr1 = (Parts == 2) ? (s + size_t(base + r + colOff) * sRowStride) : nullptr;
+    const uint8_t *wPtr1 = nullptr, *sPtr1 = nullptr;
+    if constexpr (Parts == 2) {
+        // Keep both addresses independent so the paired loads can issue together.
+        if constexpr (striped) {
+            wPtr1 = w + size_t(base + colOff) * wRowStride + r * 32;
+            sPtr1 = s + size_t(base + colOff) * sRowStride + r * 4;
+        } else {
+            wPtr1 = w + size_t(base + r + colOff) * wRowStride;
+            sPtr1 = s + size_t(base + r + colOff) * sRowStride;
+        }
+    }
 
     float acc[Tiles][Parts][8]{};
     // Tune the two-column Down projection separately from the narrower TP shards.
@@ -454,14 +465,14 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
     };
     constexpr bool shard = !TwoCols && Rows == 8 && !Product;
     constexpr bool unroll2 =
-        Gather || (shard && Fixed == Q) || wideDown || (Rows == 8 && Fixed == H && TwoCols);
+        Gather || (shard && (Fixed == Q || Fixed == F)) || wideDown || (Rows == 8 && Fixed == H && TwoCols);
     // TP4 uses the striped layout for QKVG and a single output tile with peer writes for O.
     // Keep a compact loop for the 2..8 row verification kernels to limit instruction cache pressure.
-    constexpr bool projection = shard && (StripedQkv || (Fixed == Q && Push));
+    constexpr bool projection = shard && (StripedH || (Fixed == Q && Push));
     if constexpr (projection) {
-        constexpr int step = Warps * 128, weightStep = StripedQkv ? step * 8 : step;
+        constexpr int step = Warps * 128, weightStep = StripedH ? step * 8 : step;
         const int first = warp * 128 + octet * 32;
-        const int pos = StripedQkv ? (first & ~63) * 8 + (first & 63) : first;
+        const int pos = StripedH ? (first & ~63) * 8 + (first & 63) : first;
         const B *row = x + row0 * Fixed;
 #pragma unroll 1
         for (int it = 0; it < (Fixed + step - 1) / step; ++it) {
@@ -476,7 +487,7 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
             nvfp4ProjectionStep(acc[0][0], wb, sb, row + first + it * step);
         }
     } else {
-#pragma unroll(shard &&Fixed == F ? 4 : unroll2 ? 2 : 1)
+#pragma unroll(unroll2 ? 2 : 1)
         for (int offset = warp * 128 + octet * 32; offset < Fixed; offset += Warps * 128) {
             const int pos = striped ? (offset & ~63) * 8 + (offset & 63) : offset;
             uint4 wb0 = readWeight(reinterpret_cast<const uint4 *>(wPtr0 + (pos >> 1)));
@@ -484,8 +495,8 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
             uint4 wb1{};
             uint16_t sb1 = 0;
             if constexpr (Parts == 2) {
-                wb1 = readWeight(reinterpret_cast<const uint4 *>(wPtr1 + (offset >> 1)));
-                sb1 = __ldg(reinterpret_cast<const uint16_t *>(sPtr1 + (offset >> 4)));
+                wb1 = readWeight(reinterpret_cast<const uint4 *>(wPtr1 + (pos >> 1)));
+                sb1 = __ldg(reinterpret_cast<const uint16_t *>(sPtr1 + (pos >> 4)));
             }
             const B *xp0 = x + row0 * Fixed + offset;
             const B *xp1 = (Tiles == 2) ? (x + row1 * Fixed + offset) : nullptr;
@@ -501,7 +512,7 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
                     if constexpr (Tiles == 2)
                         a1 = __ldg(reinterpret_cast<const uint4 *>(xp1 + dOff + subOff));
                     uint4 b;
-                    nvfp4Dequant8Fast(u0, sc0, b);
+                    nvfp4Dequant8Fast<shard && Fixed == F>(u0, sc0, b);
                     mma8(acc[0][0], make_uint2(a0.x, a0.y), make_uint2(b.x, b.y));
                     mma8(acc[0][0], make_uint2(a0.z, a0.w), make_uint2(b.z, b.w));
                     if constexpr (Tiles == 2) {
@@ -527,18 +538,22 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
     }
 
     // Store adjacent projection results as float2. Pad each warp row by one pair.
-    __shared__ __align__(8) float sums[Parts][Warps][Rows * 8 + (projection ? 2 : 0)];
-    if constexpr (projection) {
+    constexpr bool paired = projection || Gather || (shard && Fixed == F);
+    __shared__ __align__(8) float sums[Parts][Warps][Rows * 8 + (paired ? 2 : 0)];
+    if constexpr (paired) {
 #pragma unroll
-        for (int i = 0; i < 8; i += 2) {
-            float a = acc[0][0][i], b = acc[0][0][i + 1];
-            a += __shfl_xor_sync(0xffffffffu, a, 4);
-            a += __shfl_xor_sync(0xffffffffu, a, 8);
-            b += __shfl_xor_sync(0xffffffffu, b, 4);
-            b += __shfl_xor_sync(0xffffffffu, b, 8);
-            int rr = (r & 5) + (i & 2), cc = (r & 2) + (i & 4);
-            if (octet == 0)
-                *reinterpret_cast<float2 *>(&sums[0][warp][rr * 8 + cc]) = make_float2(a, b);
+        for (int p = 0; p < Parts; p++) {
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                float a = acc[0][p][i], b = acc[0][p][i + 1];
+                a += __shfl_xor_sync(0xffffffffu, a, 4);
+                a += __shfl_xor_sync(0xffffffffu, a, 8);
+                b += __shfl_xor_sync(0xffffffffu, b, 4);
+                b += __shfl_xor_sync(0xffffffffu, b, 8);
+                int rr = (r & 5) + (i & 2), cc = (r & 2) + (i & 4);
+                if (octet == 0)
+                    *reinterpret_cast<float2 *>(&sums[p][warp][rr * 8 + cc]) = make_float2(a, b);
+            }
         }
     } else {
 #pragma unroll

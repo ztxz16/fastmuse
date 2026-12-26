@@ -24,9 +24,10 @@ __constant__ float kRopeInvFreq70[64] = {
     4.541670478e-06f, 3.699723038e-06f, 3.013858077e-06f, 2.455140702e-06f,
 };
 
-template <int Heads, bool Prefill = false, bool SkipV = false, bool Receive = false>
+template <int Heads, bool Prefill = false, bool SkipV = false, bool Receive = false, bool RemoteQK = false>
 __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary,
-                           const float *raw = nullptr, B *tail = nullptr, uint64_t *values = nullptr) {
+                           const float *raw = nullptr, B *tail = nullptr, uint64_t *values = nullptr,
+                           uint64_t *mail = nullptr) {
     int r = blockIdx.x, head = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     constexpr int inputs = (Prefill || Receive) ? 34 : (SkipV ? 17 : 18);
     if (head >= inputs * Heads)
@@ -68,7 +69,8 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         static_assert(Heads == 1 && !Prefill);
         if (head >= 17) {
             int idx = (head - 17) * 32 + lane;
-            uint64_t raw4 = takeWord(values + size_t(r) * (17 * 32) + idx);
+            auto *value = values + size_t(r) * (17 * 32) + idx;
+            uint64_t raw4 = RemoteQK ? *value : takeWord(value);
             if (head == 17) {
                 auto *dst = reinterpret_cast<__half *>(v + tile + (token & 15) + lane * 4 * 16);
 #pragma unroll
@@ -89,6 +91,13 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         dst[65 * 16] = b.y;
         return;
     }
+    if constexpr (RemoteQK) {
+        // Receive coalesced words before the lane layout changes for RoPE.
+        static_assert(Receive && Heads == 1);
+        int i = r * (Packed / 8) + head * 32 + lane;
+        reinterpret_cast<uint64_t *>(packed)[i] = takeWord(mail + i);
+        __syncwarp();
+    }
     float2 a = __bfloat1622float2(read(0)), b = __bfloat1622float2(read(32));
     float l = a.x * a.x + a.y * a.y, h = b.x * b.x + b.y * b.y;
     for (int d = 16; d; d >>= 1) {
@@ -97,8 +106,8 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     }
     float scale = rsqrtf(__shfl_sync(0xffffffff, l + h, 0) / 128.f + 1.e-5f);
     float w = head < 16 * Heads ? 3.87f : 1.f;
-    Pair left = __floats2bfloat162_rn(a.x * scale * w, a.y * scale * w);
-    Pair right = __floats2bfloat162_rn(b.x * scale * w, b.y * scale * w);
+    Pair left = voltaRoundBF2(a.x * scale * w, a.y * scale * w);
+    Pair right = voltaRoundBF2(b.x * scale * w, b.y * scale * w);
     if (rotary) {
         auto rotate = [&](B &lo, B &hi, int d) {
             float angle = float(row.pos) * kRopeInvFreq70[d];
@@ -277,8 +286,60 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     else
         scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap,
                                                                                local, nullptr, tail);
-    runVoltaGroup<Heads>(d, k, v, tail, l.cap, m, local, output, mirror);
+    runVoltaGroup<Heads>(d, l, tail, m, local, output, mirror);
 }
+// Each device processes four positions, retaining all 16 query heads per
+// warp. Both devices scatter the same KV updates, including rejected rows
+// that will be overwritten on the next pass.
+void verifyVoltaPair(Device &d, Device &aux, Layer &l, uint64_t *values, uint64_t *mail, uint64_t *slots,
+                     uint64_t *auxSlots, B *other, B *far) {
+    int cap = l.cap;
+    B *keys = l.cache, *replica = voltaReplica(d, l);
+    int col = d.device * Q / 2;
+    bool local = localLayer(&l - d.model.layer);
+    scatterQkv<1, false, false, true><<<dim3(8, 9), 128, 0, d.stream>>>(
+        d.t.packed, keys, keys + cap * D, d.t.row, cap, local, nullptr, nullptr, values);
+    auto run = [&](Device &rank, B *k, uint64_t *send, uint64_t *take, int base) {
+        auto &a = rank.t;
+        // Two four-warp CTAs per SM reuse KV tiles across the four rows.
+        constexpr int sk = 160;
+        size_t bytes = 0;
+        float *partial = voltaPrefillScratch(rank, bytes);
+        require(partial && bytes >= size_t(sk) * 8 * 16 * (D + 2) * sizeof(float),
+                "Missing paired attention scratch");
+        auto *st = reinterpret_cast<float2 *>(partial + sk * 8 * 16 * D);
+        B *out = a.mid + col;
+        B *mirror = reinterpret_cast<B *>(send) + col;
+        VoltaHalfReceive recv{take, a.mid, col ? 0 : Q / 16, base};
+        int blocks = 4 * 16 + recv.blocks(8, 256);
+        if (local) {
+            auto *q = a.packed + base * (Packed / 2);
+            auto *r = a.row + base;
+            int off = base * Q;
+            constexpr int splits = Window / 64 + 1;
+            voltaGroup<1, true><<<dim3(4, splits), 32, 0, rank.stream>>>(
+                q, k, k + cap * D, nullptr, r, cap, out + off, mirror + off, partial, st, 4, true, splits, 4,
+                other + off, far + off, true);
+            voltaMerge<1, 8, 64><<<blocks, 256, 0, rank.stream>>>(q, out + off, mirror + off, partial, st, r, 4,
+                                                                  true, splits, 4, other + off, far + off, true,
+                                                                  true, recv);
+            return;
+        }
+        voltaPrefillMR<1, 4, 2, 1, true, true><<<dim3(1, sk), 128, 16384, rank.stream>>>(
+            a.packed, Packed / 2, a.packed + 18 * D, Packed / 2, k, k + cap * D, a.row, cap, out, mirror,
+            partial, st, 8, false, other, far, true, sk, base);
+        voltaVerifyMerge<1, 8, sk, 2><<<blocks, 256, 0, rank.stream>>>(
+            a.packed, out, mirror, partial, st, a.row, 8, sk, other, far, true, true, recv);
+    };
+    run(d, keys, auxSlots, slots, 4);
+    GPU(cudaSetDevice(aux.device));
+    scatterQkv<1, false, false, true, true>
+        <<<dim3(8, 9), 128, 0, aux.stream>>>(aux.t.packed, replica, replica + cap * D, aux.t.row, cap, local,
+                                             nullptr, nullptr, reinterpret_cast<uint64_t *>(aux.t.proj), mail);
+    run(aux, replica, slots, auxSlots, 0);
+    GPU(cudaSetDevice(d.device));
+}
+
 void attendVoltaReady(Device &d, Layer &l, bool local, B *out, B *mirror, cudaEvent_t ready, B *remote0,
                       B *remote1, uint64_t *values) {
     auto &a = d.t;
@@ -294,7 +355,7 @@ void attendVoltaReady(Device &d, Layer &l, bool local, B *out, B *mirror, cudaEv
             <<<dim3(1, 5), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
         GPU(cudaStreamWaitEvent(d.stream, ready, 0));
     }
-    runVoltaGroup<1>(d, k, v, tail, l.cap, 1, local, out, mirror, remote0, remote1);
+    runVoltaGroup<1>(d, l, tail, 1, local, out, mirror, remote0, remote1);
 }
 void attendVoltaPush(Device &d, Layer &l, int m, bool local, B *out, B *mirror, B *remote0, B *remote1,
                      uint64_t *values, uint64_t *receive) {
@@ -307,7 +368,7 @@ void attendVoltaPush(Device &d, Layer &l, int m, bool local, B *out, B *mirror, 
             <<<dim3(m, 9), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail, values);
     else
         scatterQkv<1><<<dim3(m, 5), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
-    runVoltaGroup<1>(d, k, v, tail, l.cap, m, local, out, mirror, remote0, remote1, true,
+    runVoltaGroup<1>(d, l, tail, m, local, out, mirror, remote0, remote1, true,
                      {receive, a.mid, out == a.mid ? Q / 16 : 0});
 }
 void attend(Device &d, Layer &l, int m, bool local, AttentionBatch) {

@@ -197,19 +197,29 @@ __global__ void voltaGroup(const B *qkv, const B *keys, const B *values, const B
     }
 }
 
-// The two attention ranks each produce half of O's input. A bounded set of
-// extra merge CTAs takes the opposite half before this stream advances to O.
+// Merge CTAs also gather the opposite head shard. When the pair splits
+// eight rows, gather the missing four rows of our own shard as well.
 struct VoltaHalfReceive {
     uint64_t *slots{};
     B *dst{};
     int first{};
-    int blocks(int m, int threads) const { return slots ? (m * (Q / 16) + threads - 1) / threads : 0; }
+    int row = -1;
+    static constexpr int half = Q / 16; // uint4 vectors
+    int blocks(int m, int threads) const {
+        int rows = row >= 0 ? 12 : m;
+        return slots ? (rows * half + threads - 1) / threads : 0;
+    }
     __device__ void copy(int block, int m) const {
         int i = block * blockDim.x + threadIdx.x;
-        if (i < m * (Q / 16)) {
-            int v = (i / (Q / 16)) * (Q / 8) + first + i % (Q / 16);
-            reinterpret_cast<uint4 *>(dst)[v] = takeVec16(slots + v * 2);
+        int r = i / half, col = first;
+        if (r >= (row >= 0 ? 12 : m))
+            return;
+        if (row >= 0 && r >= 8) {
+            r = r - 8 + (4 - row);
+            col = half - first;
         }
+        int v = r * (Q / 8) + col + i % half;
+        reinterpret_cast<uint4 *>(dst)[v] = takeVec16(slots + v * 2);
     }
 };
 
@@ -804,7 +814,7 @@ __global__ void voltaMergeFast(const B *__restrict__ qkv, B *__restrict__ out, B
 // Multi-row KV-reuse prefill attention for SM70 (pure FP32 accumulation & FP32 split-K partials).
 // Warps consecutive query rows (each 16 GQA heads) share double-buffered KV tiles in dynamic
 // shared memory (64 KB for W=8, T=4, S=2 -> 1 CTA barrier per 4 tiles, overlapped smem stores).
-template <int Heads, int Warps, int Tiles, int Stages, bool SplitK>
+template <int Heads, int Warps, int Tiles, int Stages, bool SplitK, bool Paired = false>
 __global__ void voltaPrefillMR(const B *__restrict__ qBase, int qStride, const B *__restrict__ gBase,
                                int gStride, const B *__restrict__ keys, const B *__restrict__ values,
                                const Row *__restrict__ rows, int capacity, B *out, B *mirror, float *partial,
@@ -820,7 +830,11 @@ __global__ void voltaPrefillMR(const B *__restrict__ qBase, int qStride, const B
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 
     int rowStart = 0, rowEnd = m;
-    if (pairSide != 0) {
+    if constexpr (Paired) {
+        static_assert(SplitK && Warps == 4);
+        rowStart = pairSide;
+        rowEnd = pairSide + 4;
+    } else if (pairSide != 0) {
         int splitN;
         if (local) {
             splitN = (m * 15 / 32) & ~7;
@@ -851,7 +865,8 @@ __global__ void voltaPrefillMR(const B *__restrict__ qBase, int qStride, const B
     const int rb = g / Heads, kv = g % Heads;
     const int splitIdx = SplitK ? int(blockIdx.y) : 0;
     const int r0 = rowStart + rb * Warps;
-    const int rLast = min(r0 + Warps - 1, rowEnd - 1);
+    // The two ranks must use the same causal tile boundaries.
+    const int rLast = Paired ? m - 1 : min(r0 + Warps - 1, rowEnd - 1);
     const int r = r0 + warp;
     const bool valid = r < rowEnd;
     const Row row = rows[valid ? r : (rowEnd - 1)];
@@ -1265,26 +1280,27 @@ __global__ void voltaPrefillMergeK(const B *__restrict__ qkv, B *__restrict__ ou
 }
 
 // Multi-warp FP32 split-K merge for multi-row verify attention (m = 2..16, up to 128 splits).
-template <int Heads, int Warps, int Limit>
+template <int Heads, int Warps, int Limit, int Tiles = 4>
 __global__ void voltaVerifyMerge(const B *__restrict__ qkv, B *__restrict__ out, B *__restrict__ mirror,
                                  const float *__restrict__ partial, const float2 *__restrict__ stats,
                                  const Row *__restrict__ rows, int m, int numSplits, B *first, B *second,
                                  bool halfOut, bool push = false, VoltaHalfReceive receive = {}) {
     if constexpr (Heads == 1) {
-        if (blockIdx.x >= m * 16) {
-            receive.copy(blockIdx.x - m * 16, m);
+        int count = (receive.row >= 0 ? 4 : m) * 16;
+        if (blockIdx.x >= count) {
+            receive.copy(blockIdx.x - count, m);
             return;
         }
     }
     static_assert(Limit % 32 == 0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int headIdx = blockIdx.x;
+    const int headIdx = blockIdx.x + (receive.row >= 0 ? receive.row * 16 : 0);
     const int g = headIdx >> 4, h = headIdx & 15;
     const int r = g / Heads, kv = g % Heads;
     const int r0 = (r / 8) * 8;
     const int rLast = min(r0 + 7, m - 1);
     const int totalTiles = (rows[rLast].pos + 16) >> 4;
-    const int activeSplits = min(numSplits, max(1, (totalTiles + 3) / 4));
+    const int activeSplits = min(numSplits, max(1, (totalTiles + Tiles - 1) / Tiles));
     const size_t splitStrideHeads = size_t(m) * Heads * 16;
 
     __shared__ float sw[Limit];
@@ -1344,7 +1360,7 @@ __global__ void voltaVerifyMerge(const B *__restrict__ qkv, B *__restrict__ out,
                      16 * Heads, m, r, h, o, sSum, halfOut, first, second, push);
 }
 
-bool voltaPrefillPair(Device &d, B *keys, int capacity, int m, bool local, B *out, B *mirror);
+bool voltaPrefillPair(Device &d, B *keys, B *replica, int capacity, int m, bool local, B *out, B *mirror);
 void voltaPrefillRows(cudaStream_t stream, const B *qBase, int qStride, const B *gBase, int gStride,
                       const Row *rows, B *keys, B *values, int capacity, int m, bool local, B *out, B *mirror,
                       B *first, B *second, int pairSide = 0, int maxSplitN = 0) {
@@ -1358,13 +1374,34 @@ int voltaAttentionRows(const Device &d, B *&first, B *&second);
 B *voltaTail(Device &d, Layer &layer, int heads);
 float *voltaPrefillScratch(const Device &d, size_t &bytes);
 
+B *voltaReplica(Device &d, Layer &layer);
+
+// A prefill or a change of verification width only refreshes touched tiles.
+// The local window can cross its ring boundary in the middle of an append.
+
+__global__ void copyCacheTiles(const B *src, B *dst, const Row *rows, int m, int cap) {
+    int begin = rows[0].pos >> 4;
+    int tile = begin + blockIdx.x;
+    if (tile > (rows[m - 1].pos >> 4))
+        return;
+    size_t i = (size_t(blockIdx.y) * cap * D + size_t(tile * 16 % cap) * D) / 8 + threadIdx.x;
+    reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[i];
+}
+
 template <int Heads>
-void runVoltaGroup(Device &d, B *keys, B *values, B *tail, int capacity, int m, bool local, B *out, B *mirror,
-                   B *remote0 = nullptr, B *remote1 = nullptr, bool pushOut = false,
-                   VoltaHalfReceive receive = {}) {
+void runVoltaGroup(Device &d, Layer &layer, B *tail, int m, bool local, B *out, B *mirror, B *remote0 = nullptr,
+                   B *remote1 = nullptr, bool pushOut = false, VoltaHalfReceive receive = {}) {
     // Capture a fixed grid. Each replay bounds its active splits by the
     // current position, keeping short prompts cheap and long KV reads parallel.
     auto &a = d.t;
+    int capacity = layer.cap;
+    B *keys = layer.cache, *values = keys + size_t(d.batch) * capacity * Heads * D;
+    B *replica = nullptr;
+    if constexpr (Heads == 1) {
+        replica = voltaReplica(d, layer);
+        if (replica)
+            copyCacheTiles<<<dim3((m + 30) / 16, 2), 256, 0, d.stream>>>(keys, replica, a.row, m, capacity);
+    }
     int groups = Heads * m;
     bool halfOut = m > 1 && (mirror || (!d.peer && d.gg.target == GGLayout::None));
     B *first, *second;
@@ -1435,7 +1472,7 @@ void runVoltaGroup(Device &d, B *keys, B *values, B *tail, int capacity, int m, 
     if (splits <= 1) {
         if constexpr (Heads == 1) {
             if (m > 512 && first && mirror && !tail && d.batch == 1 &&
-                voltaPrefillPair(d, keys, capacity, m, local, out, mirror))
+                voltaPrefillPair(d, keys, replica, capacity, m, local, out, mirror))
                 return;
         }
         if (d.batch == 1 && !tail && m >= 128) {
@@ -1513,6 +1550,10 @@ template <int Heads> void initVoltaAttention() {
     load(voltaMerge<Heads, 16, 256 / Heads>);
     loadDyn64(voltaPrefillMR<Heads, 8, 4, 2, false>);
     loadDyn64(voltaPrefillMR<Heads, 8, 4, 2, true>);
+    if constexpr (Heads == 1) {
+        load(voltaPrefillMR<1, 4, 2, 1, true, true>);
+        load(voltaVerifyMerge<1, 8, 160, 2>);
+    }
     load(voltaVerifyMerge<Heads, 4, 128>);
     if constexpr (Heads == 2) {
         load(voltaDecodeDSplitDB<2, 4>);
