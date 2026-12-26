@@ -1,6 +1,9 @@
 #include "device.cuh"
 #include "q8.cuh"
 #include <type_traits>
+#if FASTMUSE_SM == 70
+#include <mma.h>
+#endif
 #include <cub/block/block_radix_sort.cuh>
 namespace fastmuse {
 namespace {
@@ -540,6 +543,8 @@ __global__ void draftGrouped(const B *__restrict__ qkv, const B *__restrict__ ca
     }
 }
 #if FASTMUSE_SM == 70
+#include "draft70.cuh"
+
 // Single-warp coalesced uint2 merge for SM70 draft attention (256B coalesced P2P writes).
 template <int Splits, bool Half = false>
 __global__ void draftMergeVec(const float *__restrict__ p, B *out, B *mirror = nullptr, B *first = nullptr,
@@ -632,6 +637,15 @@ static void runDraftAttentionVolta(Device &rank, const B *qkv, const B *cache, c
                                    int width, int m, B *out, float *partial, B *mirror, B *first, B *second,
                                    bool halfOut) {
     constexpr int QH = Half ? 16 : 32;
+    if (m == width && width >= 2 && width <= 16 && cap >= DraftWmmaMinCapacity) {
+        if (width <= 8)
+            runDraftWMMA<Half, 1>(rank, qkv, cache, anchors, cap, width, partial, out, mirror, first, second,
+                                  halfOut);
+        else
+            runDraftWMMA<Half, 2>(rank, qkv, cache, anchors, cap, width, partial, out, mirror, first, second,
+                                  halfOut);
+        return;
+    }
     if (m <= 16) {
         draftGrouped<4, Half, 16><<<dim3((QH / 4) * m, 4), 256, 0, rank.stream>>>(qkv, cache, anchors, cap,
                                                                                   width, out, partial, mirror);
@@ -1735,6 +1749,8 @@ void warmDense(Device &d, int m, int outputs) {
         load(residualVec);
         load(draftMergeVec<4, true>);
         load(draftMergeVec<4, false>);
+        loadDraftWMMA<true>(load);
+        loadDraftWMMA<false>(load);
     }
 #endif
 #if FASTMUSE_SM == 75
