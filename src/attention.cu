@@ -4,6 +4,65 @@
 namespace fastmuse {
 #include "attention.cuh"
 
+#ifdef FASTMUSE_FLASHINFER
+void flashPrefill(B *packed, B *k, B *v, float *tmp, int rows, int keys, bool local, cudaStream_t);
+
+// Use the same gate, rounding and optional per-head FP8 packing as groupedAttention.
+template <bool Quant>
+__global__ void finishPrefill(const B *packed, const float *tmp, B *out, uint8_t *quant, float *scales,
+                              int rows) {
+    const int warp = blockIdx.x * 4 + threadIdx.x / 32;
+    const int idx = warp * 32 + threadIdx.x % 32;
+    const auto *src = reinterpret_cast<const __nv_bfloat162 *>(tmp);
+    float2 a = __bfloat1622float2(src[2 * idx]), b = __bfloat1622float2(src[2 * idx + 1]);
+    float4 val = make_float4(a.x, a.y, b.x, b.y);
+    storeHead<Quant>(packed, out, nullptr, quant, scales, Packed, Q + 2 * KV, 0, Q / D, rows,
+                     warp / (Q / D), warp % (Q / D), val, 1.f);
+}
+
+// Both layouts must use the same attention reduction, even across a ring wrap.
+// Only gather the visible window. The FFN scratch is idle until after attention.
+static_assert((Window - 1 + AttentionPrefillMin) * 2 * KV <= AttentionPrefillMin * F);
+__global__ void gatherWindow(const uint4 *k, const uint4 *v, uint4 *dst, int first, int count, int cap) {
+    constexpr int stride = KV * sizeof(B) / sizeof(uint4);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count * stride) {
+        int src = first * stride + i;
+        if (src >= cap * stride)
+            src -= cap * stride;
+        dst[i] = k[src];
+        dst[count * stride + i] = v[src];
+    }
+}
+
+static void contiguousPrefill(Device &d, Layer &l, B *k, B *v, int m, bool local, const Row &first) {
+    int begin = local ? std::max(0, first.pos - Window + 1) : 0;
+    int count = first.pos + m - begin, offset = begin % l.cap;
+    size_t base = size_t(first.slot) * l.cap * KV;
+    auto &a = d.t;
+    // The 257-row warmup starts at position zero, so explicitly exercise the
+    // gather there before the runtime seals CUDA's lazy kernel initialization.
+    if (local && (offset + count > l.cap || (m == AttentionPrefillMin && !sealed()))) {
+        int vectors = count * KV * sizeof(B) / sizeof(uint4);
+        gatherWindow<<<(vectors + 255) / 256, 256, 0, d.stream>>>(
+            reinterpret_cast<const uint4 *>(k + base), reinterpret_cast<const uint4 *>(v + base),
+            reinterpret_cast<uint4 *>(a.mid), offset, count, l.cap);
+        k = a.mid;
+        v = a.mid + count * KV;
+    } else {
+        k += base + offset * KV;
+        v += base + offset * KV;
+    }
+    // No split-KV. The existing partial workspace holds at least Q floats per row.
+    flashPrefill(a.packed, k, v, a.partial, m, count, local, d.stream);
+    int blocks = m * (Q / D) / 4;
+    if (!d.peer && d.gg.target == GGLayout::None)
+        finishPrefill<true><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, nullptr, a.quant, a.scales, m);
+    else
+        finishPrefill<false><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, a.attention, nullptr, nullptr, m);
+}
+#endif
+
 template <int Heads>
 __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary) {
     int r = blockIdx.x, head = blockIdx.y * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -135,6 +194,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             }
             return;
         }
+    }
+#elif defined(FASTMUSE_FLASHINFER)
+    if constexpr (Heads == 2) {
+        if (batch.prompt && batch.runs <= 1 && m >= AttentionPrefillMin)
+            return contiguousPrefill(d, l, k, v, m, local, *batch.prompt);
     }
 #endif
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;

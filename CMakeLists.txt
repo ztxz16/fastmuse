@@ -50,6 +50,17 @@ add_library(fastmuse_core STATIC
 )
 target_include_directories(fastmuse_core PUBLIC include PRIVATE ${PCRE_INCLUDE})
 target_include_directories(fastmuse_core SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
+set(FASTMUSE_FLASHINFER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer" CACHE PATH
+    "FlashInfer include/flashinfer directory (empty to disable)")
+if(FASTMUSE_FLASHINFER_DIR AND NOT FASTMUSE_ARCH STREQUAL "75")
+    if(NOT EXISTS "${FASTMUSE_FLASHINFER_DIR}/attention/prefill.cuh")
+        message(FATAL_ERROR "FASTMUSE_FLASHINFER_DIR must contain attention/prefill.cuh")
+    endif()
+    target_sources(fastmuse_core PRIVATE src/flash_prefill.cu)
+    set_source_files_properties(src/flash_prefill.cu PROPERTIES
+        INCLUDE_DIRECTORIES "${FASTMUSE_FLASHINFER_DIR}" COMPILE_OPTIONS "--extended-lambda")
+    set_source_files_properties(src/attention.cu PROPERTIES COMPILE_DEFINITIONS FASTMUSE_FLASHINFER)
+endif()
 target_link_libraries(fastmuse_core
     PUBLIC CUDA::cudart CUDA::cublasLt
     PRIVATE fastllm::host OpenMP::OpenMP_CXX Threads::Threads blockwise ${PCRE}
@@ -71,6 +82,7 @@ install(TARGETS fastmuse RUNTIME DESTINATION bin)
 install(FILES README.md LICENSE NOTICE DESTINATION share/doc/fastmuse)
 install(FILES third_party/ggml/LICENSE DESTINATION share/doc/fastmuse RENAME GGML-LICENSE.txt)
 install(FILES third_party/cutlass/LICENSE.txt DESTINATION share/doc/fastmuse RENAME CUTLASS-LICENSE.txt)
+install(FILES third_party/flashinfer/LICENSE DESTINATION share/doc/fastmuse RENAME FLASHINFER-LICENSE.txt)
 
 include(CTest)
 if(BUILD_TESTING)
