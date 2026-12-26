@@ -24,11 +24,12 @@ __constant__ float kRopeInvFreq70[64] = {
     4.541670478e-06f, 3.699723038e-06f, 3.013858077e-06f, 2.455140702e-06f,
 };
 
-template <int Heads, bool Prefill = false>
+template <int Heads, bool Prefill = false, bool SkipV = false, bool Receive = false>
 __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary,
-                           const float *raw = nullptr, B *tail = nullptr) {
-    int r = blockIdx.x, head = blockIdx.y * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (head >= (Prefill ? 34 : 18) * Heads)
+                           const float *raw = nullptr, B *tail = nullptr, uint64_t *values = nullptr) {
+    int r = blockIdx.x, head = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    constexpr int inputs = (Prefill || Receive) ? 34 : (SkipV ? 17 : 18);
+    if (head >= inputs * Heads)
         return;
     const Row row = rows[r];
     using Pair = __nv_bfloat162;
@@ -60,6 +61,24 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         k = tail + size_t(row.slot) * 2 * Heads * 16 * D;
         v = k + Heads * 16 * D;
         tile = (head % Heads) * 16 * D;
+    }
+    // The last 17 warps take one V head and 16 gate heads from the partner
+    // while the first 17 normalize Q and K. V goes straight to its KV tile.
+    if constexpr (Receive) {
+        static_assert(Heads == 1 && !Prefill);
+        if (head >= 17) {
+            int idx = (head - 17) * 32 + lane;
+            uint64_t raw4 = takeWord(values + size_t(r) * (17 * 32) + idx);
+            if (head == 17) {
+                auto *dst = reinterpret_cast<__half *>(v + tile + (token & 15) + lane * 4 * 16);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    dst[i * 16] = __float2half(float(reinterpret_cast<const B *>(&raw4)[i]));
+            } else {
+                reinterpret_cast<uint64_t *>(packed + size_t(r) * (17 * 2 * D) + 17 * D)[idx] = raw4;
+            }
+            return;
+        }
     }
     if (head >= 17 * Heads) {
         B *dst = v + tile + (token & 15) + lane * 32;
@@ -102,6 +121,142 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     dst[0] = operand(left);
     dst[32] = operand(right);
 }
+// 16-row coalesced SM70 prefill QKV scatter: computes RoPE sin/cos once per row (17x fewer
+// __sincosf ops) and transposes V in 4 KB shared memory for coalesced 16B uint4 tile stores
+// (eliminating 16x V write amplification). Bit-exact vs scatterQkv with runtime alignment guard.
+template <int Heads>
+__global__ void scatterQkvPrefill16(B *packed, B *k, B *v, const Row *rows, int cap, int m, bool rotary,
+                                    B *tail) {
+    using Pair = __nv_bfloat162;
+    const int r0 = blockIdx.x * 16;
+    const int kv = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int rowStride = 17 * 2 * D * Heads;
+    const int padded = (cap + 15) & ~15;
+    const int capMask = cap & ~15;
+
+    auto operand = [](Pair pair) {
+        auto value = __float22half2_rn(__bfloat1622float2(pair));
+        return *reinterpret_cast<Pair *>(&value);
+    };
+
+    __shared__ float sCos[16][64];
+    __shared__ float sSin[16][64];
+    __shared__ uint16_t sV[16][128];
+
+    if (rotary) {
+        for (int idx = tid; idx < 16 * 64; idx += 256) {
+            int rr = idx >> 6, d = idx & 63;
+            int pos = rows[r0 + rr].pos;
+            float s, c;
+            __sincosf(float(pos) * kRopeInvFreq70[d], &s, &c);
+            sSin[rr][d] = s;
+            sCos[rr][d] = c;
+        }
+        __syncthreads();
+    }
+
+    auto normRopeHead = [&](Pair *src, int rr, float w, Pair &outL, Pair &outR) {
+        float2 a = __bfloat1622float2(src[0]), b = __bfloat1622float2(src[32]);
+        float l = a.x * a.x + a.y * a.y, h = b.x * b.x + b.y * b.y;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            l += __shfl_down_sync(0xffffffffu, l, d);
+            h += __shfl_down_sync(0xffffffffu, h, d);
+        }
+        float scale = rsqrtf(__shfl_sync(0xffffffffu, l + h, 0) / 128.f + 1.e-5f);
+        Pair left = __floats2bfloat162_rn(a.x * scale * w, a.y * scale * w);
+        Pair right = __floats2bfloat162_rn(b.x * scale * w, b.y * scale * w);
+        if (rotary) {
+            auto rot = [&](B &lo, B &hi, int d) {
+                float s = sSin[rr][d], c = sCos[rr][d];
+                float x = float(lo), y = float(hi);
+                lo = B(x * c - y * s);
+                hi = B(__fmaf_rn(x, s, __fmul_rn(y, c)));
+            };
+            rot(left.x, right.x, 2 * lane);
+            rot(left.y, right.y, 2 * lane + 1);
+        }
+        outL = operand(left);
+        outR = operand(right);
+    };
+
+    // 1. 16 Q heads x 16 rows = 256 heads -> 8 warps do 32 heads each.
+    for (int item = warp; item < 256; item += 8) {
+        int rr = item >> 4, qh = item & 15;
+        int head = kv * 16 + qh;
+        Pair *src = reinterpret_cast<Pair *>(packed + size_t(r0 + rr) * rowStride + head * D) + lane;
+        Pair outL, outR;
+        normRopeHead(src, rr, 3.87f, outL, outR);
+        src[0] = outL;
+        src[32] = outR;
+    }
+
+    const Row rFirst = rows[r0];
+    const Row rLast = rows[r0 + 15];
+    const int tok0 = rFirst.pos % padded;
+    const bool aligned = (tok0 & 15) == 0 && rLast.slot == rFirst.slot && rLast.pos == rFirst.pos + 15 &&
+                         (!tail || tok0 < capMask);
+
+    // 2. K head (16 rows)
+    if (aligned) {
+        size_t tileBase = (size_t(rFirst.slot) * cap + tok0) * Heads * D + kv * 16 * D;
+        for (int rr = warp; rr < 16; rr += 8) {
+            int head = 16 * Heads + kv;
+            Pair *src = reinterpret_cast<Pair *>(packed + size_t(r0 + rr) * rowStride + head * D) + lane;
+            Pair outL, outR;
+            normRopeHead(src, rr, 1.f, outL, outR);
+            auto *dst = reinterpret_cast<Pair *>(k + tileBase + (lane / 8) * 256 + rr * 16) + (lane & 7);
+            dst[0] = outL;
+            dst[64 * 8] = outR;
+        }
+        // 3. V head (16 rows) -> transpose in sV[16][128] -> coalesced 16B uint4 stores!
+        for (int rr = warp; rr < 16; rr += 8) {
+            int head = 17 * Heads + kv;
+            Pair *src = reinterpret_cast<Pair *>(packed + size_t(r0 + rr) * rowStride + head * D) + lane;
+            Pair a = operand(src[0]), b = operand(src[32]);
+            reinterpret_cast<Pair *>(&sV[rr][0])[lane] = a;
+            reinterpret_cast<Pair *>(&sV[rr][0])[lane + 32] = b;
+        }
+        __syncthreads();
+        int d = tid >> 1;
+        int half8 = tid & 1;
+        uint16_t tmp[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            tmp[j] = sV[half8 * 8 + j][d];
+        reinterpret_cast<uint4 *>(v + tileBase + d * 16)[half8] = *reinterpret_cast<const uint4 *>(tmp);
+    } else {
+        for (int rr = warp; rr < 16; rr += 8) {
+            Row row = rows[r0 + rr];
+            int token = row.pos % padded;
+            B *kd = k, *vd = v;
+            size_t tile = (size_t(row.slot) * cap + (token & ~15)) * Heads * D + kv * 16 * D;
+            if (tail && token >= capMask) {
+                kd = tail + size_t(row.slot) * 2 * Heads * 16 * D;
+                vd = kd + Heads * 16 * D;
+                tile = kv * 16 * D;
+            }
+            int kHead = 16 * Heads + kv;
+            Pair *kSrc = reinterpret_cast<Pair *>(packed + size_t(r0 + rr) * rowStride + kHead * D) + lane;
+            Pair outL, outR;
+            normRopeHead(kSrc, rr, 1.f, outL, outR);
+            auto *kDst =
+                reinterpret_cast<Pair *>(kd + tile + (lane / 8) * 256 + (token & 15) * 16) + (lane & 7);
+            kDst[0] = outL;
+            kDst[64 * 8] = outR;
+
+            int vHead = 17 * Heads + kv;
+            Pair *vSrc = reinterpret_cast<Pair *>(packed + size_t(r0 + rr) * rowStride + vHead * D) + lane;
+            Pair va = operand(vSrc[0]), vb = operand(vSrc[32]);
+            B *vDst = vd + tile + (token & 15) + lane * 32;
+            vDst[0] = va.x;
+            vDst[16] = va.y;
+            vDst[64 * 16] = vb.x;
+            vDst[65 * 16] = vb.y;
+        }
+    }
+}
 template <int Heads>
 static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror = nullptr,
                          const float *raw = nullptr) {
@@ -113,10 +268,47 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     if (raw)
         scatterQkv<Heads, true><<<dim3(m, (34 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row,
                                                                                      l.cap, local, raw, tail);
+    else if (m == 1)
+        scatterQkv<Heads>
+            <<<dim3(1, 18 * Heads), 32, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
+    else if (m >= 128 && (m & 15) == 0 && d.batch == 1)
+        scatterQkvPrefill16<Heads>
+            <<<dim3(m / 16, Heads), 256, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, m, local, tail);
     else
         scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap,
                                                                                local, nullptr, tail);
     runVoltaGroup<Heads>(d, k, v, tail, l.cap, m, local, output, mirror);
+}
+void attendVoltaReady(Device &d, Layer &l, bool local, B *out, B *mirror, cudaEvent_t ready, B *remote0,
+                      B *remote1, uint64_t *values) {
+    auto &a = d.t;
+    auto *k = l.cache;
+    auto *v = k + size_t(d.batch) * l.cap * D;
+    B *tail = l.cap & 15 ? voltaTail(d, l, 1) : nullptr;
+    if (values) {
+        scatterQkv<1, false, false, true>
+            <<<dim3(1, 9), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail, values);
+    } else {
+        // The partner GEMV writes V and gates. Only Q and K are local dependencies.
+        scatterQkv<1, false, true>
+            <<<dim3(1, 5), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
+        GPU(cudaStreamWaitEvent(d.stream, ready, 0));
+    }
+    runVoltaGroup<1>(d, k, v, tail, l.cap, 1, local, out, mirror, remote0, remote1);
+}
+void attendVoltaPush(Device &d, Layer &l, int m, bool local, B *out, B *mirror, B *remote0, B *remote1,
+                     uint64_t *values, uint64_t *receive) {
+    auto &a = d.t;
+    auto *k = l.cache;
+    auto *v = k + size_t(d.batch) * l.cap * D;
+    B *tail = l.cap & 15 ? voltaTail(d, l, 1) : nullptr;
+    if (values)
+        scatterQkv<1, false, false, true>
+            <<<dim3(m, 9), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail, values);
+    else
+        scatterQkv<1><<<dim3(m, 5), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
+    runVoltaGroup<1>(d, k, v, tail, l.cap, m, local, out, mirror, remote0, remote1, true,
+                     {receive, a.mid, out == a.mid ? Q / 16 : 0});
 }
 void attend(Device &d, Layer &l, int m, bool local, AttentionBatch) {
     runAttention<2>(d, l, m, local, d.t.attention);
@@ -124,6 +316,9 @@ void attend(Device &d, Layer &l, int m, bool local, AttentionBatch) {
 void initAttentionTuring() {
     initVoltaAttention<1>();
     initVoltaAttention<2>();
+    cudaFuncAttributes attr;
+    GPU(cudaFuncGetAttributes(&attr, scatterQkv<1, false, false, true>));
+    GPU(cudaFuncGetAttributes(&attr, scatterQkv<1, false, true>));
 }
 void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, const float *raw) {
     runAttention<1>(d, l, m, local, output, mirror, raw);

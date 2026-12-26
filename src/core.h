@@ -43,6 +43,14 @@ struct alignas(16) Q8Tile {
     uint16_t d[16];
 };
 static_assert(sizeof(Q8Tile) == 16 * 34);
+#if FASTMUSE_SM == 70
+struct NVFP4Mat {
+    uint8_t *w = nullptr, *s = nullptr;
+    uint8_t *other = nullptr, *otherS = nullptr;
+    float scale2 = 0.f;
+    int n = 0, k = 0;
+};
+#endif
 // Groups of 16 E2M1 codes retain their original E4M3 scale byte.
 // Repack the codes and scales once into the final row tiles, including the vocabulary.
 struct alignas(16) NvTile {
@@ -55,6 +63,11 @@ struct Matrix {
     int n = 0, k = 0;
     uint8_t *other = nullptr;
     float *otherScales = nullptr;
+#if FASTMUSE_SM == 70
+    uint8_t *s4 = nullptr, *otherS4 = nullptr;
+    float scale2 = 0.f;
+    NVFP4Mat volta() const { return {w, s4, other, otherS4, scale2, n, k}; }
+#endif
 };
 struct Layer {
     Matrix qkv, o, gateup, down;
@@ -72,11 +85,24 @@ struct DraftLayer {
     B *kv() const { return packedKv ? packedKv : qkv + (otherQkv ? Q / 2 : Q) * H; }
     B *otherKv() const { return packedPeerKv ? packedPeerKv : otherQkv + (Q / 2) * H; }
     B *pre, *post, *kernel[2], *base[2], *qkv, *qnorm, *knorm, *o, *gateup, *down, *cache;
+#if FASTMUSE_SM == 70
+    NVFP4Mat qkv4, o4, gateup4, down4;
+    uint8_t *kv4W() const { return qkv4.w + size_t(qkv4.other ? Q / 2 : Q) * (H / 2); }
+    uint8_t *kv4S() const { return qkv4.s + size_t(qkv4.other ? Q / 2 : Q) * (H / 16); }
+    uint8_t *otherKv4W() const { return qkv4.other + size_t(Q / 2) * (H / 2); }
+    uint8_t *otherKv4S() const { return qkv4.otherS + size_t(Q / 2) * (H / 16); }
+#endif
 };
 struct Draft {
     DraftLayer layers[DraftLayers]{};
     B *otherFc = nullptr;
     B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
+#if FASTMUSE_SM == 70
+    NVFP4Mat fc4;
+    bool loaded() const { return fc || fc4.w; }
+#else
+    bool loaded() const { return fc != nullptr; }
+#endif
     B *features, *dynamic, *projection;
     bool q8Codes = false;
     DraftLogits logits;
@@ -98,6 +124,9 @@ struct Vision {
 struct Model {
     Layer layer[L]{};
     B *embed = nullptr, *otherEmbed = nullptr, *head = nullptr, *otherHead = nullptr;
+#if FASTMUSE_SM == 70
+    NVFP4Mat embed4, head4;
+#endif
     float *norm = nullptr;
 };
 constexpr int SampleTop = 32;
@@ -178,10 +207,10 @@ struct VoltaStorage {
 
     VoltaStorage();
     ~VoltaStorage();
-    void *take(size_t &used, void *base, size_t count, size_t bytes, bool fp8, bool bf16);
+    void *take(size_t &used, void *base, size_t count, size_t bytes, bool fp8, bool bf16,
+               bool packedShard = false);
     void allocate(void **base, size_t bytes);
     void unmap(void *base);
-    static std::pair<size_t, size_t> packedTail(size_t start, size_t bytes);
 
   private:
     void map(void **base, size_t bytes);
@@ -219,6 +248,11 @@ struct Allocation {
         }
     }
     Allocation(const Allocation &) = delete;
+#if FASTMUSE_SM == 70
+    uint8_t *takeNVFP4(size_t bytes, bool split) {
+        return static_cast<uint8_t *>(storage.take(used, ptr, bytes, aligned(bytes), false, false, split));
+    }
+#endif
     template <typename T> T *take(size_t count) {
         size_t bytes = aligned(sizeof(T) * count);
 #if FASTMUSE_SM == 70
@@ -395,6 +429,14 @@ void draftDynamicVolta(Device &, const B *x, const B *peerX, B *w, B *otherW, B 
 void draftLinearHalf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool halfIn);
 void draftGateUpHalf(Device &, B *x, B *w, B *y, B *mirror, int m, bool halfIn);
 void denseHalf(Device &, B *x, B *w, B *y, int m, int n, int k, bool halfIn);
+void nvfp4EmbedRms(Device &, const NVFP4Mat &embed, B *dst, const Row *rows, int m, const B *features,
+                   int limit);
+void nvfp4EmbedDraft(Device &, const NVFP4Mat &embed, B *dst, const Row *anchors, int m, int width);
+void vocabNVFP4Single(Device &, const B *x, B *y, int m, bool halfIn);
+void draftLinearNVFP4(Device &, const NVFP4Mat &mat, bool right, const B *x, B *y, int m, int n, int k,
+                      int stride, B *mirror, bool halfIn, bool product = false);
+void draftKvVoltaNVFP4(Device &, const NVFP4Mat &qkv, bool right, const B *x, B *y, int m, bool halfIn,
+                       bool prefill);
 #endif
 #endif
 void freePlans(Device &);

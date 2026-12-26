@@ -9,12 +9,14 @@ __device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, 
 #endif
 }
 #if FASTMUSE_SM == 70
+#include "exchange70.cuh"
+
 // The split and unsplit paths round the gate and product identically.
 template <bool FUSE_FP8_QUANT>
-__device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8,
-                                          float *outScales, int qkvStride, int gateOffset, int qHeadBase,
-                                          int qHeads, int batch, int b, int h, float4 oTot, float lTot,
-                                          bool halfOutput = true, B *first = nullptr, B *second = nullptr) {
+__device__ __forceinline__ void
+storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales, int qkvStride, int gateOffset,
+          int qHeadBase, int qHeads, int batch, int b, int h, float4 oTot, float lTot, bool halfOutput = true,
+          B *first = nullptr, B *second = nullptr, bool push = false) {
     const int lane = threadIdx.x & 31;
     float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
     const __nv_bfloat16 *gPtr =
@@ -55,6 +57,17 @@ __device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, u
             __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
             packed.x = *reinterpret_cast<const uint32_t *>(&h0);
             packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+        }
+        if (push) {
+            // Keep the local half in place. Only remote consumers poll for it.
+            uint64_t val = (uint64_t(packed.y) << 32) | packed.x;
+            sendWord(reinterpret_cast<uint64_t *>(mirror + pos), val);
+            if (first) {
+                sendWord(reinterpret_cast<uint64_t *>(first + pos), val);
+                sendWord(reinterpret_cast<uint64_t *>(second + pos), val);
+            }
+            *reinterpret_cast<uint2 *>(outBf16 + pos) = packed;
+            return;
         }
         if (mirror) {
             *reinterpret_cast<uint2 *>(mirror + pos) = packed;

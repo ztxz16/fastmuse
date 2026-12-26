@@ -397,9 +397,6 @@ struct Engine::Impl {
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
 #ifdef FASTMUSE_SM75
-#if FASTMUSE_SM == 70
-        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM75 backend");
-#endif
         require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;
         require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");
@@ -407,7 +404,7 @@ struct Engine::Impl {
         peer.nvTarget = d.nvTarget = nvTarget;
         peer.nvDraft = d.nvDraft = nvDraft;
 #else
-        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM75 backend");
+        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM70 or SM75 backend");
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
         if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
             for (const auto &[name, t] : files.target->tensors) {

@@ -299,6 +299,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             return;
         }
 #if FASTMUSE_SM == 70
+        if (d.nvTarget) {
+            nvfp4EmbedRms(rank, d.model.embed4, dst, rank.t.row, m, d.vision.features, d.vision.limit);
+            return;
+        }
         if (d.gg.target == GGLayout::Q8Tiles) {
             rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
                                                           d.vision.features, d.vision.limit);
@@ -453,7 +457,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
                                                                  (float2 *)post, (float2 *)next,
                                                                  (MusePair *)t.x, 1.e-8f, 1.e-5f);
     };
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+    // The final Volta Down joins on rank zero without a peer norm exchange.
+    constexpr bool fuseFinalNorm = false;
+#elif defined(FASTMUSE_SM75)
     // A full selection is in row order, so the last residual can feed the head directly.
     const bool fuseFinalNorm = d.nvTarget && outputs == m && (!d.sent || m <= turingRowLimit(d));
 #endif
@@ -498,7 +505,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             project(d, l.down, packed ? nullptr : t.mid, t.proj, m, prefill);
         }
         // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
-        B *capture = (d.draft.fc && i % 12 == 1) ? d.draft.features + (i / 12) * H : nullptr;
+        B *capture = (d.draft.loaded() && i % 12 == 1) ? d.draft.features + (i / 12) * H : nullptr;
 #ifdef FASTMUSE_SM75
         B *peerCapture = (capture && d.sent) ? d.peer->draft.features + (i / 12) * H : nullptr;
         finish(l.out, nextNorm, capture, peerCapture);
@@ -530,13 +537,17 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
                                                    t.softcapTable);
         } else {
-            if (outputs > 1 && d.gg.target == GGLayout::None) {
+            const bool halfHead = outputs > 1 && d.gg.target == GGLayout::None;
+            if (halfHead)
                 rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
-                denseHalf(d, t.selected, model.head, t.scores, outputs, Vocab, H, true);
-            } else {
+            else
                 rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+            if (d.nvTarget)
+                vocabNVFP4Single(d, t.selected, t.scores, outputs, halfHead);
+            else if (halfHead)
+                denseHalf(d, t.selected, model.head, t.scores, outputs, Vocab, H, true);
+            else
                 dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
-            }
             greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, t.softcapTable);
         }
 #elif defined(FASTMUSE_SM75)
@@ -582,7 +593,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, nullptr);
 #endif
     }
-    if (d.draft.fc)
+    if (d.draft.loaded())
         appendDraft(d, m);
     GPU(cudaPeekAtLastError());
 }

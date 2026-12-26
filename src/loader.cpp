@@ -173,21 +173,30 @@ struct Import {
             throw std::invalid_argument("Invalid NVFP4 tensor: " + name);
         return it->second;
     }
-    // The two upload windows stage a stripe of codes and its scale plane.
-    // The first GPU write places both in their final 16-row tile.
-    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = true) {
+    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = true,
+                    [[maybe_unused]] bool remote = false) {
         int n = 0;
         for (auto &[name, rows] : parts)
             n += rows;
         int ranks = peer && split ? 2 : 1;
-        size_t groups = k / 32;
-        size_t tiles = size_t(n / ranks / 16) * groups;
         Matrix result{nullptr, nullptr, n, k};
         float scale = 0.f;
         for (int rank = 0; rank < ranks; ++rank) {
             bool right = rank != 0;
+#if FASTMUSE_SM == 70
+            // Keep both planes in checkpoint order until the in-place Volta layout pass.
+            auto &owner = (right || remote) ? *peer : arena;
+            size_t elements = size_t(n / ranks) * k;
+            auto *dst = owner.takeNVFP4(elements / 2, ranks == 2);
+            auto *sf = owner.takeNVFP4(elements / 16, ranks == 2);
+            (right ? result.other : result.w) = dst;
+            (right ? result.otherS4 : result.s4) = sf;
+#else
+            size_t groups = k / 32;
+            size_t tiles = size_t(n / ranks / 16) * groups;
             auto *dst = (right ? *peer : arena).take<NvTile>(tiles);
             (rank ? result.other : result.w) = reinterpret_cast<uint8_t *>(dst);
+#endif
             int row = 0;
             for (auto &[name, rows] : parts) {
                 require(rows % (16 * ranks) == 0 && k % 32 == 0, "Invalid NVFP4 shard alignment");
@@ -207,6 +216,18 @@ struct Import {
                 scale = factor;
                 int local = rows / ranks;
                 if (dst) {
+#if FASTMUSE_SM == 70
+                    auto plane = [&](const Tensor &t, uint8_t *base, int stride) {
+                        size_t bytes = size_t(local) * stride;
+                        auto *out = reinterpret_cast<char *>(base + size_t(row) * stride);
+                        for (size_t i = 0; i < bytes; i += WindowBytes)
+                            jobs.push_back({t.file->fd, t.offset + rank * bytes + i,
+                                            std::min(WindowBytes, bytes - i), out + i, false, false,
+                                            right || remote});
+                    };
+                    plane(codes, dst, k / 2);
+                    plane(scales, sf, k / 16);
+#else
                     int step = int(WindowBytes / (groups * sizeof(NvTile))) * 16;
                     require(step > 0, "NVFP4 tile exceeds upload window");
                     for (int i = 0; i < local; i += step) {
@@ -220,15 +241,27 @@ struct Import {
                         j.scaleOffset = scales.offset + start / 16;
                         jobs.push_back(j);
                     }
+#endif
                 }
                 row += local;
             }
+#if FASTMUSE_SM == 70
+            result.scale2 = scale;
+#else
             if (dst)
                 (right ? *other : primary).nvScales.emplace(dst, scale);
+#endif
         }
         return result;
     }
     void nvDraftLayer(DraftLayer &l, const std::string &prefix) {
+#if FASTMUSE_SM == 70
+        auto a = prefix + "self_attn.", f = prefix + "mlp.";
+        l.qkv4 = nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}).volta();
+        l.o4 = nvMatrix(Q, {{a + "o_proj", H}}).volta();
+        l.gateup4 = nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}).volta();
+        l.down4 = nvMatrix(F, {{f + "down_proj", H}}).volta();
+#else
         auto assign = [](Matrix w, B *&left, B *&right) {
             left = reinterpret_cast<B *>(w.w);
             right = reinterpret_cast<B *>(w.other);
@@ -249,6 +282,7 @@ struct Import {
         assign(nvMatrix(Q, {{a + "o_proj", H}}), l.o, l.otherO);
         assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}), l.gateup, l.otherGate);
         assign(nvMatrix(F, {{f + "down_proj", H}}), l.down, l.otherDown);
+#endif
     }
 #endif
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
@@ -339,10 +373,15 @@ struct Import {
         const std::string root = "model.language_model.";
 #ifdef FASTMUSE_SM75
         if (primary.nvTarget) {
+#if FASTMUSE_SM == 70
+            m.embed4 = nvMatrix(H, {{root + "embed_tokens", Vocab}}, false, direct && hasDraft).volta();
+            m.head4 = nvMatrix(H, {{"lm_head", Vocab}}).volta();
+#else
             m.embed = reinterpret_cast<B *>(nvMatrix(H, {{root + "embed_tokens", Vocab}}, false).w);
             auto head = nvMatrix(H, {{"lm_head", Vocab}});
             m.head = reinterpret_cast<B *>(head.w);
             m.otherHead = reinterpret_cast<B *>(head.other);
+#endif
         } else
 #endif
         {
@@ -446,8 +485,12 @@ struct Import {
 #ifdef FASTMUSE_SM75
         if (primary.nvDraft) {
             auto fc = nvMatrix(DraftLayers * H, {{"fc", H}});
+#if FASTMUSE_SM == 70
+            d.fc4 = fc.volta();
+#else
             d.fc = reinterpret_cast<B *>(fc.w);
             d.otherFc = reinterpret_cast<B *>(fc.other);
+#endif
         } else
 #endif
             d.fc = projection("fc.weight", H, DraftLayers * H, d.otherFc);

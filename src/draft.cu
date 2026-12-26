@@ -1126,6 +1126,14 @@ void appendDraft(Device &d, int m) {
             voltaPartnerBuffers(d, leftX, rightX);
             if (leftX) {
                 draftFcVolta4(d, m);
+            } else if (d.nvDraft) {
+                forkPeer(d);
+                draftLinearNVFP4(peer, w.fc4, true, peer.draft.features, a.proj + H / 2, m, H / 2,
+                                 H * DraftLayers, H, nullptr, false);
+                GPU(cudaSetDevice(d.device));
+                draftLinearNVFP4(d, w.fc4, false, w.features, a.proj, m, H / 2, H * DraftLayers, H, nullptr,
+                                 false);
+                joinPeer(d);
             } else {
                 forkPeer(d);
                 draftLinear(peer, peer.draft.features, w.otherFc, a.proj + H / 2, m, H / 2, H * DraftLayers, H);
@@ -1161,14 +1169,20 @@ void appendDraft(Device &d, int m) {
             forkPeer(d);
             for (int i = 0; i < DraftLayers; ++i) {
                 auto &l = w.layers[i];
-                draftKvVolta(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, m, halfKv, false);
+                if (d.nvDraft)
+                    draftKvVoltaNVFP4(peer, l.qkv4, true, peerNormBuffer(d), peer.t.packed, m, halfKv, false);
+                else
+                    draftKvVolta(peer, peerNormBuffer(d), l.otherKv(), peer.t.packed, m, halfKv, false);
                 positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
                     peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
             }
             GPU(cudaSetDevice(d.device));
             for (int i = 0; i < DraftLayers; ++i) {
                 auto &l = w.layers[i];
-                draftKvVolta(d, a.x, l.kv(), a.packed, m, halfKv, false);
+                if (d.nvDraft)
+                    draftKvVoltaNVFP4(d, l.qkv4, false, a.x, a.packed, m, halfKv, false);
+                else
+                    draftKvVolta(d, a.x, l.kv(), a.packed, m, halfKv, false);
                 positions<true, true><<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache,
                                                                         a.row, w.capacity, 1);
             }
@@ -1182,7 +1196,10 @@ void appendDraft(Device &d, int m) {
         normalize832<false, false><<<m, 832, 0, peer.stream>>>(peer.t.proj, normLocal, peer.t.x);
         for (int i = 0; i < DraftLayers; ++i) {
             auto &l = w.layers[i];
-            draftKvVolta(peer, peer.t.x, l.otherKv(), peer.t.packed, m, false, i == 0);
+            if (d.nvDraft)
+                draftKvVoltaNVFP4(peer, l.qkv4, true, peer.t.x, peer.t.packed, m, false, i == 0);
+            else
+                draftKvVolta(peer, peer.t.x, l.otherKv(), peer.t.packed, m, false, i == 0);
             positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
                 peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
         }
@@ -1190,21 +1207,29 @@ void appendDraft(Device &d, int m) {
         normalize832<false, false><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
         for (int i = 0; i < DraftLayers; ++i) {
             auto &l = w.layers[i];
-            draftKvVolta(d, a.x, l.kv(), a.packed, m, false, i == 0);
+            if (d.nvDraft)
+                draftKvVoltaNVFP4(d, l.qkv4, false, a.x, a.packed, m, false, i == 0);
+            else
+                draftKvVolta(d, a.x, l.kv(), a.packed, m, false, i == 0);
             positions<true, true>
                 <<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
         }
         joinPeer(d);
         return;
     }
-    densePair(d, w.features, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
+    if (d.nvDraft)
+        draftLinearNVFP4(d, w.fc4, false, w.features, a.proj, m, H, H * DraftLayers, H, nullptr, false);
+    else
+        densePair(d, w.features, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
     const bool halfKv1 = m > 1 && m <= TuringSmallRows && d.gg.draft == GGLayout::None;
     if (halfKv1)
         normalize832<false, true><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
     else
         normalize832<false, false><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
     for (auto &l : w.layers) {
-        if (halfKv1)
+        if (d.nvDraft)
+            draftKvVoltaNVFP4(d, l.qkv4, false, a.x, a.packed, m, halfKv1, false);
+        else if (halfKv1)
             denseHalf(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H, true);
         else
             dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
@@ -1223,20 +1248,38 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool halfIn = f
         }
         auto &peer = *d.peer;
         forkPeer(d);
-        draftGateUpHalf(peer, peerNormBuffer(d), l.otherGate, peer.t.mid + F / 2, a.mid + F / 2, m, halfIn);
+        if (d.nvDraft)
+            draftLinearNVFP4(peer, l.gateup4, true, peerNormBuffer(d), peer.t.mid + F / 2, m, F, H, F,
+                             a.mid + F / 2, halfIn, true);
+        else
+            draftGateUpHalf(peer, peerNormBuffer(d), l.otherGate, peer.t.mid + F / 2, a.mid + F / 2, m, halfIn);
         GPU(cudaSetDevice(d.device));
-        draftGateUpHalf(d, a.proj, l.gateup, a.mid, peer.t.mid, m, halfIn);
+        if (d.nvDraft)
+            draftLinearNVFP4(d, l.gateup4, false, a.proj, a.mid, m, F, H, F, peer.t.mid, halfIn, true);
+        else
+            draftGateUpHalf(d, a.proj, l.gateup, a.mid, peer.t.mid, m, halfIn);
         barrierPeer(d);
         GPU(cudaSetDevice(peer.device));
-        draftLinearHalf(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H, m > 1);
+        if (d.nvDraft)
+            draftLinearNVFP4(peer, l.down4, true, peer.t.mid, a.proj + H / 2, m, H / 2, F, H, nullptr, m > 1);
+        else
+            draftLinearHalf(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H, m > 1);
         GPU(cudaSetDevice(d.device));
-        draftLinearHalf(d, a.mid, l.down, a.proj, m, H / 2, F, H, m > 1);
+        if (d.nvDraft)
+            draftLinearNVFP4(d, l.down4, false, a.mid, a.proj, m, H / 2, F, H, nullptr, m > 1);
+        else
+            draftLinearHalf(d, a.mid, l.down, a.proj, m, H / 2, F, H, m > 1);
         joinPeer(d);
         return;
     }
     if (!d.peer && d.gg.draft == GGLayout::None) {
-        draftGateUpHalf(d, a.proj, l.gateup, a.mid, nullptr, m, halfIn);
-        draftLinearHalf(d, a.mid, l.down, a.proj, m, H, F, H, m > 1);
+        if (d.nvDraft) {
+            draftLinearNVFP4(d, l.gateup4, false, a.proj, a.mid, m, 2 * F, H, F, nullptr, halfIn, true);
+            draftLinearNVFP4(d, l.down4, false, a.mid, a.proj, m, H, F, H, nullptr, m > 1);
+        } else {
+            draftGateUpHalf(d, a.proj, l.gateup, a.mid, nullptr, m, halfIn);
+            draftLinearHalf(d, a.mid, l.down, a.proj, m, H, F, H, m > 1);
+        }
         return;
     }
     densePair(d, a.proj, l.gateup, l.otherGate, a.gateup, m, 2 * F, H);
@@ -1253,6 +1296,8 @@ void propose(Device &d, int batch, int width) {
         ggEmbed(d, w.anchors, a.hidden, m, width);
     else if (d.gg.target == GGLayout::Q8Tiles)
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
+    else if (d.nvTarget)
+        nvfp4EmbedDraft(d, d.model.embed4, a.hidden, w.anchors, m, width);
     else
         embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width, d.model.otherEmbed);
     B *leftX = nullptr, *rightX = nullptr, *leftMid = nullptr, *rightMid = nullptr;
@@ -1308,8 +1353,12 @@ void propose(Device &d, int batch, int width) {
                         draftOVolta4(d, l, m, voltaHalf);
                     } else {
                         forkPeer(d);
-                        draftLinearHalf(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H,
-                                        DraftQKV / 2, voltaHalf);
+                        if (d.nvDraft)
+                            draftLinearNVFP4(peer, l.qkv4, true, peerIn, peer.t.packed, m, DraftQKV / 2, H,
+                                             DraftQKV / 2, nullptr, voltaHalf);
+                        else
+                            draftLinearHalf(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H,
+                                            DraftQKV / 2, voltaHalf);
                         positions<false, true><<<dim3(m, 6), 128, 0, peer.stream>>>(
                             peer.t.packed, l.qnorm, l.knorm, nullptr, w.anchors, w.capacity, width);
                         runDraftAttentionVolta<true>(peer, peer.t.packed, peer.draft.layers[li].cache,
@@ -1317,8 +1366,12 @@ void propose(Device &d, int batch, int width) {
                                                      peer.t.partial, a.attention + Q / 2, nullptr, nullptr,
                                                      voltaHalf);
                         GPU(cudaSetDevice(d.device));
-                        draftLinearHalf(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2,
-                                        voltaHalf);
+                        if (d.nvDraft)
+                            draftLinearNVFP4(d, l.qkv4, false, a.proj, a.packed, m, DraftQKV / 2, H,
+                                             DraftQKV / 2, nullptr, voltaHalf);
+                        else
+                            draftLinearHalf(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2,
+                                            voltaHalf);
                         positions<false, true><<<dim3(m, 6), 128, 0, stream>>>(
                             a.packed, l.qnorm, l.knorm, nullptr, w.anchors, w.capacity, width);
                         runDraftAttentionVolta<true>(d, a.packed, l.cache, w.anchors, w.capacity, width, m,
@@ -1326,14 +1379,26 @@ void propose(Device &d, int batch, int width) {
                                                      voltaHalf);
                         barrierPeer(d);
                         GPU(cudaSetDevice(peer.device));
-                        draftLinearHalf(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H, voltaHalf);
+                        if (d.nvDraft)
+                            draftLinearNVFP4(peer, l.o4, true, peer.t.mid, a.proj + H / 2, m, H / 2, Q, H,
+                                             nullptr, voltaHalf);
+                        else
+                            draftLinearHalf(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H,
+                                            voltaHalf);
                         GPU(cudaSetDevice(d.device));
-                        draftLinearHalf(d, a.attention, l.o, a.proj, m, H / 2, Q, H, voltaHalf);
+                        if (d.nvDraft)
+                            draftLinearNVFP4(d, l.o4, false, a.attention, a.proj, m, H / 2, Q, H, nullptr,
+                                             voltaHalf);
+                        else
+                            draftLinearHalf(d, a.attention, l.o, a.proj, m, H / 2, Q, H, voltaHalf);
                         joinPeer(d);
                     }
                 } else
                 {
-                    if (voltaHalf)
+                    if (d.nvDraft)
+                        draftLinearNVFP4(d, l.qkv4, false, a.proj, a.packed, m, DraftQKV, H, DraftQKV, nullptr,
+                                         voltaHalf);
+                    else if (voltaHalf)
                         denseHalf(d, a.proj, l.qkv, a.packed, m, DraftQKV, H, true);
                     else
                         densePair(d, a.proj, l.qkv, l.otherQkv, a.packed, m, DraftQKV, H);
@@ -1341,7 +1406,9 @@ void propose(Device &d, int batch, int width) {
                                                                       w.anchors, w.capacity, width);
                     runDraftAttentionVolta<false>(d, a.packed, l.cache, w.anchors, w.capacity, width, m,
                                                   a.attention, a.partial, nullptr, nullptr, nullptr, voltaHalf);
-                    if (voltaHalf)
+                    if (d.nvDraft)
+                        draftLinearNVFP4(d, l.o4, false, a.attention, a.proj, m, H, Q, H, nullptr, voltaHalf);
+                    else if (voltaHalf)
                         denseHalf(d, a.attention, l.o, a.proj, m, H, Q, true);
                     else
                         densePair(d, a.attention, l.o, l.otherO, a.proj, m, H, Q);
@@ -1624,12 +1691,18 @@ void propose(Device &d, int batch, int width) {
         normalize832<true, true><<<n, 832, 0, stream>>>(a.hidden, w.norm, a.selected, width);
         if (w.selector)
             denseHalf(d, a.selected, w.selector, w.projection, n, Rank, H, true);
-        denseHalf(d, a.selected, d.model.head, a.scores, n, Vocab, H, true);
+        if (d.nvTarget)
+            vocabNVFP4Single(d, a.selected, a.scores, n, true);
+        else
+            denseHalf(d, a.selected, d.model.head, a.scores, n, Vocab, H, true);
     } else {
         normalize832<true, false><<<n, 832, 0, stream>>>(a.hidden, w.norm, a.selected, width);
         if (w.selector)
             dense(d, a.selected, w.selector, w.projection, n, Rank, H);
-        dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
+        if (d.nvTarget)
+            vocabNVFP4Single(d, a.selected, a.scores, n, false);
+        else
+            dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
     }
 #else
     normalize<true><<<n, 512, 0, stream>>>(a.hidden, w.norm, a.selected, width);
@@ -1701,8 +1774,16 @@ void warmDense(Device &d, int m, int outputs) {
     }
 #endif
     for (int n = 1; n <= m; n = n < 4 ? n + 1 : 2 * n) {
-        if (n <= outputs)
-            dense(d, t.selected, d.model.head, t.scores, n, Vocab, H);
+        if (n <= outputs) {
+#if FASTMUSE_SM == 70
+            if (d.nvTarget && !d.sent)
+                vocabNVFP4Single(d, t.selected, t.scores, n, n > 1);
+            else if (d.nvTarget)
+                vocabForkVolta(d, t.selected, peerNormBuffer(d), t.scores, d.peer->t.scores, n, Vocab, n > 1);
+            else
+#endif
+                dense(d, t.selected, d.model.head, t.scores, n, Vocab, H);
+        }
         if (!w.fc)
             continue;
 
