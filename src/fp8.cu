@@ -10,7 +10,10 @@ namespace fastmuse {
 template <int Rows> bool tile(void *, void *, float *, float *, void *, int, int, int, cudaStream_t);
 static bool blockGemm(void *x, void *w, float *sx, float *sw, void *y, int m, int n, int k,
                       cudaStream_t stream) {
-    auto run = m > 256 ? tile<128> : (m >= 192 ? tile<64> : tile<32>);
+    // The larger FFN matrices have enough column tiles to keep the GPU
+    // occupied with fewer trips through K at verification batch sizes.
+    const int threshold = n >= F ? 97 : k >= F ? Fp8DownTile64Min : 129;
+    auto run = m > 256 ? tile<128> : (m >= threshold ? tile<64> : tile<32>);
     return run(x, w, sx, sw, y, m, n, k, stream);
 }
 #endif
@@ -69,8 +72,15 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
         // for ragged tails instead of rereading the entire model per row.
         if (m <= 4)
             GemvBF16FP8Cs128Kernel<4, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
+#if FASTMUSE_SM == 120
+        else if (w.n >= F)
+            fp8Short<8><<<w.n / 16, 256, 0, d.stream>>>(x, w.w, w.s, y, m, w.n, w.k);
+        else
+            fp8Short<4><<<w.n / 16, 128, 0, d.stream>>>(x, w.w, w.s, y, m, w.n, w.k);
+#else
         else
             GemvBF16FP8Cs128Kernel<8, 4><<<w.n / 4, 128, 0, d.stream>>>(x, w.w, w.s, y, w.k, w.n);
+#endif
     } else {
         if (x)
             groupQuant<false><<<(m * w.k + 511) / 512, 128, 0, d.stream>>>(x, a.quant, a.scales, m, w.k);

@@ -104,6 +104,73 @@ __global__ __launch_bounds__(128, 4) void GemvBF16FP8Cs128Kernel(const __nv_bflo
     }
 }
 
+#if FASTMUSE_SM == 120
+// Preserve BF16 activations on the ragged tail between GEMV and the
+// block-scaled FP8 path. E4M3 values, including subnormals, are exact in
+// both FP16 and BF16. Apply one FP32 scale per 128 terms.
+__device__ __forceinline__ unsigned fp8Pair(unsigned x) {
+    __half2 v = __nv_cvt_fp8x2_to_halfraw2(static_cast<unsigned short>(x), __NV_E4M3);
+    auto f = __half22float2(v);
+    auto p = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<unsigned *>(&p);
+}
+template <int Warps>
+__global__ void fp8Short(const B *__restrict__ x, const uint8_t *__restrict__ w,
+                         const float *__restrict__ scale, B *y, int m, int n, int k) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4;
+    int col = blockIdx.x * 16 + g, row = 2 * (lane % 4);
+    float4 acc{};
+    for (int b = warp; b < k / 128; b += Warps) {
+        float s = scale[col / 128 * (k / 128) + b];
+        float4 d{};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int off = b * 128 + j * 64 + (lane % 4) * 16;
+            uint4 a = loadStreaming(w + size_t(col) * k + off);
+            uint4 z = loadStreaming(w + size_t(col + 8) * k + off);
+            auto *v = reinterpret_cast<const uint4 *>(x + min(g, m - 1) * k + off);
+            uint4 lo = v[0], hi = v[1];
+            auto dot = [&](unsigned u, unsigned p, unsigned x0, unsigned x1) {
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                    : "r"(fp8Pair(u)), "r"(fp8Pair(p)), "r"(fp8Pair(u >> 16)), "r"(fp8Pair(p >> 16)), "r"(x0),
+                      "r"(x1));
+            };
+            dot(a.x, z.x, lo.x, lo.y);
+            dot(a.y, z.y, lo.z, lo.w);
+            dot(a.z, z.z, hi.x, hi.y);
+            dot(a.w, z.w, hi.z, hi.w);
+        }
+        acc.x += d.x * s;
+        acc.y += d.y * s;
+        acc.z += d.z * s;
+        acc.w += d.w * s;
+    }
+    __shared__ float4 partial[Warps][32];
+    partial[warp][lane] = acc;
+    __syncthreads();
+    if (warp)
+        return;
+#pragma unroll
+    for (int i = 1; i < Warps; i++) {
+        float4 a = partial[i][lane];
+        acc.x += a.x;
+        acc.y += a.y;
+        acc.z += a.z;
+        acc.w += a.w;
+    }
+    if (row < m) {
+        y[row * n + col] = B(acc.x);
+        y[row * n + col + 8] = B(acc.z);
+    }
+    if (row + 1 < m) {
+        y[(row + 1) * n + col] = B(acc.y);
+        y[(row + 1) * n + col + 8] = B(acc.w);
+    }
+}
+#endif
+
 // Expand two adjacent E4M3 values to half at 1/256 of their value, including
 // subnormals. Restore the combined exponent bias once per 128-wide dot product.
 constexpr float ScaleCorrection = FASTMUSE_SM < 89 ? 256.f * 256.f : 1.f;

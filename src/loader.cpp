@@ -562,8 +562,9 @@ struct Import {
                     GGLayout layout = GGLayout::None, int outCols = 0, int colOffset = 0) {
         const bool tiled = layout == GGLayout::Q8Tiles;
         const size_t stride = gguf::rowBytes(t.type, cols);
-        const int group = rope ? rope : tiled ? 16 : 1;
-        const size_t capacity = tiled || (layout == GGLayout::Native && !rope) ? WindowBytes : WindowBytes / 2;
+        const bool tiles = tiled || layout == GGLayout::MmaTiles;
+        const int group = rope ? rope : tiles ? 16 : 1;
+        const size_t capacity = tiles || (layout == GGLayout::Native && !rope) ? WindowBytes : WindowBytes / 2;
         require(stride && row % group == 0 && rows % group == 0 && stride * group <= capacity,
                 "Unsupported GGUF tensor alignment");
         if (tiled)
@@ -622,6 +623,7 @@ struct Import {
                 const size_t stride = gguf::rowBytes(t.type, k);
                 int first, rows;
                 uint8_t *dst;
+                auto storage = layout;
                 if (tiled) {
                     rows = split ? width / 2 : width;
                     first = rank * rows;
@@ -636,13 +638,16 @@ struct Import {
                     dst = alloc.take<uint8_t>(rows * stride);
                     if (!base)
                         base = dst;
+                    if (!vision && rows % 16 == 0 && GGPart::canTile(t.type, k))
+                        storage = GGLayout::MmaTiles;
                     if (dst)
-                        (rank ? other->gg : gg).parts.emplace(dst, GGPart{t.type, rows, k});
+                        (rank ? other->gg : gg)
+                            .parts.emplace(dst, GGPart{t.type, rows, k, storage == GGLayout::MmaTiles});
                 }
                 int rope = 0;
                 if (name.ends_with(".attn_q") || name.ends_with(".attn_k"))
                     rope = target ? D : vision ? 96 : 0;
-                importRows(t, first, rows, k, dst, rank, rope, layout);
+                importRows(t, first, rows, k, dst, rank, rope, storage);
             }
         }
         return m;
@@ -813,6 +818,9 @@ struct Import {
         // Mapped tile transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
         const bool mapped =
+#if FASTMUSE_SM == 120
+            files.target || files.assistant ||
+#endif
 #ifdef FASTMUSE_SM75
             primary.nvTarget || primary.nvDraft ||
 #endif
@@ -862,6 +870,12 @@ struct Import {
                 }
                 if (c.cpu)
                     return;
+#if FASTMUSE_SM == 120
+                if (j.layout == GGLayout::MmaTiles) {
+                    loadGGMma(j.type, buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
+                    return;
+                }
+#endif
 #ifdef FASTMUSE_SM75
                 if (j.layout == GGLayout::Q8Tiles) {
                     loadQ8(buf, j.dst, j.bytes, j.cols, j.rope, window.stream);

@@ -13,7 +13,8 @@ template <class T> T *upload(Allocation &arena, const std::vector<T> &host) {
     return device;
 }
 bool checkProjection(int m) {
-    constexpr int n = 384, k = 512, groups = k / 128;
+    constexpr int k = 512, groups = k / 128;
+    const int n = m == 7 ? F : 384;
     std::mt19937 rng(m);
     std::vector<uint8_t> x(m * k), w(n * k);
     std::vector<float> sx(groups * m), sw(groups * (n / 128));
@@ -31,8 +32,20 @@ bool checkProjection(int m) {
     Allocation arena;
     Device d;
     Matrix mat;
-    B *result;
+    B *result, *input = nullptr;
+    // Decode uses the original BF16 activations below eight rows. Supply
+    // exactly the same values as the scaled FP8 test fixture for comparison.
+    std::vector<B> activations;
+    if (m < 8) {
+        activations.resize(m * k);
+        for (int i = 0; i < m * k; ++i) {
+            float v = (x[i] & 127) == 0x38 ? 1.f : 2.f;
+            activations[i] = B((x[i] & 128 ? -v : v) * sx[(i % k / 128) * m + i / k]);
+        }
+    }
     auto plan = [&] {
+        if (m < 8)
+            input = upload(arena, activations);
         d.t.quant = upload(arena, x);
         d.t.scales = upload(arena, sx);
         mat = {upload(arena, w), upload(arena, sw), n, k};
@@ -41,7 +54,7 @@ bool checkProjection(int m) {
     plan();
     arena.reserve();
     plan();
-    project(d, mat, nullptr, result, m);
+    project(d, mat, input, result, m);
     GPU(cudaMemcpy(y.data(), result, y.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < n; ++j) {
@@ -107,11 +120,16 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
+#if FASTMUSE_SM == 120
+    // Exercise the BF16 tail and the transition to quantized decoding.
+    for (int m : {5, 6, 7, 8, 9, 16})
+#else
 #if FASTMUSE_SM == 75
     if (!checkDense())
         return 1;
 #endif
     for (int m : {8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257})
+#endif
         if (!checkProjection(m))
             return 1;
 }

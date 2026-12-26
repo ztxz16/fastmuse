@@ -149,6 +149,11 @@ struct Workspace {
 struct GGPart {
     gguf::Type type;
     int rows, cols;
+    bool mma = false;
+    static constexpr bool canTile(gguf::Type t, int k) {
+        return FASTMUSE_SM == 120 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0) &&
+               k > 0 && k <= H * DraftLayers && k % 256 == 0;
+    }
 };
 // Keep the validated readers alive only through weight transfer. The backend
 // chooses the physical layout using these same headers, never by reopening files.
@@ -156,7 +161,7 @@ struct GGFiles {
     std::unique_ptr<gguf::Reader> target, assistant, projector;
     explicit GGFiles(const Config &);
 };
-enum class GGLayout { None, Native, Q8Tiles };
+enum class GGLayout { None, Native, Q8Tiles, MmaTiles };
 struct GGWeights {
     GGLayout target = GGLayout::None, draft = GGLayout::None, projector = GGLayout::None;
     gguf::Type embedding = gguf::BF16;
@@ -289,7 +294,10 @@ constexpr int AttentionPrefillMin = 128;
 constexpr int AttentionPrefillMin = 257;
 #endif
 #ifndef FASTMUSE_SM75
-constexpr int GGPrefillMin = 128;
+constexpr int GGPrefillMin = 128, GGMmaPrefillMin = 192;
+#if FASTMUSE_SM == 120
+constexpr int Fp8DownTile64Min = 65;
+#endif
 // Round within the power-of-two allocation. Inactive rows stay out of KV.
 constexpr int ggRows(int m) {
     int step = m <= 1024 ? 128 : (m <= 2048 ? 256 : 512);
@@ -305,6 +313,9 @@ struct GGOptions {
     bool gelu = false, add = false;
 };
 bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, GGOptions = {});
+#if FASTMUSE_SM == 120
+void loadGGMma(gguf::Type, const void *, void *, size_t bytes, int k, int rope, cudaStream_t);
+#endif
 void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);
 void load(const Config &, const GGFiles &, Device &, Allocation &, Allocation &);
 void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);

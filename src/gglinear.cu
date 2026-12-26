@@ -26,6 +26,10 @@ struct Output {
     }
 };
 
+#if FASTMUSE_SM == 120
+#include "ggmma.cuh"
+#endif
+
 template <Type T>
 __global__ void gather(const uint8_t *w, size_t pitch, const Row *rows, B *out, int width, const B *features,
                        int limit) {
@@ -171,7 +175,7 @@ template <Type T> __global__ void unpackTile(const uint8_t *w, B *dst, int group
 }
 
 template <Type T>
-bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, int m, int n, int k) {
+bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, int m, int n, int k, bool mma) {
     const int step = GGTileBytes / sizeof(B) / k / 128 * 128;
     if (!step)
         return false;
@@ -181,8 +185,14 @@ bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, in
         if (!graph)
             return false;
         int groups = rows * k / 256;
-        unpackTile<T>
-            <<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch, static_cast<B *>(d.t.blasSpace), groups);
+#if FASTMUSE_SM == 120
+        if (mma)
+            ggmma::expand<T><<<groups / 16, 256, 0, d.stream>>>(reinterpret_cast<const uint4 *>(w + r * pitch),
+                                                                static_cast<B *>(d.t.blasSpace), k / 256);
+        else
+#endif
+            unpackTile<T><<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch,
+                                                                  static_cast<B *>(d.t.blasSpace), groups);
         GPU(cudaGraphLaunch(graph, d.stream));
     }
     return true;
@@ -319,6 +329,29 @@ template <class Fn> void dispatch(Type type, Fn fn) {
 }
 } // namespace
 
+#if FASTMUSE_SM == 120
+void loadGGMma(gguf::Type type, const void *src, void *dst, size_t bytes, int k, int rope,
+               cudaStream_t stream) {
+    require(GGPart::canTile(type, k) && (!rope || rope == D) && bytes &&
+                bytes % ((rope ? rope : 16) * gguf::rowBytes(type, k)) == 0,
+            "Invalid GGUF MMA tile dimensions or type");
+    void *mapped;
+    GPU(cudaHostGetDevicePointer(&mapped, const_cast<void *>(src), 0));
+    dim3 grid(k / 256, bytes / (16 * gguf::rowBytes(type, k)));
+    auto launch = [&](auto tag) {
+        constexpr auto t = decltype(tag)::value;
+        ggmma::pack<t><<<grid, t == Q8_0 ? 256 : 128, 0, stream>>>(static_cast<const uint8_t *>(mapped),
+                                                                   static_cast<uint4 *>(dst), k / 256, rope);
+    };
+    if (type == Q4_K)
+        launch(std::integral_constant<Type, Q4_K>{});
+    else if (type == Q4_0)
+        launch(std::integral_constant<Type, Q4_0>{});
+    else
+        launch(std::integral_constant<Type, Q8_0>{});
+}
+#endif
+
 void ggEmbed(Device &d, const Row *rows, B *out, int m, int width) {
     dispatch(d.gg.embedding, [&](auto type) {
         gather<decltype(type)::value><<<m, 256, 0, d.stream>>>(reinterpret_cast<const uint8_t *>(d.model.embed),
@@ -340,16 +373,45 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
         Output out{y + offset, opts.bias ? opts.bias + offset : nullptr, opts.stride ? opts.stride : n,
                    opts.gelu, opts.add};
         size_t pitch = gguf::rowBytes(part->second.type, k);
+#if FASTMUSE_SM == 120
+        if (part->second.mma) {
+            // Adjacent Q/K/V and Gate/Up slabs share a launch if no padding or
+            // format boundary separates them. Submatrix keys stay addressable.
+            while (offset + cols < n) {
+                auto next = std::next(part);
+                if (next == d.gg.parts.end() || next->first != w + cols * pitch || !next->second.mma ||
+                    next->second.type != part->second.type || next->second.cols != k ||
+                    offset + cols + next->second.rows > n)
+                    break;
+                part = next;
+                cols += part->second.rows;
+            }
+        }
+#endif
         dispatch(part->second.type, [&](auto tag) {
             constexpr Type t = decltype(tag)::value;
             if constexpr (t == Q4_K || t == Q8_0) {
 #ifndef FASTMUSE_SM75
-                if (opts.prefill && d.gg.prefill && m >= GGPrefillMin && k % 256 == 0 && !out.bias &&
-                    !out.gelu && !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k)) {
+                // For short prompts MMA can reuse the original tiles without
+                // writing and rereading an expanded BF16 panel.
+                const int threshold = part->second.mma ? GGMmaPrefillMin : GGPrefillMin;
+                if (opts.prefill && d.gg.prefill && m >= threshold && k % 256 == 0 && !out.bias && !out.gelu &&
+                    !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k, part->second.mma)) {
                     flrt::paths::hit(flrt::paths::Gemm);
                     return;
                 }
 #endif
+            }
+#if FASTMUSE_SM == 120
+            if constexpr (t == Q4_K || t == Q8_0 || t == Q4_0) {
+                if (part->second.mma) {
+                    flrt::paths::hit(flrt::paths::Tile);
+                    ggmma::launch<t>(d, w, x, out, m, cols, k);
+                    return;
+                }
+            }
+#endif
+            if constexpr (t == Q4_K || t == Q8_0) {
                 if (m <= 32 && k % 256 == 0) {
                     flrt::paths::hit(flrt::paths::PackedDot);
                     if (m == 1)

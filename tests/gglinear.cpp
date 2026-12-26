@@ -1,5 +1,6 @@
 #include "core.h"
 #include <array>
+#include <algorithm>
 #include <cstring>
 using namespace fastmuse;
 using namespace fastmuse::gguf;
@@ -82,6 +83,73 @@ uint32_t checksum(const uint16_t *src, int stride) {
     return hash;
 }
 
+#if FASTMUSE_SM == 120
+// Use the native projection as an independent reference. Distinct rows and
+// blocks expose the direction of the GGUF rotary permutation. One-hot inputs
+// visit every coefficient, including a partial final activation tile.
+bool checkMma() {
+    constexpr int cols = D, inner = 2 * K;
+    Device d{};
+    Allocation pool;
+    uint8_t *a, *b;
+    B *x, *y;
+    auto bind = [&] {
+        a = pool.take<uint8_t>(cols * rowBytes(Q8_0, inner));
+        b = pool.take<uint8_t>(cols * rowBytes(Q8_0, inner));
+        x = pool.take<B>(inner * inner);
+        y = pool.take<B>(cols * inner);
+        d.t.blasSpace = pool.take<B>(cols * inner);
+    };
+    bind();
+    pool.reserve();
+    bind();
+    std::vector<B> input(inner * inner, B(0.f));
+    for (int i = 0; i < inner; ++i)
+        input[i * inner + i] = B(1.f);
+    GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
+    uint8_t *raw;
+    GPU(cudaHostAlloc(reinterpret_cast<void **>(&raw), cols * rowBytes(Q8_0, inner), cudaHostAllocMapped));
+    std::vector<uint16_t> ref(cols * inner), out(ref.size());
+    for (auto type : {Q4_0, Q4_K, Q8_0}) {
+        size_t pitch = rowBytes(type, inner);
+        std::vector<uint8_t> native(pitch * cols);
+        for (int i = 0; i < cols; ++i) {
+            auto *row = raw + i * pitch;
+            for (int j = 0; j < 2; ++j) {
+                auto *p = row + j * pitch / 2;
+                fill(p, type);
+                auto [block, bytes] = format(type);
+                for (int off = 0; off < K / block; ++off)
+                    p[off * bytes] = uint8_t(i + j * cols);
+            }
+            int dest = i / 2 + i % 2 * (cols / 2);
+            std::memcpy(native.data() + dest * pitch, row, pitch);
+        }
+        GPU(cudaMemcpy(a, native.data(), native.size(), cudaMemcpyHostToDevice));
+        loadGGMma(type, raw, b, native.size(), inner, D, d.stream);
+        d.gg.parts[a] = {type, cols, inner};
+        d.gg.parts[b] = {type, cols, inner, true};
+        auto project = [&](uint8_t *w, int rows, auto &result) {
+            for (int r = 0; r < inner; r += rows)
+                if (!ggLinear(d, w, x + r * inner, y + r * cols, std::min(rows, inner - r), cols, inner))
+                    return false;
+            GPU(cudaMemcpy(result.data(), y, result.size() * sizeof(B), cudaMemcpyDeviceToHost));
+            return true;
+        };
+        if (!project(a, 8, ref))
+            return false;
+        for (int rows : {1, 7, 8, 9, 16, 31, 64}) {
+            if (!project(b, rows, out) || out != ref) {
+                fprintf(stderr, "GGUF tiled projection type %d rows %d failed\n", type, rows);
+                return false;
+            }
+        }
+    }
+    GPU(cudaFreeHost(raw));
+    return true;
+}
+#endif
+
 // The second token starts at a format-dependent row offset. Repeat the
 // independent fixture across the entire embedding, including the last block.
 bool checkEmbedding() {
@@ -118,7 +186,7 @@ bool checkEmbedding() {
 #ifndef FASTMUSE_SM75
 // Replay a ragged mixed projection into the second half of a TP destination.
 // Compare with the original WMMA kernel, including the untouched first half.
-bool checkPrefill() {
+bool checkPrefill(bool tiled = false) {
     constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = ggRows(rows);
     static_assert(padded <= bucket(rows));
     Device d{};
@@ -141,14 +209,23 @@ bool checkPrefill() {
         w = a.take<uint8_t>(weights.size());
         x = a.take<B>(input.size());
         y = a.take<B>(padded * stride);
-        d.t.blasSpace = a.take<B>(cols * K);
+        d.t.blasSpace = a.take<B>(2 * padded * K);
     };
     bind();
     a.reserve();
     bind();
-    d.gg.parts.emplace(w, GGPart{Q4_K, cols, K});
-    d.gg.parts.emplace(w + first, GGPart{Q8_0, cols, K});
-    GPU(cudaMemcpyAsync(w, weights.data(), weights.size(), cudaMemcpyHostToDevice, d.stream));
+    d.gg.parts.emplace(w, GGPart{Q4_K, cols, K, tiled});
+    d.gg.parts.emplace(w + first, GGPart{Q8_0, cols, K, tiled});
+#if FASTMUSE_SM == 120
+    if (tiled) {
+        GPU(cudaHostRegister(weights.data(), weights.size(), cudaHostRegisterMapped));
+        loadGGMma(Q4_K, weights.data(), w, first, K, 0, d.stream);
+        loadGGMma(Q8_0, weights.data() + first, w + first, second, K, 0, d.stream);
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaHostUnregister(weights.data()));
+    } else
+#endif
+        GPU(cudaMemcpyAsync(w, weights.data(), weights.size(), cudaMemcpyHostToDevice, d.stream));
     GPU(cudaMemcpyAsync(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice, d.stream));
     auto run = [&](int m, bool prefill) {
         GPU(cudaMemsetAsync(y, 0, padded * stride * sizeof(B), d.stream));
@@ -196,6 +273,10 @@ int main(int argc, char **argv) {
 #endif
     if (!checkEmbedding())
         return 1;
+#if FASTMUSE_SM == 120
+    if (!checkMma() || (!projectionOnly && !checkPrefill(true)))
+        return 1;
+#endif
     Allocation a;
     a.take<uint8_t>(N * 1024);
     a.take<B>(K * K);

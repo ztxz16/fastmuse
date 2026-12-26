@@ -284,6 +284,10 @@ struct Engine::Impl {
 #else
             if (peer.gg.prefill)
                 peer.t.blasSpace = peerSpace.take<char>(GGTileBytes);
+#if FASTMUSE_SM == 120
+            else if (d.gg.target == GGLayout::Native)
+                peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
+#endif
 #endif
             peer.t.x = peerSpace.take<B>(m * F);
             int projected = ggPeer ? 0 : m * F;
@@ -636,6 +640,12 @@ void Engine::warm() {
 #else
     // A later layer can use a different quantization than the first one.
     const int prefillRows = s.d.gg.prefill ? GGPrefillMin : 192;
+#if FASTMUSE_SM == 120
+    if (s.d.gg.prefill && maxRows < AttentionPrefillMin)
+        warmRows(GGMmaPrefillMin);
+    if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+        warmRows(Fp8DownTile64Min);
+#endif
 #endif
     for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, AttentionPrefillMin})
         warmRows(n);
