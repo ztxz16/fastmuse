@@ -15,7 +15,12 @@ float value(const uint8_t *src, size_t count, size_t i) {
 }
 constexpr float factor = .000731f;
 bool verify() {
-    constexpr int rows = 321, n = 256, stride = F, offset = F / 2;
+    constexpr int n = 256;
+#if FASTMUSE_SM == 75
+    constexpr int rows = 321, stride = F, offset = F / 2;
+#else
+    constexpr int rows = 384, stride = H;
+#endif
     constexpr int count = n * H, blocks = count / (16 * 32);
     std::vector<uint8_t> raw(blocks * sizeof(NvTile));
     for (int i = 0; i < count / 2; ++i)
@@ -48,13 +53,43 @@ bool verify() {
     Row token{n - 1, 0, 0};
     GPU(cudaMemcpy(row, &token, sizeof(token), cudaMemcpyHostToDevice));
     nvEmbedding(d, d, row, x, 1);
-    std::vector<B> input(rows * H), out(rows * stride), copy(out.size());
+    std::vector<B> input(rows * H), out(rows * stride);
     GPU(cudaMemcpy(input.data(), x, H * sizeof(B), cudaMemcpyDeviceToHost));
     for (int j = 0; j < H; ++j)
         if (float(input[j]) != float(B(value(raw.data(), count, (n - 1) * H + j) * factor))) {
             std::fprintf(stderr, "NVFP4 embedding mismatch at %d\n", j);
             return false;
         }
+#if FASTMUSE_SM >= 80
+    // One-hot rows isolate nibble positions, both scales and the tensor factor.
+    // The last prompt is padded by panelRows, but only real rows are read.
+    std::fill(input.begin(), input.end(), B(0.f));
+    for (int i = 0; i < rows; ++i)
+        input[i * H + i * 53 % H] = B(1.f);
+    GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
+    d.t.blasSpace = other;
+    createPlans(d);
+    GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    bool ok = true;
+    for (int m : {1, 7, 8, 9, 16, 17, 33, 129, 191, 192, 321}) {
+        nvLinear(d, x, w, y, m, n, H, true);
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaMemcpy(out.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j)
+                if (float(out[i * n + j]) != float(B(value(raw.data(), count, j * H + i * 53 % H) * factor))) {
+                    std::fprintf(stderr, "NVFP4 mismatch at m=%d row=%d col=%d\n", m, i, j);
+                    ok = false;
+                    break;
+                }
+        if (!ok)
+            break;
+    }
+    freePlans(d);
+    GPU(cudaStreamDestroy(d.stream));
+    return ok;
+#else
+    std::vector<B> copy(out.size());
     // Two nonzero activations per row, in different tiles. The scalar
     // reference sum is exact in FP32 and independent of warp reduction order.
     for (bool half : {false, true}) {
@@ -112,8 +147,10 @@ bool verify() {
         }
     }
     return true;
+#endif
 }
 
+#if FASTMUSE_SM == 75
 void bench() {
     Device d{};
     d.nvTarget = true;
@@ -159,6 +196,7 @@ void bench() {
     GPU(cudaEventDestroy(end));
     freePlans(d);
 }
+#endif
 } // namespace
 
 int main(int argc, char **argv) {
@@ -167,8 +205,10 @@ int main(int argc, char **argv) {
         return 77;
     if (!verify())
         return 1;
-    std::puts("NVFP4 scalar reference and mirrored outputs passed");
+    std::puts("NVFP4 scalar reference passed");
+#if FASTMUSE_SM == 75
     if (argc == 2 && !std::strcmp(argv[1], "--bench"))
         bench();
+#endif
     return 0;
 }

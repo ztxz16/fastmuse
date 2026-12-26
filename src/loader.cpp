@@ -165,7 +165,6 @@ struct Import {
         }
         require(entries.size() - before == index.size(), "Incomplete safetensors index");
     }
-#ifdef FASTMUSE_SM75
     const Tensor &tensor(const std::string &name, const char *type, int n, int k, size_t size) {
         auto it = entries.find(name);
         if (it == entries.end() || it->second.dtype != type || it->second.size != size ||
@@ -284,7 +283,6 @@ struct Import {
         assign(nvMatrix(F, {{f + "down_proj", H}}), l.down, l.otherDown);
 #endif
     }
-#endif
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
              bool expand = false, bool bias = false, void *other = nullptr, size_t split = 0,
              bool peerFirst = false) {
@@ -324,14 +322,12 @@ struct Import {
         int n = 0;
         for (auto &part : parts)
             n += part.second;
-#ifdef FASTMUSE_SM75
         if (primary.nvTarget) {
             std::vector<Part> keys;
             for (const auto &[name, rows] : parts)
                 keys.emplace_back(prefix + name + "_proj", rows);
             return nvMatrix(k, keys);
         }
-#endif
         // Column parallel output tiles are contiguous in checkpoint order.
         // A rank owns entire 128-row scale blocks, even when a fused matrix
         // boundary cuts through one of the original projection tensors.
@@ -371,7 +367,6 @@ struct Import {
 #endif
     void plan(Model &m, bool direct, [[maybe_unused]] bool hasDraft) {
         const std::string root = "model.language_model.";
-#ifdef FASTMUSE_SM75
         if (primary.nvTarget) {
 #if FASTMUSE_SM == 70
             m.embed4 = nvMatrix(H, {{root + "embed_tokens", Vocab}}, false, direct && hasDraft).volta();
@@ -382,9 +377,7 @@ struct Import {
             m.head = reinterpret_cast<B *>(head.w);
             m.otherHead = reinterpret_cast<B *>(head.other);
 #endif
-        } else
-#endif
-        {
+        } else {
 #ifdef FASTMUSE_SM75
             if (direct) {
 #if FASTMUSE_SM == 70
@@ -482,7 +475,6 @@ struct Import {
 #endif
             return bf(key, n, k);
         };
-#ifdef FASTMUSE_SM75
         if (primary.nvDraft) {
             auto fc = nvMatrix(DraftLayers * H, {{"fc", H}});
 #if FASTMUSE_SM == 70
@@ -492,7 +484,6 @@ struct Import {
             d.otherFc = reinterpret_cast<B *>(fc.other);
 #endif
         } else
-#endif
             d.fc = projection("fc.weight", H, DraftLayers * H, d.otherFc);
         d.hiddenNorm = vec("hidden_norm");
         d.norm = vec("norm");
@@ -513,11 +504,11 @@ struct Import {
             auto att = p + "self_attn.";
             l.qnorm = vec(att + "q_norm", D);
             l.knorm = vec(att + "k_norm", D);
-#ifdef FASTMUSE_SM75
             if (primary.nvDraft) {
                 nvDraftLayer(l, p);
                 continue;
             }
+#ifdef FASTMUSE_SM75
             if (direct) {
                 l.qkv = arena.take<B>(size_t(DraftQKV / 2) * H);
                 l.otherQkv = peer->take<B>(size_t(DraftQKV / 2) * H);
@@ -822,9 +813,7 @@ struct Import {
 #if FASTMUSE_SM >= 80
             files.target || files.assistant ||
 #endif
-#ifdef FASTMUSE_SM75
             primary.nvTarget || primary.nvDraft ||
-#endif
             gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
             gg.projector == GGLayout::Q8Tiles;
         const int threads = mapped || files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
@@ -839,7 +828,7 @@ struct Import {
             jobs, threads, device,
             [&](const Job &j, flrt::io::UploadWindows *windows) {
         // BF16 expansion runs backwards, including in the final CPU storage.
-#if FASTMUSE_SM == 75
+#if FASTMUSE_SM >= 75
                 if (j.scaleFd >= 0) {
                     auto win = windows->acquire(j.bytes + j.bytes / 8);
                     require(readExact(j.fd, win.data, j.bytes, j.offset) &&

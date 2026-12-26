@@ -604,7 +604,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     float *scratch = a.partial;
 #if FASTMUSE_SM >= 80
     // Keep a fixed reduction order across single-token and speculative decode.
-    if ((d.gg.target != GGLayout::None || m < Fp8PackMin) && m <= 16) {
+    if ((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin) && m <= 16) {
         splits = 8;
         if (m * splits > 64)
             scratch = static_cast<float *>(a.blasSpace);

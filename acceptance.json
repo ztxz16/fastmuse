@@ -3,7 +3,8 @@
   "engine": "fastmuse",
   "family": "muse_glimmer",
   "models": [
-    "Muse Glimmer 30B"
+    "Muse Glimmer 30B",
+    "Muse Glimmer 1.5 30B"
   ],
   "windows": "unsupported",
   "sm_key": "FASTMUSE_ARCH",
@@ -19,14 +20,14 @@
   "profiles": {
     "volta": "SM70 FP16 Tensor Cores, FP8-block weights and BF16 DFlash2",
     "turing": "FP8 input converted for SM75, W8A8 TP2, NVFP4 W4A16, Q8 and generic GGUF",
-    "portable": "portable projection / GGUF, BF16 GEMM for long Q4_K or Q8_0 prefill",
-    "native": "FP8 block GEMM and decode, generic GGUF"
+    "portable": "FP8 block, single-GPU NVFP4, tiled and generic GGUF, BF16 prefill on Ampere",
+    "native": "FP8 block GEMM and decode, single-GPU NVFP4, tiled and generic GGUF"
   },
   "features": {
     "host": "cpu-only-fp8",
     "hybrid": "unsupported, separate CPU inference only",
     "kv": "FP16 target KV on SM70 and SM75, BF16 on SM80+, optional FP8 E4M3 for global layers on SM75+, no tiered KV",
-    "draft": "DFlash2 on CUDA, fixed or adaptive lookahead",
+    "draft": "DFlash2 on CUDA, fixed or adaptive lookahead, single-GPU tree verification on SM80+",
     "parallel": "CLI TP2 subject to P2P and format, SM70 TP4 for FP8-block with P2P, single GPU Hub",
     "loading": "in-place CPU conversion, double-buffered CUDA DMA"
   },
@@ -39,7 +40,13 @@
       "attention": "voltaGroup",
       "fp8": "fp8DotMulti"
     },
+    "portable": {
+      "nvfp4": "2nv3mul",
+      "gguf_mma": "5ggmma3mul"
+    },
     "native": {
+      "nvfp4": "2nv3mul",
+      "gguf_mma": "5ggmma3mul",
       "fp8": "Fp8DecodeNoSmemPrefetchKernel",
       "draft": "draftAttention"
     },
@@ -105,8 +112,7 @@
   },
   "extra": {
     "turing": ["nvfp4"],
-    "portable": [
-      "portable"
-    ]
+    "portable": ["portable", "nvfp4"],
+    "native": ["portable", "nvfp4"]
   }
 }

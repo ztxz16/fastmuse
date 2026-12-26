@@ -96,15 +96,18 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 ### Muse Glimmer 1.5 NVFP4
 
-SM75 可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。当前支持单卡文本推理和双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
+SM75 和 SM80 及以上后端均可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。SM80 及以上支持单卡文本推理，SM75 还支持双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
 
 ```bash
 V="$HOME/models/Muse-Glimmer-1.5-30B-NVFP4"
-CUDA_VISIBLE_DEVICES=0 ./build75/fastmuse "$V" --context 8192 --chunk 4096 --tokens 128
+cmake -S . -B build86 -G Ninja -DFASTMUSE_ARCH=86
+cmake --build build86 -j16
+CUDA_VISIBLE_DEVICES=0 ./build86/fastmuse "$V" --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead auto --tokens 128
+# 仅用于已编译的 SM75 双卡后端
 CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$V" --tp 1 --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead 7 --tokens 128
 ```
 
-加载时将 E2M1 权重和每 16 个值的 E4M3 缩放系数直接写入同一份分块存储。计算时在寄存器内解包，使用 FP16 乘法、FP32 累加，在写回前应用张量级缩放。无需常驻展开权重。运行 `./build75/test_nvfp4 --bench` 可校验标量参考结果并测量单张卡上的双卡分片。使用源码版 Runtime 和 Nsight Systems 时，可执行 `cmake --build build75 --target nvfp4_trace` 检查解码、验证和预填充的融合算子启动次数。
+加载时将 E2M1 权重和每 16 个值的 E4M3 缩放系数直接写入同一份分块存储。SM80 及以上的解码和验证内核以 BF16 乘法、FP32 累加，在写回前应用张量级缩放。目标模型预填充从 192 行起优先分块展开到共用的 128 MiB 工作区，保留 BF16 激活。SM75 使用 FP16 乘法和 FP32 累加。两条路径均无常驻展开权重。运行 `./build75/test_nvfp4 --bench` 可校验标量参考结果并测量单张卡上的双卡分片。使用源码版 Runtime 和 Nsight Systems 时，可执行 `cmake --build build75 --target nvfp4_trace` 检查解码、验证和预填充的融合算子启动次数。
 
 ### GGUF 直接加载
 
@@ -205,7 +208,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 使用 `--draft` 时可加 `--lookahead auto`，或在 C++ 中设置 `Config::adaptiveDraft = true` 并用 `lookahead` 指定上限。每轮开始前，根据已完成轮次的接受率和耗时估算吞吐。默认自动档包括 0、3、7、15 个候选，指定上限时保留比上限小的档位和上限本身。0 表示普通解码，连续 6 轮后短暂重试草稿。各并发数独立统计，贪心和采样分开计时。同一批共用宽度，剩余上下文不足时逐档缩短。
 
-SM80 及以上单卡使用带候选选择器的 DFlash2 时，3 至 15 个候选可以分布在多个分支上。每个位置只看本分支的历史，目标模型逐步决定输出。引擎只将选中路径的 KV 移回连续位置，草稿和目标共用相同的逻辑位置。此时 `--lookahead` 指每轮候选总数的上限，一轮实际接受的 token 数还取决于路径深度。这些设备的 GGUF 自动模式在至少 8 路时还可以选择 1 个候选。
+SM80 及以上单卡使用带候选选择器的 DFlash2 时，3 至 15 个候选可以分布在多个分支上。每个位置只看本分支的历史，目标模型逐步决定输出。引擎只将选中路径的 KV 移回连续位置，草稿和目标共用相同的逻辑位置。此时 `--lookahead` 指每轮候选总数的上限，一轮实际接受的 token 数还取决于路径深度。这些设备的 GGUF 和 NVFP4 自动模式在至少 8 路时还可以选择 1 个候选。
 
 满足整图条件的档位在预热时捕获，共享最大宽度的工作区和 KV。切换宽度无需重新捕获。CLI 加 `--path-stats` 可查看 `adaptive_draft` 行，其中 `replays` 包含普通解码，`candidates` 按候选数列出轮次。Runtime 的验证图计数只包含实际执行草稿的轮次。
 

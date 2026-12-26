@@ -183,9 +183,9 @@ struct Device {
     GGWeights gg;
 #ifdef FASTMUSE_SM75
     bool w8a8 = false;
+#endif
     bool nvTarget = false, nvDraft = false;
     std::map<const void *, float> nvScales;
-#endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
     Workspace t{};
@@ -307,10 +307,10 @@ constexpr size_t PanelBytes = 128u << 20;
 constexpr int LongPanelMin = 896;
 constexpr int Fp8PackMin = FASTMUSE_SM < 89 ? 17 : 8;
 inline bool fp8Panel(const Device &d, int m) {
-    return FASTMUSE_SM < 89 && m >= LongPanelMin && !d.peer && d.gg.target == GGLayout::None;
+    return FASTMUSE_SM < 89 && m >= LongPanelMin && !d.peer && d.gg.target == GGLayout::None && !d.nvTarget;
 }
 inline bool packActivation(const Device &d, int m) {
-    return m >= Fp8PackMin && !d.peer && d.gg.target == GGLayout::None && !fp8Panel(d, m);
+    return m >= Fp8PackMin && !d.peer && d.gg.target == GGLayout::None && !d.nvTarget && !fp8Panel(d, m);
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
 // Share one bounded expansion buffer and the same pre-recorded GEMMs
@@ -351,6 +351,13 @@ __host__ __device__ inline float softcap(float score) {
 }
 void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
+#if FASTMUSE_SM >= 75
+void loadNvTiles(const void *src, void *dst, int groups, int rows, cudaStream_t);
+void nvEmbedding(Device &, const Device &, const Row *, B *, int m, int width = 0);
+#endif
+#if FASTMUSE_SM >= 80
+void nvLinear(Device &, B *x, const void *weights, B *y, int rows, int n, int k, bool prefill);
+#endif
 #ifdef FASTMUSE_SM75
 #if FASTMUSE_SM == 70
 // Above this row count, direct TP uses tiled prefill kernels.
@@ -417,8 +424,6 @@ inline bool useQ8Mma(const Device &d, int m, bool prefill) {
 }
 bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
-void loadNvTiles(const void *src, void *dst, int groups, int rows, cudaStream_t);
-void nvEmbedding(Device &, const Device &, const Row *, B *, int m, int width = 0);
 void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, int k, int stride,
                B *mirror = nullptr, bool product = false, bool halfInput = false);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);

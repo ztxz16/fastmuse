@@ -217,7 +217,7 @@ struct Engine::Impl {
         a.scores = space.take<B>(outputs * Vocab);
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
-        if (d.gg.target == GGLayout::None) {
+        if (d.gg.target == GGLayout::None && !d.nvTarget) {
             a.scales = space.take<float>(m * F / 128);
             a.quant = space.take<uint8_t>(m * F);
         }
@@ -227,7 +227,7 @@ struct Engine::Impl {
         a.indices = space.take<int>(outputs);
         size_t blasBytes = BlasBytes;
 #ifndef FASTMUSE_SM75
-        if (d.gg.prefill || fp8Panel(d, m))
+        if (d.gg.prefill || fp8Panel(d, m) || (d.nvTarget && m >= MmaPrefillMin))
             blasBytes = PanelBytes;
 #endif
         a.blasSpace = space.take<char>(blasBytes);
@@ -403,15 +403,15 @@ struct Engine::Impl {
                     "Context exceeds target limit");
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
-#ifdef FASTMUSE_SM75
-        require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
-        peer.w8a8 = d.w8a8 = w8a8;
         require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");
         require(!nvDraft || (!files.target && !c.cpu), "NVFP4 assistant requires a CUDA safetensors target");
         peer.nvTarget = d.nvTarget = nvTarget;
         peer.nvDraft = d.nvDraft = nvDraft;
+#ifdef FASTMUSE_SM75
+        require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
+        peer.w8a8 = d.w8a8 = w8a8;
 #else
-        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM70 or SM75 backend");
+        require(c.peer < 0 || (!nvTarget && !nvDraft), "NVFP4 on SM80 and newer supports one GPU");
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
         if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
             for (const auto &[name, t] : files.target->tensors) {
@@ -609,7 +609,7 @@ void Engine::warm() {
 #endif
     for (int n = 1; n <= s.config.batch; ++n) {
         auto &plan = s.plans[n];
-        bool shortStep = FASTMUSE_SM >= 80 && n >= 8 && s.d.gg.target == GGLayout::Native;
+        bool shortStep = FASTMUSE_SM >= 80 && n >= 8 && (s.d.gg.target == GGLayout::Native || s.d.nvTarget);
         plan.widths = DraftWidths(s.layout.width(n), s.config.adaptiveDraft, shortStep);
         if (!allShapes && n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
@@ -647,7 +647,7 @@ void Engine::warm() {
 #ifdef FASTMUSE_PORTABLE
     // Short chunks can reach the 64-row portable FP8 tile without
     // reaching either of the larger prefill warmup shapes.
-    if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+    if (!s.d.nvTarget && s.d.gg.target == GGLayout::None && maxRows < prefillRows)
         warmRows(33);
 #endif
     if (s.d.gg.prefill && maxRows < AttentionPrefillMin)

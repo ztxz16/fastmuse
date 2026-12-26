@@ -1601,9 +1601,9 @@ void propose(Device &d, int batch, int width) {
     auto stream = d.stream;
     if (d.gg.target == GGLayout::Native)
         ggEmbed(d, w.anchors, a.hidden, m, width);
-#ifdef FASTMUSE_SM75
     else if (d.nvTarget)
         nvEmbedding(d, d, w.anchors, a.hidden, m, width);
+#ifdef FASTMUSE_SM75
     else if (d.gg.target == GGLayout::Q8Tiles)
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
 #endif
@@ -1889,9 +1889,10 @@ void warmDense(Device &d, int m, int outputs) {
 #ifndef FASTMUSE_SM75
     // Capture the activation bindings for tiled prefill once per row count.
     // All layers share the tile buffer and read their own compressed blocks.
-    if (d.gg.prefill || fp8Panel(d, m)) {
+    if (d.gg.prefill || d.nvTarget || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
-        for (int n = d.gg.prefill ? GGPrefillMin : LongPanelMin; n <= m; n = panelRows(n + 1)) {
+        int first = d.nvTarget ? panelRows(MmaPrefillMin) : d.gg.prefill ? GGPrefillMin : LongPanelMin;
+        for (int n = first; n <= m; n = panelRows(n + 1)) {
             project(d, l.qkv, t.x, t.packed, n);
             project(d, l.o, t.attention, t.proj, n);
             project(d, l.gateup, t.x, t.gateup, n);

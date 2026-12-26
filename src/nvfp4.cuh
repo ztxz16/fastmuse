@@ -1,6 +1,4 @@
-// SM75 uses FP16 operands and FP32 accumulation. The product of an E2M1
-// value and an E4M3 block scale is exact in FP16. Keep the tensor scale
-// in FP32 until the final reduction, including for fused projections.
+// An E2M1 value times its E4M3 block scale is exact in FP16 and BF16.
 #pragma once
 namespace nv {
 __device__ __forceinline__ __half2 scale(uint8_t code) {
@@ -35,20 +33,26 @@ __global__ void importTiles(const uint4 *codes, const uint16_t *scales, NvTile *
     *reinterpret_cast<uint4 *>(tile.q[row % 16]) = codes[id];
     *reinterpret_cast<uint16_t *>(tile.scale[row % 16]) = scales[id];
 }
+__device__ __forceinline__ uint4 fragment(const NvTile &tile, int row, int lane, float factor = 1.f) {
+    auto v = unpack(reinterpret_cast<const unsigned *>(tile.q[row])[lane], scale(tile.scale[row][lane / 2]));
+    uint4 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 x = __half22float2(reinterpret_cast<__half2 *>(&v)[j]);
+#ifdef FASTMUSE_SM75
+        reinterpret_cast<__nv_bfloat162 *>(&result)[j] = floats2Bf162RnFast(x.x * factor, x.y * factor);
+#else
+        reinterpret_cast<__nv_bfloat162 *>(&result)[j] = __floats2bfloat162_rn(x.x * factor, x.y * factor);
+#endif
+    }
+    return result;
+}
 __global__ void embed(const NvTile *table, float factor, const Row *rows, B *y, int width) {
     int r = blockIdx.x;
     int id = width ? (r % width ? Mask : rows[r / width].id) : rows[r].id;
     for (int i = threadIdx.x; i < H / 8; i += blockDim.x) {
         auto &tile = table[(id / 16) * (H / 32) + i / 4];
-        auto v = unpack(reinterpret_cast<const unsigned *>(tile.q[id % 16])[i % 4],
-                        scale(tile.scale[id % 16][i / 2 % 2]));
-        uint4 result;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 x = __half22float2(reinterpret_cast<__half2 *>(&v)[j]);
-            reinterpret_cast<__nv_bfloat162 *>(&result)[j] = floats2Bf162RnFast(x.x * factor, x.y * factor);
-        }
-        reinterpret_cast<uint4 *>(y)[r * (H / 8) + i] = result;
+        reinterpret_cast<uint4 *>(y)[r * (H / 8) + i] = fragment(tile, id % 16, i % 4, factor);
     }
 }
 } // namespace nv

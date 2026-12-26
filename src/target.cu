@@ -339,12 +339,12 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
 #else
-#ifdef FASTMUSE_SM75
         if (d.nvTarget) {
             nvEmbedding(rank, d, rank.t.row, dst, m);
             rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
             return;
         }
+#ifdef FASTMUSE_SM75
         if (d.gg.target == GGLayout::Q8Tiles) {
             rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
                                                           d.vision.features, d.vision.limit);

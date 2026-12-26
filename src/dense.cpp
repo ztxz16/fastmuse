@@ -123,6 +123,11 @@ cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int str
     return graph;
 }
 void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
+    if (!d.nvScales.empty() && d.nvScales.count(w)) {
+        // The draft's feature and KV projections can also span a long prompt.
+        bool prompt = d.nvTarget && rows >= LongPanelMin && (k == DraftLayers * H || n == DraftKV * 2);
+        return nvLinear(d, x, w, y, rows, n, k, prompt);
+    }
     if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k))
         return;
     auto &store = *d.plans;

@@ -143,6 +143,10 @@ __global__ void copyInput(const uint4 *src, uint4 *dst, int count) {
 // Split every output projection on 128-row boundaries. With PCIe-only
 // devices a single pinned bounce buffer also handles systems without P2P.
 void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
+#if FASTMUSE_SM >= 80
+    if (d.nvTarget)
+        return nvLinear(d, x, w.w, y, m, w.n, w.k, prefill);
+#endif
     auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {
         if (d.gg.target == GGLayout::Native) {
             int stride = d.gg.start ? w.n : matrix.n;
