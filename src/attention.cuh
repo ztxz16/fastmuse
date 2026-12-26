@@ -138,8 +138,24 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     const int totalValid = max(0, kvLen - kvStart);
 
     const int totalTiles = (totalValid + 15) >> 4;
-    const int tileStart = (totalTiles * splitIdx) / numSplits;
-    const int tileEnd = (totalTiles * (splitIdx + 1)) / numSplits;
+    int activeSplits = numSplits;
+#ifdef FASTMUSE_SM75
+    // Keep graph geometry fixed across context lengths. Unused CTAs must
+    // invalidate their statistics before the separate merge kernel runs.
+    if (numSplits > 8) {
+        if (totalValid <= 1024)
+            activeSplits = 8;
+        else if (totalValid <= 4096)
+            activeSplits = min(numSplits, 16);
+        if (splitIdx >= activeSplits) {
+            if (threadIdx.x < 16)
+                partialML[(pairIdx * numSplits + splitIdx) * 16 + threadIdx.x] = make_float2(-INFINITY, 0.f);
+            return;
+        }
+    }
+#endif
+    const int tileStart = (totalTiles * splitIdx) / activeSplits;
+    const int tileEnd = (totalTiles * (splitIdx + 1)) / activeSplits;
 
     __shared__ union {
         __nv_bfloat16 vTile[4][16][136];
@@ -495,31 +511,40 @@ template <int numSplits, int Heads, bool HalfOut = false>
 __global__ void mergeAttention(const B *__restrict__ qkv, B *__restrict__ outBf16, B *__restrict__ mirror,
                                const float *__restrict__ partialO, const float2 *__restrict__ partialML,
                                int batch) {
-    static_assert(numSplits <= 32);
+    static_assert(numSplits <= 64);
     const int lane = threadIdx.x & 31;
     const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int pairIdx = i >> 4, b = pairIdx / Heads, h = i & 15, qHeadBase = (pairIdx % Heads) * 16;
     const size_t pairBase = size_t(pairIdx) * numSplits;
 
     float2 ml = (lane < numSplits) ? __ldg(partialML + (pairBase + lane) * 16 + h) : make_float2(-INFINITY, 0.f);
+    float2 upper{};
     float mMax = ml.x;
+    if constexpr (numSplits == 64) {
+        upper = __ldg(partialML + (pairBase + lane + 32) * 16 + h);
+        mMax = fmaxf(mMax, upper.x);
+    }
 #pragma unroll
     for (int d = 16; d; d >>= 1)
         mMax = fmaxf(mMax, __shfl_xor_sync(0xffffffffu, mMax, d));
-    float wLane = (lane < numSplits && !isinf(ml.x) && ml.y != 0.f) ? exp2f(ml.x - mMax) : 0.f;
     float lTot = 0.f;
     float4 oTot = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int s = 0; s < numSplits; ++s) {
-        float w = __shfl_sync(0xffffffffu, wLane, s);
-        if (w != 0.f) {
-            lTot += __shfl_sync(0xffffffffu, ml.y, s) * w;
-            float4 os =
-                __ldcs(reinterpret_cast<const float4 *>(partialO + ((pairBase + s) * 16 + h) * 128 + lane * 4));
-            oTot.x = fmaf(os.x, w, oTot.x);
-            oTot.y = fmaf(os.y, w, oTot.y);
-            oTot.z = fmaf(os.z, w, oTot.z);
-            oTot.w = fmaf(os.w, w, oTot.w);
+    for (int base = 0; base < numSplits; base += 32) {
+        float2 stat = base == 0 ? ml : upper;
+        float weight = !isinf(stat.x) && stat.y != 0.f ? exp2f(stat.x - mMax) : 0.f;
+#pragma unroll
+        for (int s = 0; s < (numSplits < 32 ? numSplits : 32); ++s) {
+            float w = __shfl_sync(0xffffffffu, weight, s);
+            if (w != 0.f) {
+                lTot += __shfl_sync(0xffffffffu, stat.y, s) * w;
+                size_t offset = ((pairBase + base + s) * 16 + h) * D + lane * 4;
+                float4 os = __ldcs(reinterpret_cast<const float4 *>(partialO + offset));
+                oTot.x = fmaf(os.x, w, oTot.x);
+                oTot.y = fmaf(os.y, w, oTot.y);
+                oTot.z = fmaf(os.z, w, oTot.z);
+                oTot.w = fmaf(os.w, w, oTot.w);
+            }
         }
     }
     storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, Heads * (Packed / 2), Heads * (Q / 2 + KV),
@@ -947,17 +972,33 @@ __global__ __launch_bounds__(128, 2) void groupedAttentionPrefill2(
     }
 }
 
-// TP2 Q8 prefill. Each warp owns one token and its 16 heads. Four warps
-// share 32 local or 64 global KV rows. Pack the gated output directly for
-// the next INT8 projection, including the remote rank's copy.
-template <bool Local>
-__global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
+// A warp computes all 16 query heads of one token. Four warps share a KV
+// tile. Ordinary output goes straight from the FP32 accumulator through
+// the gate, with an optional peer write. Q8 shards pack for the next GEMM.
+template <bool Local, int Heads, bool Q8, bool Split = false>
+__global__ __launch_bounds__(128, Q8 && Local ? 3 : 2) void prefillTuring(
     const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ pagedK,
     const __nv_bfloat16 *__restrict__ pagedV, const Row *rows, int capacity,
     __nv_bfloat16 *__restrict__ out, __nv_bfloat16 *__restrict__ mirror, int batch, int windowLeft,
-    float scale, int q8GroupOffset) {
-    constexpr int qkvStride = Packed / 2, gateOffset = Q / 2 + KV;
-    constexpr int Warps = 4, BN = Local ? 32 : 64, Threads = Warps * 32, NB = BN / 8, Halves = BN / 16;
+    float scale, int q8GroupOffset, bool halfOutput, float *partial = nullptr,
+    float2 *stats = nullptr) {
+    static_assert(Heads == 1 || (Heads == 2 && !Q8));
+    constexpr int qkvStride = Heads * (Packed / 2), gateOffset = Heads * (Q / 2 + KV);
+    constexpr int KvStride = Heads * D;
+    // For ordinary prefill grid.z batches equally sized request spans.
+    // Verification uses that dimension for KV partitions instead.
+    if constexpr (!Q8 && !Split) {
+        const int offset = blockIdx.z * batch;
+        qkv += offset * qkvStride;
+        rows += offset;
+        out += offset * Q;
+        if (mirror)
+            mirror += offset * Q;
+    }
+    const int headBase = blockIdx.y * 16;
+    pagedK += blockIdx.y * D;
+    pagedV += blockIdx.y * D;
+    constexpr int Warps = 4, BN = Q8 && !Local ? 64 : 32, Threads = Warps * 32, NB = BN / 8, Halves = BN / 16;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
 
@@ -969,14 +1010,20 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
 
     const Row rFirst = rows[bBase];
     const int bLast = min(bBase + Warps - 1, batch - 1);
+    // Ordinary launches are aligned to validated request boundaries.
     bool contiguous = true;
-    for (int k = 1; k <= bLast - bBase; ++k) {
+    for (int k = 1; Q8 && k <= bLast - bBase; ++k) {
         Row rk = rows[bBase + k];
         if (rk.slot != rFirst.slot || rk.pos != rFirst.pos + k)
             contiguous = false;
     }
 
     auto emitHead = [&](int tokB, int h, float4 ov) {
+        if constexpr (!Q8) {
+            storeHead<false>(qkv, out, mirror, nullptr, nullptr, qkvStride, gateOffset, headBase,
+                             Heads * 16, batch, tokB, h, ov, 1.f, halfOutput);
+            return;
+        }
         const __nv_bfloat16 *gPtr =
             qkv + size_t(tokB) * qkvStride + gateOffset + size_t(h) * 128 + lane * 4;
         uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
@@ -1035,7 +1082,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
 
     // Rare non-contiguous boundary CTA: each warp independently computes its own
     // token across all 16 heads before any MMA tile registers are allocated.
-    if (!contiguous) {
+    if (Q8 && !contiguous) {
         if (b < batch) {
             const Row myR = rows[b];
             const int kvLen = myR.pos + 1;
@@ -1083,7 +1130,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
             uint4 k[BN][16];
             uint4 v[BN][16];
         } kv;
-        float o[Local ? 2 : 4][2048];
+        float o[BN / 16][2048];
     } smem;
     auto swiz = [](int r, int c) { return c ^ (r & 7); };
 
@@ -1092,14 +1139,36 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
     const int myKvLen = myPos + 1;
     const int myKvStart = Local ? max(0, myKvLen - 1 - windowLeft) : 0;
     const int ctaKvStart = Local ? max(0, rFirst.pos - windowLeft) : 0;
-    const int ctaKvEnd = rFirst.pos + (bLast - bBase) + 1;
+    const int end = rFirst.pos + (bLast - bBase) + 1;
+    // Verification always supplies whole four-row groups of a single request.
+    // Split the interior on full KV tiles, leaving the causal tail on the last CTA.
+    const int tiles = (end - ctaKvStart + BN - 1) / BN;
+    int parts = gridDim.z;
+    if constexpr (Split) {
+        if (end - ctaKvStart <= 1024)
+            parts = min(parts, batch * Heads >= 64 ? 4 : batch * Heads >= 16 ? 8 : 16);
+        else if (end - ctaKvStart <= 4096 && batch * Heads >= 12)
+            parts = min(parts, 16);
+        else if (end - ctaKvStart < 65536)
+            parts = min(parts, 32);
+        if (blockIdx.z >= parts) {
+            if (tid < 64) {
+                int pair = (bBase + tid / 16) * Heads + blockIdx.y;
+                stats[(pair * gridDim.z + blockIdx.z) * 16 + tid % 16] = make_float2(-INFINITY, 0.f);
+            }
+            return;
+        }
+    }
+    const int firstTile = Split ? tiles * blockIdx.z / parts : 0;
+    const int lastTile = Split ? tiles * (blockIdx.z + 1) / parts : tiles;
+    const int ctaKvEnd = Split ? min(end, ctaKvStart + lastTile * BN) : end;
     const size_t slotOffset = size_t(rFirst.slot) * capacity;
 
     uint32_t qReg[16][2];
     if (active) {
-        const uint32_t *qRow0 = reinterpret_cast<const uint32_t *>(qkv + size_t(b) * qkvStride + size_t(g) * 128);
-        const uint32_t *qRow1 =
-            reinterpret_cast<const uint32_t *>(qkv + size_t(b) * qkvStride + size_t(g + 8) * 128);
+        const B *query = qkv + size_t(b) * qkvStride + (headBase + g) * D;
+        const uint32_t *qRow0 = reinterpret_cast<const uint32_t *>(query);
+        const uint32_t *qRow1 = reinterpret_cast<const uint32_t *>(query + 8 * D);
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
             qReg[d][0] = __ldg(qRow0 + d * 4 + t);
@@ -1111,7 +1180,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
     float l0 = 0.f, l1 = 0.f;
     float oAcc[16][4] = {};
     const float scaleLog2 = scale * 1.4426950408889634f;
-    constexpr int LoadsPerThr = (BN * 16) / Threads; // 4 for Local, 8 for Global
+    constexpr int LoadsPerThr = (BN * 16) / Threads;
     const int ringBase = Local ? (ctaKvStart % capacity) : 0;
     const int ringOff = Local ? (ringBase - ctaKvStart) : 0;
     const int maxKv = ctaKvEnd - 1;
@@ -1121,7 +1190,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
         int rel = tok + ringOff;
         if (rel >= capacity)
             rel -= capacity;
-        return (slotOffset + rel) * 128;
+        return (slotOffset + rel) * KvStride;
     };
 
     uint4 tmpBuf[LoadsPerThr];
@@ -1222,37 +1291,37 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
         uint4 *stV0 = &smem.kv.v[r0][swiz(r0, c0)];
         auto fetchTile = [&](const __nv_bfloat16 *src, int baseTok) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < LoadsPerThr; ++i) {
                 int tok = min(baseTok + r0 + i * 8, maxKv);
                 tmpBuf[i] = __ldg(reinterpret_cast<const uint4 *>(src + kvRowOff(tok) + c0 * 8));
             }
         };
         auto storeSmem = [&](uint4 *dst0) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < LoadsPerThr; ++i)
                 dst0[i * 128] = tmpBuf[i];
         };
 
-        const int linLimit = min(rFirst.pos + 1, capacity);
+        const int linLimit = min(rFirst.pos + 1, Split ? ctaKvEnd : capacity);
         const int fastEnd = (linLimit / BN) * BN;
-        int baseTok = 0;
+        int baseTok = firstTile * BN;
 
-        if (fastEnd > 0) {
-            const uint4 *pK = reinterpret_cast<const uint4 *>(pagedK + (slotOffset + r0) * 128) + c0;
-            const uint4 *pV = reinterpret_cast<const uint4 *>(pagedV + (slotOffset + r0) * 128) + c0;
+        if (fastEnd > baseTok) {
+            const uint4 *pK = reinterpret_cast<const uint4 *>(pagedK + (slotOffset + baseTok + r0) * KvStride) + c0;
+            const uint4 *pV = reinterpret_cast<const uint4 *>(pagedV + (slotOffset + baseTok + r0) * KvStride) + c0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                tmpBuf[i] = __ldg(pK + i * 128);
+            for (int i = 0; i < LoadsPerThr; ++i)
+                tmpBuf[i] = __ldg(pK + i * 128 * Heads);
             storeSmem(stK0);
             __syncthreads();
 
 #pragma unroll 1
             for (; baseTok < fastEnd; baseTok += BN) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    tmpBuf[i] = __ldg(pV + i * 128);
-                pV += BN * 16;
-                pK += BN * 16;
+                for (int i = 0; i < LoadsPerThr; ++i)
+                    tmpBuf[i] = __ldg(pV + i * 128 * Heads);
+                pV += BN * 16 * Heads;
+                pK += BN * 16 * Heads;
 
                 float s[NB][4] = {};
                 if (active)
@@ -1263,8 +1332,8 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
                 const bool nextFast = (baseTok + BN < fastEnd);
                 if (nextFast) {
 #pragma unroll
-                    for (int i = 0; i < 8; ++i)
-                        tmpBuf[i] = __ldg(pK + i * 128);
+                    for (int i = 0; i < LoadsPerThr; ++i)
+                        tmpBuf[i] = __ldg(pK + i * 128 * Heads);
                 }
 
                 if (active)
@@ -1291,7 +1360,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
                 __syncthreads();
                 if (hasNext)
                     fetchTile(pagedK, baseTok + BN);
-                if (active) {
+                if (active && baseTok < myKvLen) {
                     if (baseTok + BN > myKvLen) {
 #pragma unroll
                         for (int nb = 0; nb < NB; ++nb) {
@@ -1334,12 +1403,15 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
             }
         };
 
-        fetchTileLocal(pagedK, ctaKvStart);
-        storeSmemLocal(smem.kv.k);
-        __syncthreads();
+        const int begin = ctaKvStart + firstTile * BN;
+        if (begin < ctaKvEnd) {
+            fetchTileLocal(pagedK, begin);
+            storeSmemLocal(smem.kv.k);
+            __syncthreads();
+        }
 
 #pragma unroll 1
-        for (int baseTok = ctaKvStart; baseTok < ctaKvEnd; baseTok += BN) {
+        for (int baseTok = begin; baseTok < ctaKvEnd; baseTok += BN) {
             fetchTileLocal(pagedV, baseTok);
 
             float s[NB][4] = {};
@@ -1352,7 +1424,7 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
             if (hasNext)
                 fetchTileLocal(pagedK, baseTok + BN);
 
-            if (active) {
+            if (active && baseTok < myKvLen) {
                 if ((baseTok < myKvStart) || (baseTok + BN > myKvLen)) {
 #pragma unroll
                     for (int nb = 0; nb < NB; ++nb) {
@@ -1377,8 +1449,24 @@ __global__ __launch_bounds__(128, Local ? 3 : 2) void prefillQ8(
         }
     }
 
-    // Transpose in the KV buffer. Local tiles have room for two warps at a
-    // time, global tiles can emit all four together.
+    if constexpr (Split) {
+        if (active) {
+            int base = ((b * Heads + blockIdx.y) * gridDim.z + blockIdx.z) * 16 + g;
+            if (t == 0) {
+                stats[base] = make_float2(m0, l0);
+                stats[base + 8] = make_float2(m1, l1);
+            }
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float *dst = partial + base * D + i * 8 + 2 * t;
+                *reinterpret_cast<float2 *>(dst) = make_float2(oAcc[i][0], oAcc[i][1]);
+                *reinterpret_cast<float2 *>(dst + 8 * D) = make_float2(oAcc[i][2], oAcc[i][3]);
+            }
+        }
+        return;
+    }
+
+    // Transpose in the KV buffer. Each group of 16 KV rows fits one warp.
     constexpr int WarpsPerPass = BN / 16;
 #pragma unroll
     for (int pass = 0; pass < Warps; pass += WarpsPerPass) {

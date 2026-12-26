@@ -228,7 +228,7 @@ __global__ void greedyMerge(Result *dst, const Result *other, const float *table
     dst[r] = {v.token, table ? table[__bfloat16_as_ushort(B(v.score))] : softcap(v.score)};
 }
 #endif
-void target(Device &d, int m, int outputs) {
+void target(Device &d, int m, int outputs, AttentionBatch batch) {
     auto &t = d.t;
     auto &model = d.model;
     const bool prefill = m > outputs;
@@ -359,12 +359,12 @@ void target(Device &d, int m, int outputs) {
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)
-            parallelAttention(d, i, m, prefill);
+            parallelAttention(d, i, m, prefill, batch);
         else
 #endif
         {
             project(d, l.qkv, t.x, t.packed, m, prefill);
-            attend(d, l, m, localLayer(i));
+            attend(d, l, m, localLayer(i), batch);
             project(d, l.o, packed ? nullptr : t.attention, t.proj, m, prefill);
         }
         finish(l.post, l.ff);

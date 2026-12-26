@@ -2245,7 +2245,7 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
             exchangeBarrier(d);
     }
 }
-void pairedAttention(Device &d, int layer, int m) {
+void pairedAttention(Device &d, int layer, int m, AttentionBatch batch) {
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
     bool smallRows = m <= TuringSmallRows;
@@ -2258,9 +2258,9 @@ void pairedAttention(Device &d, int layer, int m) {
                                    d.t.packed, peer.t.packed, m);
     GPU(cudaSetDevice(peer.device));
     attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
-                nullptr);
+                batch);
     GPU(cudaSetDevice(d.device));
-    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, batch);
     exchangeBarrier(d);
     pairedProject<Q, false, true>(d, l.o, d.t.mid, peer.t.mid, d.t.proj, peer.t.proj, m,
                                   (smallRows && d.nvTarget) ? l.post : nullptr,
@@ -2279,9 +2279,9 @@ void pairedFfn(Device &d, Layer &l, int m, const float *nextPre) {
 
 } // namespace
 
-void parallelAttention(Device &d, int layer, int m, bool prefill) {
+void parallelAttention(Device &d, int layer, int m, bool prefill, AttentionBatch batch) {
     if (d.w8a8 || d.nvTarget)
-        return pairedAttention(d, layer, m);
+        return pairedAttention(d, layer, m, batch);
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
     if (m > TuringSmallRows) {
@@ -2306,11 +2306,11 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
         GPU(cudaSetDevice(peer.device));
         runQkv(peer, l.qkv.other, l.qkv.otherScales);
         attendShard(peer, peer.model.layer[layer], m, localLayer(layer),
-                    q8Mma ? peer.t.mid : peer.t.mid + Q / 2, q8Mma ? d.t.mid : d.t.mid + Q / 2, nullptr,
+                    q8Mma ? peer.t.mid : peer.t.mid + Q / 2, q8Mma ? d.t.mid : d.t.mid + Q / 2, batch,
                     q8Mma ? (Q / 64) : -1);
         GPU(cudaSetDevice(d.device));
         runQkv(d, l.qkv.w, l.qkv.s);
-        attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr, q8Mma ? 0 : -1);
+        attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, batch, q8Mma ? 0 : -1);
         exchangeBarrier(d);
         auto runO = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
@@ -2339,10 +2339,10 @@ void parallelAttention(Device &d, int layer, int m, bool prefill) {
     startPair(d, d.t.x, l.qkv, d.t.packed, peer.t.packed, m, false, layer == 0);
     // The last attention reduction already owns the final gated
     // values. Write the same local shard into both O inputs.
-    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, nullptr);
+    attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, batch);
     GPU(cudaSetDevice(peer.device));
     attendShard(peer, peer.model.layer[layer], m, localLayer(layer), peer.t.mid + Q / 2, d.t.mid + Q / 2,
-                nullptr);
+                batch);
     GPU(cudaSetDevice(d.device));
     exchangeBarrier(d);
     endPair(d, l.o, d.t.mid, peer.t.x, d.t.proj, m);

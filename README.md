@@ -26,6 +26,10 @@ cmake --build build -j16
 cmake --install build --prefix "$PWD/dist"
 ```
 
+SM75 的原生预填充注意力直接读取环形 KV 并完成门控和写回。单卡至少有一路连续输入达到 128 行即可启用。双卡按头切分时，还要求合批至少 384 行且最长历史（含本轮输入）超过 2048。多路输入按请求边界分组，等长请求可以共享一次启动。双卡 Q8 另有直接输出量化分块的路径。
+
+SM75 在部分推测验证场景下让同一请求的四行共享 KV 分块，借用预热时分配的矩阵乘工作区合并结果。普通解码和验证都能在图内根据实际 KV 长度减少分片。归约顺序的变化可能引起浮点差异。
+
 使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留原始两个 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
 
 ```bash

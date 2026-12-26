@@ -113,7 +113,7 @@ struct Engine::Impl {
     }
     void draft(int batch, int w) {
         propose(d, batch, w);
-        target(d, batch * w, batch * w);
+        target(d, batch * w, batch * w, {nullptr, nullptr, 0, w});
     }
     // Run once eagerly so lazy CUDA initialization is complete before capture.
     template <class Run> double warmStep(StepGraph *graph, Run run) {
@@ -527,7 +527,8 @@ struct Engine::Impl {
             for (int i = 0; i < n; i++)
                 host.rows[i] = {200000, i / config.context, i % config.context};
         send(n, count);
-        return warmStep(capture ? &plans[n].graphs[0] : nullptr, [&] { target(d, n, count); });
+        const Row *prompt = n > count && n <= config.context ? host.rows : nullptr;
+        return warmStep(capture ? &plans[n].graphs[0] : nullptr, [&] { target(d, n, count, {prompt}); });
     }
 };
 Engine::Engine(const Config &c) : p(std::make_unique<Impl>()) {
@@ -616,7 +617,7 @@ void Engine::warm() {
     if (s.d.gg.prefill)
         prefillRows = GGPrefillMin;
 #endif
-    for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, 257}) {
+    for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, AttentionPrefillMin}) {
         if (n <= maxRows && !(n <= 8 && n <= s.config.batch))
             s.prepare(n, 1, false);
     }
@@ -657,7 +658,7 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
     auto stream = s.d.stream;
     s.replayed = n == count && s.plans[n].graphs[0].replay(stream);
     if (!s.replayed)
-        target(s.d, n, count);
+        target(s.d, n, count, {n > count ? s.host.rows : nullptr, s.host.indices, runs});
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
                             stream));

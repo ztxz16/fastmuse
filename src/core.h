@@ -133,6 +133,14 @@ struct GGWeights {
     bool prefill = false;
 #endif
 };
+// Host-only dispatch metadata. Decode and verification graphs never retain
+// request pointers. Ends are inclusive and refer to the validated row array.
+struct AttentionBatch {
+    const Row *prompt = nullptr;
+    const int *ends = nullptr;
+    int runs = 0;
+    int width = 1;
+};
 struct Device {
     GGWeights gg;
 #ifdef FASTMUSE_SM75
@@ -194,7 +202,11 @@ struct Allocation {
     }
 };
 constexpr size_t BlasBytes = 32u << 20;
-#ifndef FASTMUSE_SM75
+// Keep the long-prompt dispatch threshold in sync with the pre-seal warmup.
+#ifdef FASTMUSE_SM75
+constexpr int AttentionPrefillMin = 128;
+#else
+constexpr int AttentionPrefillMin = 257;
 constexpr int GGPrefillMin = 128;
 // Round within the power-of-two allocation. Inactive rows stay out of KV.
 constexpr int ggRows(int m) {
@@ -222,7 +234,6 @@ __host__ __device__ inline float softcap(float score) {
 void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
-// Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 constexpr int Q8MmaMinRows = 192;
 inline bool packSmallQ8(GGLayout layout, int m) {
@@ -242,8 +253,9 @@ void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, 
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
-void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw, int q8GroupOffset = -1);
-void parallelAttention(Device &, int, int, bool prefill);
+void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, AttentionBatch batch,
+                 int q8GroupOffset = -1);
+void parallelAttention(Device &, int, int, bool prefill, AttentionBatch batch);
 void parallelFfn(Device &, Layer &, int, bool prefill, const float *nextPre);
 void parallelNorm(Device &, int, const float *, const float *, B *capture, B *peerCapture, bool prefill);
 B *peerResidualBuffer(Device &, int m);
@@ -276,10 +288,10 @@ inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, boo
     dense(d, x, w, y, m, n, k);
 }
 #endif
-void attend(Device &, Layer &, int rows, bool local);
+void attend(Device &, Layer &, int rows, bool local, AttentionBatch batch);
 void encodeFrame(Device &, int, int, int, int);
 void appendDraft(Device &, int);
 void propose(Device &, int, int);
 void draftPlan(Device &, Allocation &, const Layout &);
-void target(Device &, int rows, int outputs);
+void target(Device &, int rows, int outputs, AttentionBatch batch);
 } // namespace fastmuse
