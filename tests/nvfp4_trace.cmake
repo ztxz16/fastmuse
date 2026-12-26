@@ -15,11 +15,18 @@ function(expect name pattern count)
     message(STATUS "${name} PASS   launches=${launches} total_ns=${total_ns}")
 endfunction()
 
-# The reference runs M=1,8,16 once each, then M=17,129 for both input layouts.
 expect(upload "::nv::importTiles[(]" 1)
 expect(embedding "::nv::embed[(]" 1)
-expect(decode "::smallNv<[(]bool[)]0," 3)
-expect(decode_gate "::smallNv<[(]bool[)]1," 3)
+# Each input layout exercises 12 row counts through M=64 and two larger
+# prefill sizes. Verify both sides of the 24/25 boundary in the paired path.
+expect(decode "::smallNv<[(]bool[)]0," 24)
+expect(decode_gate "::smallNv<[(]bool[)]1," 14)
+expect(gate_24 "::smallNvGate32<[(]int[)]3," 4)
+expect(gate_32 "::smallNvGate32<[(]int[)]4," 6)
+set(paired "::smallNv<[(]bool[)]0, [(]int[)]8, [(]int[)]")
+set(pair_tail ", [(]bool[)][01], [(]int[)]1, [(]bool[)]0, [(]bool[)]1>")
+expect(pair_24 "${paired}3${pair_tail}" 4)
+expect(pair_32 "${paired}4${pair_tail}" 6)
 expect(prefill "::fp8GemmBf16_128<[(]int[)]4, [(]int[)]0, .*[(]bool[)]1>" 4)
 expect(prefill_gate "::fp8GateUp128<[(]int[)]4, [(]bool[)]1, [(]bool[)]0, [(]bool[)]1," 4)
 expect(standalone_conversion "::(expand|expandBf|toHalf|toBf|gateProduct)[(<]" 0)

@@ -255,14 +255,14 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
                                                 d.vision.features, d.vision.limit);
     };
 #ifdef FASTMUSE_SM75
-    if (d.sent && d.nvTarget && m <= TuringSmallRows) {
+    if (d.sent && d.nvTarget && m <= turingRowLimit(d)) {
         auto &peer = *d.peer;
         nvEmbedding(d, d, t.row, t.hidden, m);
         embedNorm2<<<m, 1024, 0, stream>>>(t.hidden, peer.t.hidden, t.x, peerNormBuffer(d), model.layer[0].pre,
                                            t.row, peer.t.row, m);
         forkPeer(d);
         GPU(cudaSetDevice(d.device));
-    } else if (d.sent && m > TuringSmallRows) {
+    } else if (d.sent && m > turingRowLimit(d)) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
         forkPeer(d);
@@ -301,7 +301,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
 #ifdef FASTMUSE_SM75
         if (d.sent && next) {
-            if (m > TuringSmallRows || d.nvTarget)
+            if (m > turingRowLimit(d) || d.nvTarget)
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
             else if (packSmallQ8(d.gg.target, m)) {
                 if (capture)
@@ -347,7 +347,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
     };
 #ifdef FASTMUSE_SM75
     // A full selection is in row order, so the last residual can feed the head directly.
-    const bool fuseFinalNorm = d.nvTarget && outputs == m && (!d.sent || m <= TuringSmallRows);
+    const bool fuseFinalNorm = d.nvTarget && outputs == m && (!d.sent || m <= turingRowLimit(d));
 #endif
     for (int i = 0; i < L; i++) {
         auto &l = model.layer[i];

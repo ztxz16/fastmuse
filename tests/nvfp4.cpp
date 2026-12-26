@@ -24,6 +24,7 @@ bool verify() {
         raw[count / 2 + i] = (i * 43 + 1) % 127;
     Allocation a;
     Device d{};
+    d.nvTarget = true;
     auto allocate = [&] {
         a.take<uint8_t>(raw.size());
         a.take<NvTile>(blocks);
@@ -70,9 +71,7 @@ bool verify() {
             put(H - 1 - j, -.25f);
         }
         GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
-        for (int m : {1, 8, 16, 17, 129}) {
-            if (half && m <= TuringSmallRows)
-                continue;
+        for (int m : {1, 8, 16, 17, 24, 25, 31, 32, 33, 48, 63, 64, 65, 129}) {
             for (bool product : {false, true}) {
                 size_t bytes = m * stride * sizeof(B);
                 GPU(cudaMemset(y, 0, bytes));
@@ -116,6 +115,7 @@ bool verify() {
 
 void bench() {
     Device d{};
+    d.nvTarget = true;
     createPlans(d);
     Allocation a;
     constexpr int m = 4096;

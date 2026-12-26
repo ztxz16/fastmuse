@@ -25,6 +25,10 @@ size_t run(Config config, float *logits, Step *steps) {
         int length = slot ? 4097 : 5123;
         for (int &i = pos[slot]; i < length;) {
             int n = std::min(config.chunk, length - i);
+            // Split the first chunk to cover two projection boundaries after
+            // seal while keeping the original one- and three-token tails.
+            if (i < config.chunk)
+                n = i ? config.chunk - i : (slot ? 25 : 33);
             for (int j = 0; j < n; j++)
                 rows[j] = {i + j ? 500 + ((i + j) * 97 + slot * 1531) % 31000 : 200000, slot, i + j};
             auto result = engine.forward(rows.data(), n, i + n == length ? 1 : 0);
@@ -119,7 +123,8 @@ int main(int argc, char **argv) {
     if (draft || argc == 5)
         c.draft = argv[argc - 1];
     c.batch = batch;
-    c.chunk = 256;
+    // Exercise both the contiguous and wrapped prefill paths before decode.
+    c.chunk = 1024;
     c.context = 8192;
     Tokenizer codec(c.model);
     int prompt[64];

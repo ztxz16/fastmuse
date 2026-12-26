@@ -233,7 +233,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     auto *ml = reinterpret_cast<float2 *>(scratch + heads * D);
 #ifdef FASTMUSE_SM75
     if constexpr (Heads == 1) {
-        if (m > TuringSmallRows && !verify) {
+        if (m > turingRowLimit(d) && !verify) {
             if (q8GroupOffset >= 0) {
                 const int blocks = (m + 3) / 4;
                 const float scale = 1.f / sqrtf(128.f);
@@ -302,7 +302,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             mergeAttention<2, Heads, HalfOut>
                 <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
     };
-    if (d.nvTarget || (Heads == 1 && m > TuringSmallRows && !d.w8a8))
+    if (d.nvTarget || (Heads == 1 && m > turingRowLimit(d) && !d.w8a8))
         runGrouped(std::true_type{});
     else
         runGrouped(std::false_type{});

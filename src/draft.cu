@@ -832,7 +832,7 @@ void appendDraft(Device &d, int m) {
 #ifdef FASTMUSE_SM75
     if (d.sent) {
         auto &peer = *d.peer;
-        bool smallRows = m <= TuringSmallRows;
+        bool smallRows = m <= turingRowLimit(d);
         if (smallRows) {
             forkPeer(d);
             draftLinear(peer, peer.draft.features, w.otherFc, a.proj + H / 2, m, H / 2, H * DraftLayers, H);
@@ -1115,7 +1115,7 @@ void warmDense(Device &d, int m, int outputs) {
 #ifdef FASTMUSE_SM75
         if (d.sent) {
             auto &peer = *d.peer;
-            bool smallRows = n <= TuringSmallRows;
+            bool smallRows = n <= turingRowLimit(d);
             if (smallRows)
                 densePair(d, w.features, w.fc, w.otherFc, t.proj, n, H, H * DraftLayers);
             else

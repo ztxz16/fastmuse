@@ -190,7 +190,7 @@ struct Engine::Impl {
         if (d.sent) {
             // Direct prefill writes the shared products directly into mid.
             // Only the small target rows and draft batches use these buffers.
-            temporaryRows = std::min(m, std::max(TuringSmallRows, int(outputs)));
+            temporaryRows = std::min(m, std::max(turingRowLimit(d), int(outputs)));
             packed = c.draft ? std::max(Packed / 2, DraftQKV) : Packed / 2;
         }
 #endif
@@ -227,7 +227,7 @@ struct Engine::Impl {
             a.softcapTable = space.take<float>(65536);
             a.cappedOrder = space.take<uint16_t>(65536);
             if (d.gg.target != GGLayout::Native || (c.draft && d.gg.draft == GGLayout::None))
-                planTuring(d, space, m, d.peer != nullptr, d.sent != nullptr, false);
+                planTuring(d, space, layout, d.peer != nullptr, d.sent != nullptr, false);
         }
 #endif
     }
@@ -284,19 +284,17 @@ struct Engine::Impl {
             int projected = ggPeer ? 0 : m * F;
 #ifdef FASTMUSE_SM75
             if (direct)
-                projected = std::max(m * H, std::min(m, TuringSmallRows) * F);
+                projected = std::max(m * H, std::min(m, turingRowLimit(d)) * F);
 #endif
             peer.t.proj = peerSpace.take<B>(projected);
 #ifdef FASTMUSE_SM75
-            if (direct) {
+            if (direct)
                 peer.t.mid = peer.t.x;
-                peer.draft.capacity = layout.draftKv;
-            }
             if (d.gg.target != GGLayout::Native)
-                planTuring(peer, peerSpace, m, true, direct, true);
+                planTuring(peer, peerSpace, layout, true, direct, true);
             if (direct) {
                 peer.t.packed = peer.t.proj;
-                peer.t.hidden = peerSpace.take<B>(std::min(m, TuringSmallRows) * H);
+                peer.t.hidden = peerSpace.take<B>(std::min(m, turingRowLimit(d)) * H);
                 peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
                 peer.t.row = peerSpace.take<Row>(m);
                 peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
@@ -586,7 +584,7 @@ void Engine::warm() {
 #ifdef FASTMUSE_SM75
         // Only direct P2P links can fork and join both streams in a graph.
         // Larger batches dispatch tiled prefill kernels or individual GEMM plans.
-        bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start) && n <= TuringSmallRows;
+        bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start) && n <= turingRowLimit(s.d);
 #else
         bool capture = s.config.graphs && (!s.d.peer || s.d.gg.start);
 #endif
@@ -594,7 +592,7 @@ void Engine::warm() {
         for (int i = 1; i < plan.widths.count; ++i) {
             bool graph = capture;
 #ifdef FASTMUSE_SM75
-            graph = graph && n * plan.widths.rows[i] <= TuringSmallRows;
+            graph = graph && n * plan.widths.rows[i] <= turingRowLimit(s.d);
 #endif
             s.prepareDraft(n, i, graph);
         }
@@ -608,19 +606,26 @@ void Engine::warm() {
     // CUDA may lazily load a kernel on its first launch. Exercise each
     // dispatch boundary, including small tail chunks and packed verification.
     int maxRows = std::min(std::max(s.config.chunk, s.layout.outputs), s.config.context * s.config.batch);
-    // Packed Q4_K and Q8_0 leave the short dot kernel at 33 rows.
-    if (s.d.gg.target == GGLayout::Native && maxRows >= 33)
-        s.prepare(33, 1, false);
-    int prefillRows = 192;
-#ifndef FASTMUSE_SM75
-    // A later layer can use a different quantization than the first one.
-    if (s.d.gg.prefill)
-        prefillRows = GGPrefillMin;
-#endif
-    for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, AttentionPrefillMin}) {
+    auto warmRows = [&](int n) {
         if (n <= maxRows && !(n <= 8 && n <= s.config.batch))
             s.prepare(n, 1, false);
+    };
+    if (s.d.gg.target == GGLayout::Native)
+        warmRows(33);
+#ifdef FASTMUSE_SM75
+    if (s.d.nvTarget) {
+        // Four-tile paired columns, multiple row blocks, then tiled GEMM.
+        warmRows(25);
+        warmRows(33);
+        warmRows(turingRowLimit(s.d) + 1);
     }
+    constexpr int prefillRows = Q8MmaMinRows;
+#else
+    // A later layer can use a different quantization than the first one.
+    const int prefillRows = s.d.gg.prefill ? GGPrefillMin : 192;
+#endif
+    for (int n : {2, 3, 4, 5, 8, 9, 17, prefillRows, AttentionPrefillMin})
+        warmRows(n);
     s.ready = true;
 }
 const Result *Engine::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling) {

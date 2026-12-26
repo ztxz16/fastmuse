@@ -235,6 +235,11 @@ void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
 constexpr int TuringSmallRows = 16;
+// NVFP4 reuses each weight tile for up to 32 rows. Two such tiles are
+// still faster than the large prefill GEMM for eight-way verification.
+inline int turingRowLimit(const Device &d) {
+    return d.nvTarget ? 64 : TuringSmallRows;
+}
 constexpr int Q8MmaMinRows = 192;
 inline bool packSmallQ8(GGLayout layout, int m) {
     return layout == GGLayout::Q8Tiles && m > 1 && m <= 8;
@@ -252,7 +257,7 @@ void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, 
                B *mirror = nullptr, bool product = false, bool halfInput = false);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void shortlist(Device &, int);
-void planTuring(Device &, Allocation &, int, bool peer, bool direct, bool secondary);
+void planTuring(Device &, Allocation &, const Layout &, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, AttentionBatch batch,
                  int q8GroupOffset = -1);
 void parallelAttention(Device &, int, int, bool prefill, AttentionBatch batch);
