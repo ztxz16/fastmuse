@@ -440,7 +440,7 @@ static void contiguousPrefill(Device &d, Layer &l, Cache *k, Cache *v, int m, bo
     // No split-KV. The existing partial workspace holds at least Q floats per row.
     flashPrefill(a.packed, k, v, a.partial, m, count, local, d.stream);
     int blocks = m * (Q / D) / 4;
-    if (!d.peer && d.gg.target == GGLayout::None)
+    if (packActivation(d, m))
         finishPrefill<true><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, nullptr, a.quant, a.scales, m);
     else
         finishPrefill<false><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, a.attention, nullptr, nullptr, m);
@@ -602,7 +602,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 #endif
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
     float *scratch = a.partial;
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     // Keep a fixed reduction order across single-token and speculative decode.
     if (d.gg.target != GGLayout::None && m <= 16) {
         splits = 8;
@@ -733,15 +733,13 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         runGrouped(std::false_type{});
 #else
     auto *done = reinterpret_cast<int *>(ml + heads);
-#if FASTMUSE_SM == 120
     // The eight-way path never fuses activation quantization. One warp
     // per head replaces the last-block fence and the counter reset.
     if (splits == 8)
         done = nullptr;
-#endif
     if (splits > 1 && done)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
-    if (m >= 8 && !d.peer && d.gg.target == GGLayout::None)
+    if (packActivation(d, m))
         groupedAttention<true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
             a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, scratch, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
@@ -750,13 +748,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, scratch, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
             mirror);
-#if FASTMUSE_SM == 120
     if (!done) {
         int threads = m <= 4 ? 32 : 64;
         mergeAttention<8, Heads><<<Heads * m * 16 * 32 / threads, threads, 0, d.stream>>>(
             a.packed, output, mirror, scratch, ml, m);
     }
-#endif
 #endif
 }
 template <int Heads>

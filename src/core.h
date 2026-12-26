@@ -151,8 +151,8 @@ struct GGPart {
     int rows, cols;
     bool mma = false;
     static constexpr bool canTile(gguf::Type t, int k) {
-        return FASTMUSE_SM == 120 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0) &&
-               k > 0 && k <= H * DraftLayers && k % 256 == 0;
+        return FASTMUSE_SM >= 80 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0) && k > 0 &&
+               k <= H * DraftLayers && k % 256 == 0;
     }
 };
 // Keep the validated readers alive only through weight transfer. The backend
@@ -299,12 +299,36 @@ constexpr int GGPrefillMin = 128, GGMmaPrefillMin = 192;
 constexpr int Fp8DownTile64Min = 65;
 #endif
 // Round within the power-of-two allocation. Inactive rows stay out of KV.
-constexpr int ggRows(int m) {
+constexpr int panelRows(int m) {
     int step = m <= 1024 ? 128 : (m <= 2048 ? 256 : 512);
     return (m + step - 1) / step * step;
 }
-constexpr size_t GGTileBytes = 128u << 20;
-cudaGraphExec_t ggGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
+constexpr size_t PanelBytes = 128u << 20;
+constexpr int Fp8PanelMin = 896;
+inline bool fp8Panel(const Device &d, int m) {
+    return FASTMUSE_SM < 89 && m >= Fp8PanelMin && !d.peer && d.gg.target == GGLayout::None;
+}
+inline bool packActivation(const Device &d, int m) {
+    return m >= 8 && !d.peer && d.gg.target == GGLayout::None && !fp8Panel(d, m);
+}
+cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
+// Share one bounded expansion buffer and the same pre-recorded GEMMs
+// across formats. A missing plan falls back to the direct kernel.
+template <class Expand>
+bool panelProject(Device &d, B *x, B *y, int m, int n, int k, int stride, Expand expand) {
+    const int step = PanelBytes / sizeof(B) / k / 128 * 128;
+    if (!step)
+        return false;
+    for (int r = 0; r < n; r += step) {
+        int rows = std::min(step, n - r);
+        auto graph = panelGemm(d, x, y + r, m, rows, k, stride);
+        if (!graph)
+            return false;
+        expand(r, rows, static_cast<B *>(d.t.blasSpace));
+        GPU(cudaGraphLaunch(graph, d.stream));
+    }
+    return true;
+}
 #endif
 struct GGOptions {
     int stride = 0;
@@ -313,7 +337,7 @@ struct GGOptions {
     bool gelu = false, add = false;
 };
 bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, GGOptions = {});
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
 void loadGGMma(gguf::Type, const void *, void *, size_t bytes, int k, int rope, cudaStream_t);
 #endif
 void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);

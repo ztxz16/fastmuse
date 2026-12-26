@@ -13,7 +13,7 @@ __host__ __device__ inline unsigned path(const Row &row) {
 
 #ifdef __CUDACC__
 __device__ inline int location(const Row &row, int token) {
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     unsigned mask = path(row);
     int depth = __popc(mask);
     int index = depth - (row.pos - token);
@@ -25,7 +25,7 @@ __device__ inline int location(const Row &row, int token) {
 #endif
 
 inline bool enabled(const Device &d, int width) {
-    return FASTMUSE_SM == 120 && !d.peer && d.draft.pred && width >= 4 && width <= Width;
+    return FASTMUSE_SM >= 80 && !d.peer && d.draft.pred && width >= 4 && width <= Width;
 }
 
 // A deterministic proposal consumes exactly one target draw. On a mismatch

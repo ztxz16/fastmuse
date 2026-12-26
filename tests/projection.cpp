@@ -12,7 +12,7 @@ template <class T> T *upload(Allocation &arena, const std::vector<T> &host) {
         GPU(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
     return device;
 }
-bool checkProjection(int m) {
+bool checkProjection(int m, bool panel = false) {
     constexpr int k = 512, groups = k / 128;
     const int n = m == 7 ? F : 384;
     std::mt19937 rng(m);
@@ -36,7 +36,7 @@ bool checkProjection(int m) {
     // Decode uses the original BF16 activations below eight rows. Supply
     // exactly the same values as the scaled FP8 test fixture for comparison.
     std::vector<B> activations;
-    if (m < 8) {
+    if (m < 8 || panel) {
         activations.resize(m * k);
         for (int i = 0; i < m * k; ++i) {
             float v = (x[i] & 127) == 0x38 ? 1.f : 2.f;
@@ -44,8 +44,10 @@ bool checkProjection(int m) {
         }
     }
     auto plan = [&] {
-        if (m < 8)
+        if (m < 8 || panel)
             input = upload(arena, activations);
+        if (panel)
+            d.t.blasSpace = arena.take<B>(n * k);
         d.t.quant = upload(arena, x);
         d.t.scales = upload(arena, sx);
         mat = {upload(arena, w), upload(arena, sw), n, k};
@@ -54,7 +56,16 @@ bool checkProjection(int m) {
     plan();
     arena.reserve();
     plan();
+    if (panel) {
+        createPlans(d);
+        GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    }
     project(d, mat, input, result, m);
+    if (panel) {
+        GPU(cudaStreamSynchronize(d.stream));
+        freePlans(d);
+        GPU(cudaStreamDestroy(d.stream));
+    }
     GPU(cudaMemcpy(y.data(), result, y.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < n; ++j) {
@@ -120,6 +131,10 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
+#if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
+    if (!checkProjection(Fp8PanelMin, true))
+        return 1;
+#endif
 #if FASTMUSE_SM == 120
     // Exercise the BF16 tail and the transition to quantized decoding.
     for (int m : {5, 6, 7, 8, 9, 16})

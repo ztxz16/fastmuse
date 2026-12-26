@@ -26,7 +26,7 @@ struct Plan {
             GPU(cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, tokens, k));
             GPU(cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, n, tokens, stride ? stride : n));
         };
-        // Keep the reduction order stable across prompt lengths. The GGUF
+        // Keep the reduction order stable across prompt lengths. The shared
         // buffer holds weights, so no part of it can serve as GEMM scratch.
         layout(stride ? 4096 : m);
         GPU(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -72,7 +72,7 @@ struct DensePlans {
     cublasLtHandle_t handle = nullptr;
     Plan plans[192]{};
     int used = 0;
-    // GGUF layers share the unpack buffer. The captured GEMM depends only
+    // Layers share the unpack buffer. The captured GEMM depends only
     // on the activation bindings, dimensions and physical output stride.
     using Key = std::tuple<B *, B *, int, int, int, int>;
     std::map<Key, cudaGraphExec_t> prefill;
@@ -105,9 +105,9 @@ void Plan::launch(Device &d, B *x, B *w, B *y, cudaGraphExec_t *record) {
         GPU(cudaGraphDestroy(graph));
     }
 }
-cudaGraphExec_t ggGemm(Device &d, B *x, B *y, int rows, int n, int k, int stride) {
+cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int stride) {
     auto &store = *d.plans;
-    int m = ggRows(rows);
+    int m = panelRows(rows);
     DensePlans::Key key{x, y, m, n, k, stride};
     auto it = store.prefill.find(key);
     if (it != store.prefill.end())

@@ -87,15 +87,20 @@ template <Type T> __global__ void pack(const uint8_t *src, uint4 *dst, int group
 
 // The two subtracts below form exact pairs of integers in BF16. Use
 // 128 + magnitude minus 128 (positive) or 256 (negative) for signed Q8.
-__device__ __forceinline__ U lo4(U v, U bias) {
-    U t = (v & 0x000f000f) | 0x43004300u, out;
+__device__ __forceinline__ U subtract(U t, U bias) {
+    U out;
+#if __CUDA_ARCH__ >= 900
     asm("sub.rn.bf16x2 %0,%1,%2;" : "=r"(out) : "r"(t), "r"(bias));
+#else
+    asm("fma.rn.bf16x2 %0,%1,%2,%3;" : "=r"(out) : "r"(bias), "r"(0xbf80bf80u), "r"(t));
+#endif
     return out;
 }
+__device__ __forceinline__ U lo4(U v, U bias) {
+    return subtract((v & 0x000f000f) | 0x43004300u, bias);
+}
 __device__ __forceinline__ U lo8(U v) {
-    U t = (v & 0x007f007f) | 0x43004300u, b = (v & 0x00800080) | 0x43004300u, out;
-    asm("sub.rn.bf16x2 %0,%1,%2;" : "=r"(out) : "r"(t), "r"(b));
-    return out;
+    return subtract((v & 0x007f007f) | 0x43004300u, (v & 0x00800080) | 0x43004300u);
 }
 __device__ __forceinline__ void mma(float4 &d, U a, U b, U c, U e, U x, U y) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"

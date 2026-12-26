@@ -819,7 +819,7 @@ struct Import {
         // Mapped tile transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
         const bool mapped =
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
             files.target || files.assistant ||
 #endif
 #ifdef FASTMUSE_SM75
@@ -871,7 +871,7 @@ struct Import {
                 }
                 if (c.cpu)
                     return;
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
                 if (j.layout == GGLayout::MmaTiles) {
                     loadGGMma(j.type, buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
                     return;

@@ -1785,7 +1785,7 @@ void propose(Device &d, int batch, int width) {
     top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
     mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     if (tree::enabled(d, width)) {
         selectDraft<true><<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors,
                                                      a.row, width, w.codeType);
@@ -1796,7 +1796,7 @@ void propose(Device &d, int batch, int width) {
                                            w.codeType);
 }
 
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
 namespace tree {
 struct Cache {
     uint4 *base;
@@ -1887,11 +1887,11 @@ void warmDense(Device &d, int m, int outputs) {
     }
 #endif
 #ifndef FASTMUSE_SM75
-    // Capture the activation bindings for native GGUF once per row count.
+    // Capture the activation bindings for tiled prefill once per row count.
     // All layers share the tile buffer and read their own compressed blocks.
-    if (d.gg.prefill) {
+    if (d.gg.prefill || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
-        for (int n = ggRows(GGPrefillMin); n <= m; n = ggRows(n + 1)) {
+        for (int n = d.gg.prefill ? GGPrefillMin : Fp8PanelMin; n <= m; n = panelRows(n + 1)) {
             project(d, l.qkv, t.x, t.packed, n);
             project(d, l.o, t.attention, t.proj, n);
             project(d, l.gateup, t.x, t.gateup, n);

@@ -84,7 +84,7 @@ uint32_t checksum(const uint16_t *src, int stride) {
     return hash;
 }
 
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
 bool checkTree() {
     // Both branches predict token 9. The second branch matches the target,
     // so node 3 must not contribute a token or advance the sampler.
@@ -206,7 +206,7 @@ bool checkEmbedding() {
 // Replay a ragged mixed projection into the second half of a TP destination.
 // Compare with the original WMMA kernel, including the untouched first half.
 bool checkPrefill(bool tiled = false) {
-    constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = ggRows(rows);
+    constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = panelRows(rows);
     static_assert(padded <= bucket(rows));
     Device d{};
     d.gg.prefill = true;
@@ -235,7 +235,7 @@ bool checkPrefill(bool tiled = false) {
     bind();
     d.gg.parts.emplace(w, GGPart{Q4_K, cols, K, tiled});
     d.gg.parts.emplace(w + first, GGPart{Q8_0, cols, K, tiled});
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     if (tiled) {
         GPU(cudaHostRegister(weights.data(), weights.size(), cudaHostRegisterMapped));
         loadGGMma(Q4_K, weights.data(), w, first, K, 0, d.stream);
@@ -258,13 +258,13 @@ bool checkPrefill(bool tiled = false) {
     bool ok = run(padded, true) && run(rows, false);
     read(ref);
     seal();
-    ok &= ggGemm(d, x, y + 2 * cols, rows, cols, K, stride) != nullptr;
-    ok &= ggGemm(d, x, y + 3 * cols, rows, cols, K, stride) != nullptr;
+    ok &= panelGemm(d, x, y + 2 * cols, rows, cols, K, stride) != nullptr;
+    ok &= panelGemm(d, x, y + 3 * cols, rows, cols, K, stride) != nullptr;
     ok &= run(rows, true);
     read(actual);
     // No graph was prepared for this shape. A later mixed-format layer
     // must still work without allocating a new plan after warmup.
-    ok &= ggGemm(d, x, y + 2 * cols, GGPrefillMin, cols, K, stride) == nullptr;
+    ok &= panelGemm(d, x, y + 2 * cols, GGPrefillMin, cols, K, stride) == nullptr;
     ok &= run(GGPrefillMin, true);
     read(fallback);
     unseal();
@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
 #endif
     if (!checkEmbedding())
         return 1;
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     if (!checkTree() || !checkMma() || (!projectionOnly && !checkPrefill(true)))
         return 1;
 #endif

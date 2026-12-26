@@ -150,7 +150,7 @@ struct Engine::Impl {
         GPU(cudaMemcpyAsync(d.draft.anchors, host.rows, n * sizeof(Row), cudaMemcpyHostToDevice, stream));
         GPU(cudaMemcpyAsync(d.t.indices, host.indices, total * sizeof(int), cudaMemcpyHostToDevice, stream));
         plan.warmMs[index] = warmStep(capture ? &plan.graphs[index] : nullptr, [&] { draft(n, width); });
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
         if (tree::enabled(d, width))
             tree::compact(d, {}, 1);
 #endif
@@ -227,8 +227,8 @@ struct Engine::Impl {
         a.indices = space.take<int>(outputs);
         size_t blasBytes = BlasBytes;
 #ifndef FASTMUSE_SM75
-        if (d.gg.prefill)
-            blasBytes = GGTileBytes;
+        if (d.gg.prefill || fp8Panel(d, m))
+            blasBytes = PanelBytes;
 #endif
         a.blasSpace = space.take<char>(blasBytes);
 #ifdef FASTMUSE_SM75
@@ -288,11 +288,9 @@ struct Engine::Impl {
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #else
             if (peer.gg.prefill)
-                peer.t.blasSpace = peerSpace.take<char>(GGTileBytes);
-#if FASTMUSE_SM == 120
+                peer.t.blasSpace = peerSpace.take<char>(PanelBytes);
             else if (d.gg.target == GGLayout::Native)
                 peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
-#endif
 #endif
             peer.t.x = peerSpace.take<B>(m * F);
             int projected = ggPeer ? 0 : m * F;
@@ -611,7 +609,7 @@ void Engine::warm() {
 #endif
     for (int n = 1; n <= s.config.batch; ++n) {
         auto &plan = s.plans[n];
-        bool shortStep = FASTMUSE_SM == 120 && n >= 8 && s.d.gg.target == GGLayout::Native;
+        bool shortStep = FASTMUSE_SM >= 80 && n >= 8 && s.d.gg.target == GGLayout::Native;
         plan.widths = DraftWidths(s.layout.width(n), s.config.adaptiveDraft, shortStep);
         if (!allShapes && n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
@@ -646,9 +644,11 @@ void Engine::warm() {
 #else
     // A later layer can use a different quantization than the first one.
     const int prefillRows = s.d.gg.prefill ? GGPrefillMin : 192;
-#if FASTMUSE_SM == 120
     if (s.d.gg.prefill && maxRows < AttentionPrefillMin)
         warmRows(GGMmaPrefillMin);
+    if (fp8Panel(s.d, maxRows))
+        warmRows(Fp8PanelMin);
+#if FASTMUSE_SM == 120
     if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
         warmRows(Fp8DownTile64Min);
 #endif
@@ -778,7 +778,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         if (leaf != o.count - 1)
             moves.seq[count++] = {nodes->slot, nodes->pos, o.count - 1, path};
     }
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
     if (count)
         tree::compact(s.d, moves, count);
 #endif

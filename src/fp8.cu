@@ -5,6 +5,29 @@ namespace fastmuse {
 #include "gemv.cuh"
 #ifdef FASTMUSE_PORTABLE
 #include "portable.cuh"
+#if FASTMUSE_SM < 89
+// Ampere has BF16 tensor cores but lacks native FP8 MMA. Expand one
+// panel into the existing workspace, keeping the activation in BF16.
+__global__ void expandFp8(const uint8_t *w, const float *scale, B *out, int k) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    float s = scale[i / (128 * k) * (k / 128) + (i % k) / 128] * 256.f;
+    uint2 val = *reinterpret_cast<const uint2 *>(w + i);
+    auto convert = [&](unsigned bits) {
+        auto f = __half22float2(*reinterpret_cast<const __half2 *>(&bits));
+        auto p = __floats2bfloat162_rn(f.x * s, f.y * s);
+        return *reinterpret_cast<unsigned *>(&p);
+    };
+    reinterpret_cast<uint4 *>(out)[i / 8] =
+        make_uint4(convert(expandPair<0>(val.x)), convert(expandPair<1>(val.x)), convert(expandPair<0>(val.y)),
+                   convert(expandPair<1>(val.y)));
+}
+static bool fp8Prefill(Device &d, Matrix w, B *x, B *y, int m) {
+    return panelProject(d, x, y, m, w.n, w.k, w.n, [&](int r, int rows, B *buf) {
+        expandFp8<<<rows * w.k / 2048, 256, 0, d.stream>>>(w.w + r * w.k, w.s + r / 128 * (w.k / 128), buf,
+                                                           w.k);
+    });
+}
+#endif
 #else
 // Independent instantiations let Ninja compile the three tile sizes in parallel.
 template <int Rows> bool tile(void *, void *, float *, float *, void *, int, int, int, cudaStream_t);
@@ -120,6 +143,10 @@ void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
             require(ggLinear(rank, matrix.w, input, dst, m, matrix.n, matrix.k, {stride, prefill}),
                     "Missing GGUF projection");
         } else {
+#if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
+            if (prefill && input && fp8Panel(d, m) && fp8Prefill(rank, matrix, input, dst, m))
+                return;
+#endif
             localProject(rank, matrix, input, dst, m);
         }
     };

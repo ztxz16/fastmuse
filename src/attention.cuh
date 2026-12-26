@@ -621,7 +621,6 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
 #endif
 }
 
-#if defined(FASTMUSE_SM75) || FASTMUSE_SM == 120
 template <int numSplits, int Heads, bool HalfOut = false>
 __global__ void mergeAttention(const B *__restrict__ qkv, B *__restrict__ outBf16, B *__restrict__ mirror,
                                const float *__restrict__ partialO, const float2 *__restrict__ partialML,
@@ -667,7 +666,6 @@ __global__ void mergeAttention(const B *__restrict__ qkv, B *__restrict__ outBf1
     storeHead<false>(qkv, outBf16, mirror, nullptr, nullptr, Heads * (Packed / 2), Heads * (Q / 2 + KV),
                      qHeadBase, 16 * Heads, batch, b, h, oTot, lTot, HalfOut);
 }
-#endif
 
 #ifdef FASTMUSE_SM75
 // Share a KV tile between two prefill rows on SM75 TP2.

@@ -26,7 +26,7 @@ struct Output {
     }
 };
 
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
 #include "ggmma.cuh"
 #endif
 
@@ -176,26 +176,14 @@ template <Type T> __global__ void unpackTile(const uint8_t *w, B *dst, int group
 
 template <Type T>
 bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, int m, int n, int k, bool mma) {
-    const int step = GGTileBytes / sizeof(B) / k / 128 * 128;
-    if (!step)
-        return false;
-    for (int r = 0; r < n; r += step) {
-        int rows = std::min(n - r, step);
-        auto graph = ggGemm(d, x, out.data + r, m, rows, k, out.stride);
-        if (!graph)
-            return false;
+    return panelProject(d, x, out.data, m, n, k, out.stride, [&](int r, int rows, B *buf) {
         int groups = rows * k / 256;
-#if FASTMUSE_SM == 120
         if (mma)
             ggmma::expand<T><<<groups / 16, 256, 0, d.stream>>>(reinterpret_cast<const uint4 *>(w + r * pitch),
-                                                                static_cast<B *>(d.t.blasSpace), k / 256);
+                                                                buf, k / 256);
         else
-#endif
-            unpackTile<T><<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch,
-                                                                  static_cast<B *>(d.t.blasSpace), groups);
-        GPU(cudaGraphLaunch(graph, d.stream));
-    }
-    return true;
+            unpackTile<T><<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch, buf, groups);
+    });
 }
 #endif
 
@@ -329,7 +317,7 @@ template <class Fn> void dispatch(Type type, Fn fn) {
 }
 } // namespace
 
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
 void loadGGMma(gguf::Type type, const void *src, void *dst, size_t bytes, int k, int rope,
                cudaStream_t stream) {
     require(GGPart::canTile(type, k) && (!rope || rope == D) && bytes &&
@@ -373,7 +361,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
         Output out{y + offset, opts.bias ? opts.bias + offset : nullptr, opts.stride ? opts.stride : n,
                    opts.gelu, opts.add};
         size_t pitch = gguf::rowBytes(part->second.type, k);
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
         if (part->second.mma) {
             // Adjacent Q/K/V and Gate/Up slabs share a launch if no padding or
             // format boundary separates them. Submatrix keys stay addressable.
@@ -402,7 +390,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
                 }
 #endif
             }
-#if FASTMUSE_SM == 120
+#if FASTMUSE_SM >= 80
             if constexpr (t == Q4_K || t == Q8_0 || t == Q4_0) {
                 if (part->second.mma) {
                     flrt::paths::hit(flrt::paths::Tile);

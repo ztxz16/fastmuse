@@ -470,7 +470,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         bool packed = false;
         float *nextNorm = (i + 1 < L) ? model.layer[i + 1].pre : (fuseFinalNorm ? model.norm : nullptr);
 #else
-        bool packed = m >= 8 && !d.peer && d.gg.target == GGLayout::None;
+        bool packed = packActivation(d, m);
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)
