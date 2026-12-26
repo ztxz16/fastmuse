@@ -8,6 +8,67 @@ __device__ __forceinline__ uint32_t MusePackFp8x4(float v0, float v1, float v2, 
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 #endif
 }
+#if FASTMUSE_SM == 70
+// The split and unsplit paths round the gate and product identically.
+template <bool FUSE_FP8_QUANT>
+__device__ __forceinline__ void storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8,
+                                          float *outScales, int qkvStride, int gateOffset, int qHeadBase,
+                                          int qHeads, int batch, int b, int h, float4 oTot, float lTot,
+                                          bool halfOutput = true, B *first = nullptr, B *second = nullptr) {
+    const int lane = threadIdx.x & 31;
+    float invL = (lTot > 0.f) ? (1.f / lTot) : 0.f;
+    const __nv_bfloat16 *gPtr =
+        qkv + size_t(b) * qkvStride + gateOffset + size_t(qHeadBase + h) * 128 + lane * 4;
+    uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
+    float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
+    float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
+    float oArr[4] = {oTot.x * invL, oTot.y * invL, oTot.z * invL, oTot.w * invL};
+    float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
+    float vals[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
+        float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
+        vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
+    }
+    if constexpr (FUSE_FP8_QUANT) {
+        float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        mx = __shfl_sync(0xffffffffu, mx, 0);
+        float qScale = fmaxf(mx, 1.0e-10f) * (1.0f / 448.0f);
+        if (lane == 0)
+            outScales[size_t(qHeadBase + h) * batch + b] = qScale;
+        float invS = 1.0f / qScale;
+        reinterpret_cast<uint32_t *>(outFp8 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128)[lane] =
+            MusePackFp8x4(vals[0] * invS, vals[1] * invS, vals[2] * invS, vals[3] * invS);
+    } else {
+        uint2 packed;
+        __nv_bfloat162 p0 = __floats2bfloat162_rn(vals[0], vals[1]);
+        __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
+        packed.x = *reinterpret_cast<const uint32_t *>(&p0);
+        packed.y = *reinterpret_cast<const uint32_t *>(&p1);
+        size_t pos = size_t(b) * Q + size_t(qHeadBase + h) * 128 + lane * 4;
+        if (batch > 1 && halfOutput) {
+            __half2 h0 = __float22half2_rn(make_float2(vals[0], vals[1]));
+            __half2 h1 = __float22half2_rn(make_float2(vals[2], vals[3]));
+            packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+        }
+        if (mirror) {
+            *reinterpret_cast<uint2 *>(mirror + pos) = packed;
+            if (first) {
+                *reinterpret_cast<uint2 *>(first + pos) = packed;
+                *reinterpret_cast<uint2 *>(second + pos) = packed;
+            }
+        }
+        *reinterpret_cast<uint2 *>(outBf16 + pos) = packed;
+    }
+}
+
+#include "attention70.cuh"
+#else
 __device__ __forceinline__ void MuseAttnMmaBf16F32(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
 #ifdef FASTMUSE_SM75
     // Q, cached K/V and the probability fragment were converted once
@@ -1567,4 +1628,5 @@ __global__ __launch_bounds__(128, Q8 && Local ? 3 : 2) void prefillTuring(
         }
     }
 }
+#endif
 #endif

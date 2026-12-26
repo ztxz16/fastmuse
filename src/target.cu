@@ -2,6 +2,63 @@
 #include "q8.cuh"
 namespace fastmuse {
 #include "norm.cuh"
+#if FASTMUSE_SM == 70
+template <bool Half = false, bool Q8 = false>
+__global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
+                    const B *features = nullptr, int limit = 0, B *mirror = nullptr
+                    ,
+                    B *left = nullptr, B *right = nullptr
+) {
+    const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
+    __shared__ float partial[32];
+    const auto *src = Q8 ? nullptr : (const MusePair *)(in + size_t(base) * H);
+    auto *dst = (MusePair *)((B *)out + size_t(r) * H);
+    if (rows && rows[r].feature >= 0)
+        src = (const MusePair *)(features + (size_t(rows[r].slot) * limit + rows[r].feature) * H);
+    float2 x[4];
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = j * 1024 + threadIdx.x;
+        if (i < H / 2) {
+            if constexpr (Q8) {
+                x[j] = src ? __bfloat1622float2(src[i])
+                           : make_float2(float(q8Embedding(in, base, 2 * i)),
+                                         float(q8Embedding(in, base, 2 * i + 1)));
+            } else
+                x[j] = __bfloat1622float2(src[i]);
+            sum += x[j].x * x[j].x + x[j].y * x[j].y;
+        }
+    }
+    float s = MuseRmsScale(sum, 1.e-5f, partial);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = j * 1024 + threadIdx.x;
+        if (i < H / 2) {
+            auto f = w ? ((const float2 *)w)[i] : make_float2(1, 1);
+            auto outVal = __floats2bfloat162_rn(x[j].x * s * f.x, x[j].y * s * f.y);
+            if constexpr (Half) {
+                __half2 h = __float22half2_rn(__bfloat1622float2(outVal));
+                reinterpret_cast<__half2 *>(dst)[i] = h;
+                if (mirror)
+                    reinterpret_cast<__half2 *>(mirror + size_t(r) * H)[i] = h;
+                if (left) {
+                    reinterpret_cast<__half2 *>(left + size_t(r) * H)[i] = h;
+                    reinterpret_cast<__half2 *>(right + size_t(r) * H)[i] = h;
+                }
+            } else {
+                dst[i] = outVal;
+                if (mirror)
+                    ((MusePair *)(mirror + size_t(r) * H))[i] = outVal;
+                if (left) {
+                    ((MusePair *)(left + size_t(r) * H))[i] = outVal;
+                    ((MusePair *)(right + size_t(r) * H))[i] = outVal;
+                }
+            }
+        }
+    }
+}
+#else
 #ifdef FASTMUSE_SM75
 // Fuse initial NVFP4 embedding unit-RMSNorm + Layer 0 pre-RMSNorm + peer Row copy.
 __global__ __launch_bounds__(1024) void embedNorm2(B *__restrict__ hidden, B *__restrict__ peerHidden,
@@ -136,6 +193,7 @@ __global__ void rms(const B *in, void *out, const float *w, const int *indices, 
     }
 #endif
 }
+#endif
 __global__ void greedy(const B *input, Result *result, const float *table) {
     __shared__ Result best[256];
     Result v{-1, -INFINITY};
@@ -240,6 +298,43 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
             return;
         }
+#if FASTMUSE_SM == 70
+        if (d.gg.target == GGLayout::Q8Tiles) {
+            rms<false, true><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
+                                                          d.vision.features, d.vision.limit);
+            return;
+        }
+        rms<false><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
+                                                d.vision.features, d.vision.limit);
+    };
+    bool localHalf = !d.peer && d.gg.target == GGLayout::None && m > 1;
+    if (d.sent && m > TuringSmallRows) {
+        auto &peer = *d.peer;
+        copyRowsToPeer(d, m);
+        forkPeer(d);
+        GPU(cudaSetDevice(peer.device));
+        float *preTmp = stagePeerFloats(d, m, model.layer[0].pre, H);
+        B *peerRes = peerResidualBuffer(d, m);
+        embedding(peer, peerRes);
+        auto normalize = [&](Device &rank, B *src, const float *pre) {
+            if (d.w8a8)
+                rms<false><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
+            else
+                rms<true><<<m, 1024, 0, rank.stream>>>(src, rankInput(rank), pre, nullptr, nullptr);
+        };
+        normalize(peer, peerRes, preTmp);
+        GPU(cudaSetDevice(d.device));
+        embedding(d, t.hidden);
+        normalize(d, t.hidden, model.layer[0].pre);
+    } else
+    {
+        embedding(d, t.hidden);
+        if (localHalf)
+            rms<true><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+        else
+            rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
+    }
+#else
 #ifdef FASTMUSE_SM75
         if (d.nvTarget) {
             nvEmbedding(rank, d, rank.t.row, dst, m);
@@ -307,8 +402,12 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #endif
             rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
+#endif
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if ((d.sent || (!d.peer && d.gg.target == GGLayout::None)) && next)
+            return parallelNorm(d, m, post, next, capture, peerCapture);
+#elif defined(FASTMUSE_SM75)
         if (d.sent && next) {
             if (m > turingRowLimit(d) || d.nvTarget || blockFp8(d))
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
@@ -368,7 +467,11 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #endif
 #ifdef FASTMUSE_SM75
         if (d.sent)
+#if FASTMUSE_SM == 70
+            parallelAttention(d, i, m, prefill);
+#else
             parallelAttention(d, i, m, prefill, batch);
+#endif
         else
 #endif
         {
@@ -377,7 +480,11 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             project(d, l.o, packed ? nullptr : t.attention, t.proj, m, prefill);
         }
         finish(l.post, l.ff);
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if (d.sent || (!d.peer && d.gg.target == GGLayout::None))
+            parallelFfn(d, l, m, prefill);
+        else
+#elif defined(FASTMUSE_SM75)
         if (d.sent)
             parallelFfn(d, l, m, prefill, nextNorm);
         else if (d.nvTarget) {
@@ -401,7 +508,38 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #endif
     }
     if (outputs) {
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        if (d.sent) {
+            auto &peer = *d.peer;
+            B *leftX = nullptr, *rightX = nullptr;
+            voltaPartnerBuffers(d, leftX, rightX);
+            bool halfHead = outputs > 1;
+            if (halfHead)
+                rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
+                                                        nullptr, 0, peerNormBuffer(d), leftX, rightX);
+            else
+                rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr,
+                                                         nullptr, 0, peerNormBuffer(d), leftX, rightX);
+            vocabForkVolta(d, t.selected, peerNormBuffer(d), t.scores, peer.t.scores, outputs, Vocab, halfHead);
+            GPU(cudaSetDevice(peer.device));
+            greedyHalf<<<outputs, 256, 0, peer.stream>>>(peer.t.scores, reinterpret_cast<Result *>(t.partial),
+                                                         Vocab / 2, Vocab / 2, Vocab / 2);
+            GPU(cudaSetDevice(d.device));
+            greedyHalf<<<outputs, 256, 0, stream>>>(t.scores, t.results, Vocab / 2, Vocab, 0);
+            joinPeer(d);
+            greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
+                                                   t.softcapTable);
+        } else {
+            if (outputs > 1 && d.gg.target == GGLayout::None) {
+                rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+                denseHalf(d, t.selected, model.head, t.scores, outputs, Vocab, H, true);
+            } else {
+                rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+                dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
+            }
+            greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, t.softcapTable);
+        }
+#elif defined(FASTMUSE_SM75)
         if (d.sent) {
             auto &peer = *d.peer;
             if (!fuseFinalNorm) {

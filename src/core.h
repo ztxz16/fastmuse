@@ -1,5 +1,6 @@
 #pragma once
 #include "layout.h"
+#include "draft_logits.h"
 #include "gguf.h"
 #include <cuda_runtime_api.h>
 #include <cuda_bf16.h>
@@ -10,6 +11,7 @@
 #include <vector>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 namespace fastmuse {
 using B = __nv_bfloat16;
 inline void check(cudaError_t e, const char *expr, int line) {
@@ -77,6 +79,7 @@ struct Draft {
     B *fc = nullptr, *norm, *hiddenNorm, *selector, *pred, *succ;
     B *features, *dynamic, *projection;
     bool q8Codes = false;
+    DraftLogits logits;
     int capacity = 0;
     Row *anchors;
     Result *candidates, *tiles;
@@ -163,7 +166,34 @@ struct Device {
 };
 void *allocateCpu(size_t bytes);
 void releaseCpu(void *ptr, size_t bytes);
+#if FASTMUSE_SM == 70
+struct VoltaStorage {
+    static constexpr size_t Page = 2u << 20;
+    static constexpr size_t Embed = size_t(Vocab) * H * sizeof(B);
+    static constexpr size_t Book = size_t(Vocab) * Rank * sizeof(B);
+    size_t books[2]{}, bookCount = 0, mapped = 0;
+    bool embedding = false, projections = false, fullHead = false, four;
+    char *host = nullptr;
+    std::vector<std::pair<size_t, size_t>> shards;
+
+    VoltaStorage();
+    ~VoltaStorage();
+    void *take(size_t &used, void *base, size_t count, size_t bytes, bool fp8, bool bf16);
+    void allocate(void **base, size_t bytes);
+    void unmap(void *base);
+    static std::pair<size_t, size_t> packedTail(size_t start, size_t bytes);
+
+  private:
+    void map(void **base, size_t bytes);
+    void record(size_t start, size_t count);
+    size_t reserve(size_t bytes);
+    char *resolve(void *base, size_t start) const;
+};
+#endif
 struct Allocation {
+#if FASTMUSE_SM == 70
+    VoltaStorage storage;
+#endif
     void *ptr = nullptr;
     bool cpu = false;
     int device = 0;
@@ -179,14 +209,25 @@ struct Allocation {
             int previous = 0;
             cudaGetDevice(&previous);
             cudaSetDevice(device);
-            cudaFree(ptr);
+#if FASTMUSE_SM == 70
+            if (storage.mapped)
+                storage.unmap(ptr);
+            else
+#endif
+                cudaFree(ptr);
             cudaSetDevice(previous);
         }
     }
     Allocation(const Allocation &) = delete;
     template <typename T> T *take(size_t count) {
+        size_t bytes = aligned(sizeof(T) * count);
+#if FASTMUSE_SM == 70
+        if (!cpu)
+            return static_cast<T *>(
+                storage.take(used, ptr, count, bytes, std::is_same_v<T, uint8_t>, std::is_same_v<T, B>));
+#endif
         size_t start = used;
-        used += aligned(sizeof(T) * count);
+        used += bytes;
         return ptr ? reinterpret_cast<T *>(static_cast<char *>(ptr) + start) : nullptr;
     }
     void reserve() {
@@ -197,17 +238,23 @@ struct Allocation {
                 throw std::bad_alloc();
         } else {
             GPU(cudaGetDevice(&device));
+#if FASTMUSE_SM == 70
+            storage.allocate(&ptr, used);
+#else
             GPU(cudaMalloc(&ptr, used));
+#endif
         }
         used = 0;
     }
 };
 constexpr size_t BlasBytes = 32u << 20;
 // Keep the long-prompt dispatch threshold in sync with the pre-seal warmup.
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 75
 constexpr int AttentionPrefillMin = 128;
 #else
 constexpr int AttentionPrefillMin = 257;
+#endif
+#ifndef FASTMUSE_SM75
 constexpr int GGPrefillMin = 128;
 // Round within the power-of-two allocation. Inactive rows stay out of KV.
 constexpr int ggRows(int m) {
@@ -235,6 +282,44 @@ __host__ __device__ inline float softcap(float score) {
 void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+// Above this row count, direct TP uses tiled prefill kernels.
+constexpr int TuringSmallRows = 16;
+constexpr int Q8MmaMinRows = 192;
+inline int turingRowLimit(const Device &) { return TuringSmallRows; }
+inline int directTileRows(const Device &) { return TuringSmallRows; }
+inline bool tiledGraphs(const Device &) { return false; }
+bool selectTuringTP(const GGFiles &, GGWeights &);
+void packTuring(Device &);
+void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
+void shortlist(Device &, int);
+void planTuring(Device &, Allocation &, int rows, bool peer, bool direct, bool secondary);
+inline void planTuring(Device &d, Allocation &a, const Layout &layout, bool peer, bool direct, bool secondary) {
+    planTuring(d, a, layout.rows, peer, direct, secondary);
+}
+void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float *raw);
+void parallelAttention(Device &, int, int, bool prefill);
+void parallelFfn(Device &, Layer &, int, bool prefill);
+void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
+B *peerResidualBuffer(Device &, int m);
+void *rankInput(Device &);
+void initAttentionTuring();
+float *stagePeerFloats(Device &, int m, const float *src, int count);
+void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
+void copyRowsToPeer(Device &, int m);
+void runDraftFcPrefill(Device &, int m);
+void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m);
+void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
+void projectTuring(Device &, Matrix, B *, B *, int);
+B *peerNormBuffer(Device &);
+void forkPeer(Device &);
+void joinPeer(Device &);
+void barrierPeer(Device &);
+void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
+void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
+void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
+void gatherScoresTuring(Device &, int rows);
+#else
 constexpr int TuringSmallRows = 16, Fp8Rows = 96, NvRows = 192;
 // The projection crossover is independent of the graph capture policy.
 inline bool blockFp8(const Device &d) {
@@ -295,6 +380,22 @@ void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride, bool halfInpu
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m, int outOffset, bool packedX,
                  bool outPackHalf);
 void gatherScoresTuring(Device &, int rows);
+#endif
+#if FASTMUSE_SM == 70
+void voltaPartnerBuffers(Device &, B *&leftX, B *&rightX);
+void voltaPartnerMid(Device &, B *&leftMid, B *&rightMid);
+void vocabForkVolta(Device &, const B *x, const B *peerX, B *y, B *peerY, int m, int stride, bool halfIn);
+void draftFcVolta4(Device &, int m);
+void draftFfnVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftQkvForkVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftOVolta4(Device &, DraftLayer &, int m, bool halfIn);
+void draftKvVolta(Device &, B *x, B *w, B *y, int m, bool halfIn, bool prefill);
+void draftKvBatchForkVolta4(Device &, int m, bool halfIn);
+void draftDynamicVolta(Device &, const B *x, const B *peerX, B *w, B *otherW, B *y, int m, bool halfIn);
+void draftLinearHalf(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool halfIn);
+void draftGateUpHalf(Device &, B *x, B *w, B *y, B *mirror, int m, bool halfIn);
+void denseHalf(Device &, B *x, B *w, B *y, int m, int n, int k, bool halfIn);
+#endif
 #endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);

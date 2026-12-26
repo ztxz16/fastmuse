@@ -16,6 +16,73 @@ template <class F> bool rejects(F f) {
     }
     return false;
 }
+bool testDraftLogits() {
+    using namespace fastmuse::meta;
+    const auto raw = draftLogits(parse(R"({"dflash_config":{}})"));
+    const auto legacy = draftLogits(parse(R"({"dflash_config":{
+        "output_multiplier":0.19611613513818404,"final_logit_softcapping":20}})"));
+    // The second candidate earns a transition bonus of 0.5.
+    if (raw(10.f) != 10.f || raw(10.f) <= raw(9.f) + .5f || legacy(10.f) >= legacy(9.f) + .5f ||
+        legacy.scale != 0.19611613513818404f || legacy.cap != 20.f || std::abs(legacy(10.f) - 1.9549f) > 1e-6f)
+        return false;
+    const auto scaled = draftLogits(parse(R"({"output_multiplier":2,"dflash_config":{
+        "output_multiplier":3,"final_logit_softcapping":null}})"));
+    if (scaled(-2.f) != -6.f || draftLogits(parse(R"({"output_multiplier":2,"dflash_config":{}})"))(3.f) != 6.f)
+        return false;
+    for (auto s : {R"({"dflash_config":{"output_multiplier":0}})", R"({"dflash_config":[]})",
+                   R"({"dflash_config":{"output_multiplier":1e90}})",
+                   R"({"dflash_config":{"final_logit_softcapping":-1}})",
+                   R"({"dflash_config":{"output_multiplier":"2"}})"})
+        if (!rejects([&] { draftLogits(parse(s)); }))
+            return false;
+    return true;
+}
+
+bool testDraftConfig() {
+    using namespace fastmuse::meta;
+    char path[] = "/tmp/fastmuse-draft-XXXXXX";
+    if (!mkdtemp(path))
+        return false;
+    const auto file = std::filesystem::path(path) / "config.json";
+    auto write = [&](int context, const char *eos) {
+        std::ofstream(file) << R"({"max_position_embeddings":)" << context << R"(,"eos_token_id":)" << eos
+                            << R"(,"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":5,
+            "vocab_size":202048,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+            "sliding_window":2048,"rms_norm_eps":1e-5,"bos_token_id":200000,"num_target_layers":52,
+            "is_causal":false,"rope_parameters":{"rope_theta":500000},"dflash_config":{
+            "mask_token_id":201818,"block_size":16,"conv_group_size":16,"conv_kernel_size":2,
+            "selector_rank":256,"selector_top_k":16,"target_layer_ids":[1,13,25,37,49]}})";
+    };
+    DraftLogits logits{2.f, 20.f};
+    write(1048576, "[200001,200008]");
+    bool valid = validateConfig(path, true, nullptr, &logits) == 1048576 && logits(3.f) == 3.f;
+    write(131072, "200001");
+    valid = valid && validateConfig(path, true) == 131072;
+    write(1048577, "[200001,200008]");
+    valid = valid && rejects([&] { validateConfig(path, true); });
+    write(1048576, "[200001,42]");
+    valid = valid && rejects([&] { validateConfig(path, true); });
+    std::filesystem::remove(file);
+    std::filesystem::remove(path);
+    return valid;
+}
+
+bool testShardIndex() {
+    using namespace fastmuse::meta;
+    auto index = shardIndex(parse(R"({"weight_map":{
+        "x":"a.safetensors","y":"b.safetensors","z":"a.safetensors"}})"));
+    if (index.size() != 3 || index.at("y") != "b.safetensors" || index.at("x") != index.at("z"))
+        return false;
+    for (auto s : {R"({})", R"({"weight_map":{}})", R"({"weight_map":[]})", R"({"weight_map":{"a":1}})",
+                   R"({"weight_map":{"a":"x.safetensors","a":"y.safetensors"}})",
+                   R"({"weight_map":{"a":"../a.safetensors"}})", R"({"weight_map":{"a":"..\\a.safetensors"}})",
+                   R"({"weight_map":{"a":"C:a.safetensors"}})", R"({"weight_map":{"a":"a\u0000.safetensors"}})",
+                   R"({"weight_map":{"a":"a.bin"}})", R"({"weight_map":{"a":".safetensors"}})"})
+        if (!rejects([&] { shardIndex(parse(s)); }))
+            return false;
+    return true;
+}
+
 bool testMetadata() {
     using namespace fastmuse::meta;
     if (contextLimit(1048576) != MaxContext || contextLimit(Window) != Window ||
@@ -206,7 +273,9 @@ bool testDraftWidths() {
     return choose() == 3;
 }
 bool testLayout() {
-    for (int context : {2, 17, 2048, 2049, 8192, MaxContext}) {
+    if (httpInputBytes(8192) != (1u << 20) || httpInputBytes(MaxContext) != (16u << 20))
+        return false;
+    for (int context : {2, 17, 2048, 2049, 8192, 131072, MaxContext}) {
         for (int batch = 1; batch <= MaxBatch; batch++) {
             for (int depth : {0, 1, 7, 10, 15}) {
                 Layout l(batch, context, 3, depth);
@@ -235,6 +304,18 @@ bool testLayout() {
 }
 } // namespace
 int main() {
+    if (!testDraftLogits()) {
+        std::fprintf(stderr, "DFlash2 logit checks failed\n");
+        return 1;
+    }
+    if (!testDraftConfig()) {
+        std::fprintf(stderr, "Draft configuration checks failed\n");
+        return 1;
+    }
+    if (!testShardIndex()) {
+        std::fprintf(stderr, "Safetensors index checks failed\n");
+        return 1;
+    }
     if (!testMetadata()) {
         std::fprintf(stderr, "Metadata checks failed\n");
         return 1;

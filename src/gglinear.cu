@@ -196,6 +196,14 @@ __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int
 #else
     using Operand = __half;
 #endif
+    auto coefficient = [](float v) {
+#if FASTMUSE_SM == 70
+        // Keep BF16 model rounding before adapting the operand to Volta's
+        // FP16 Tensor Cores. Direct FP32 -> FP16 can double-round on output.
+        v = float(B(v));
+#endif
+        return Operand(v);
+    };
     constexpr bool packed = T == Q4_K || T == Q8_0;
     constexpr int depth = packed ? 128 : 32;
     constexpr int ld = depth + 8;
@@ -233,8 +241,8 @@ __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int
                     auto *outTile = b + i * ld + o;
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
-                        outTile[t] = Operand(values[t]);
-                        outTile[t + (T == Q8_0 ? 4 : 32)] = Operand(values[t + 4]);
+                        outTile[t] = coefficient(values[t]);
+                        outTile[t + (T == Q8_0 ? 4 : 32)] = coefficient(values[t + 4]);
                     }
                 } else {
                     *reinterpret_cast<uint4 *>(b + i * ld + j) = {};
@@ -243,7 +251,7 @@ __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int
         } else {
             for (int i = warp; i < 64; i += 4) {
                 a[i * ld + lane] = Operand(row + i < m ? float(x[size_t(row + i) * k + z + lane]) : 0.f);
-                b[i * ld + lane] = Operand(col + i < n ? unpack<T>(w + (col + i) * pitch, z + lane) : 0.f);
+                b[i * ld + lane] = coefficient(col + i < n ? unpack<T>(w + (col + i) * pitch, z + lane) : 0.f);
             }
         }
         __syncthreads();

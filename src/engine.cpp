@@ -202,7 +202,7 @@ struct Engine::Impl {
         a.packed = space.take<B>(m * packed);
         a.proj = space.take<B>(m * H);
         a.attention = space.take<B>(temporaryRows * Q);
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 75
         // Direct TP fuses both feed-forward products into GateUp.
         if (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft)))
 #endif
@@ -289,12 +289,18 @@ struct Engine::Impl {
             int projected = ggPeer ? 0 : m * F;
 #ifdef FASTMUSE_SM75
             if (direct)
+#if FASTMUSE_SM == 70
+                projected = std::max(m * H, std::min(m, TuringSmallRows) * F);
+#else
                 projected = m * H;
+#endif
 #endif
             peer.t.proj = peerSpace.take<B>(projected);
 #ifdef FASTMUSE_SM75
-            if (direct)
+            if (direct) {
                 peer.t.mid = peer.t.x;
+                peer.draft.capacity = layout.draftKv;
+            }
             if (d.gg.target != GGLayout::Native)
                 planTuring(peer, peerSpace, layout, true, direct, true);
             if (direct) {
@@ -321,9 +327,11 @@ struct Engine::Impl {
 #endif
         };
         allocate();
+#if FASTMUSE_SM != 70
         size_t available, total;
         GPU(cudaMemGetInfo(&available, &total));
         require(peerSpace.used <= available, "Insufficient peer GPU memory. Reduce batch, context or chunk");
+#endif
         peerSpace.reserve();
         allocate();
 #ifdef FASTMUSE_SM75
@@ -364,11 +372,14 @@ struct Engine::Impl {
         require(!c.adaptiveDraft || c.draft, "Automatic lookahead requires --draft");
         require(!c.draft || (c.lookahead >= 1 && c.lookahead <= MaxLookahead && c.context >= 2),
                 "Invalid draft settings");
-        require(c.media >= 0 && c.media <= MaxContext && !(c.cpu && c.media),
+        require(c.media >= 0 && c.media <= MaxMedia && !(c.cpu && c.media),
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
         require(!c.fp8Kv || !c.cpu, "FP8 KV requires CUDA");
+#if FASTMUSE_SM == 70
+        require(!c.fp8Kv, "FP8 KV requires SM75 or newer");
+#endif
         const GGFiles files(c);
         if (files.target)
             d.gg.target = GGLayout::Native;
@@ -378,7 +389,7 @@ struct Engine::Impl {
             d.gg.projector = GGLayout::Native;
         auto targetFormat = meta::Format::FP8, draftFormat = meta::Format::BF16;
         if (c.draft && !files.assistant)
-            require(meta::validateConfig(c.draft, true, &draftFormat) >= c.context,
+            require(meta::validateConfig(c.draft, true, &draftFormat, &d.draft.logits) >= c.context,
                     "Context exceeds draft limit");
         if (!files.target)
             require(meta::validateConfig(c.model, false, &targetFormat) >= c.context,
@@ -386,6 +397,9 @@ struct Engine::Impl {
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 70
+        require(!nvTarget && !nvDraft, "ModelOpt NVFP4 requires the SM75 backend");
+#endif
         require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;
         require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");

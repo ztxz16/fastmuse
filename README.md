@@ -2,7 +2,7 @@
 
 FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、NVFP4 和多种 GGUF 量化编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
-面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
+面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=70`、`75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
 
 ## 公共运行时
 
@@ -32,7 +32,9 @@ SM75 在部分推测验证场景下让同一请求的四行共享 KV 分块，�
 
 SM80 及以上默认编译 [FlashInfer 预填充后端](https://github.com/ztxz16/fastllm/tree/0f854f02ea3888b5c24273624b79415ddd8b5361/third_party/flashinfer)。单次前向只包含一个请求且连续输入至少 257 行时启用，滑窗回绕时借用 FFN 工作区整理可见的 KV。仓库已包含所需头文件（基于 v0.6.16.post1，含补丁），无需 Python 包或运行时 JIT。用 `-DFASTMUSE_FLASHINFER_DIR=` 关闭，或用 `-UFASTMUSE_FLASHINFER_DIR` 清除旧构建目录中的设置并恢复默认值。
 
-使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留原始两个 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
+使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留全部 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
+
+Muse Glimmer 1.5 可使用 `nullskymc/Muse-Glimmer-1.5-30B-FP8` 的 12 个分片及对应的 `model.safetensors.index.json`，搭配 [meta-models/Muse-Glimmer-1.5-30B-assistant](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-assistant)。将下方的 M 和 D 换成相应的本地目录即可。
 
 ```bash
 M=/data/models/Muse-Glimmer-30B-FP8-block
@@ -44,6 +46,35 @@ F=./dist/bin/fastmuse
 "$F" "$M" --device 0 --tp 1 --tokens 32
 "$F" "$M" --cpu --threads 40 --tokens 8
 ```
+
+### 1M 上下文
+
+Muse Glimmer 1.5 支持每路 1,048,576 个 token，包含 BOS、聊天模板、输入和预留输出。原生 CLI 用十进制整数指定长度，可通过 `--prompt-file` 读取不超过 64 MiB 的 UTF-8 文本。以下示例使用 1.5 配套的 DFlash2 草稿，关闭推测时去掉最后两个选项及其参数。
+
+```bash
+M15=/data/models/Muse-Glimmer-1.5-30B-FP8
+D15=/data/models/Muse-Glimmer-1.5-30B-assistant
+"$F" "$M15" --context 1048576 --chunk 8192 --chat --prompt-file prompt.txt --tokens 64 \
+    --draft "$D15" --lookahead auto
+```
+
+主模型和草稿分别校验长度，旧版 128K 草稿不能用于 1M 窗口。Hub 只启用能覆盖主模型完整窗口的草稿。保留默认局部窗口时，上例每路目标 KV 占用 13,702 MiB，五层草稿合计另需 200 MiB KV。请额外预留权重和工作区所需显存。可加 `--tp 1` 将模型分到两张卡。
+
+### V100（SM70）
+
+使用支持 SM70 的 CUDA 工具链构建，已在 CUDA 12.8 上验证。FP8-block 主模型可用单卡、双卡或四卡。Volta 后端使用 FP16 Tensor Core 和 FP32 累加，保留一份重排后的权重。单卡显存不足时，稀疏查表权重可映射到锁页主机内存。W8A8 仍限 SM75 双卡。
+
+```bash
+cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=70
+cmake --build build70 -j8
+CUDA_VISIBLE_DEVICES=0,1 ./build70/fastmuse "$M" --tp 1 --tokens 128
+CUDA_VISIBLE_DEVICES=0,1,2,3 FASTMUSE_VOLTA_TP4=1 ./build70/fastmuse "$M" \
+    --tp 1 --chunk 8192 --draft "$D" --lookahead auto --tokens 128
+```
+
+四卡模式要求恰好四张可见卡且各卡之间支持双向 P2P。可见设备 0 和 1 负责注意力和 KV，设备 2 和 3 参与投影计算。请按实际互连调整 `CUDA_VISIBLE_DEVICES` 的顺序。单卡和双卡运行时取消 `FASTMUSE_VOLTA_TP4`。
+
+### SM75 双卡
 
 在 SM75 上，用独立构建目录选择 Turing 后端。双卡参数指定第二张可见设备的序号。下例使用两张支持双向 P2P 的显卡，单流分块为 4096 行。
 
@@ -118,15 +149,16 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content`、`temperature`、`top_p`、`top_k`、`seed`。HTTP 默认使用 high 思考强度，`reasoning_effort` 可取 none、low、medium、high。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
-- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。纯文本请求按每个上下文 token 预留 8 字节，至少 1 MiB，1M 上下文时为 8 MiB。开启媒体后请求上限为 16 MiB，均包含请求头。
+- 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
+- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 
 ## 执行与内存
 
 | 参数 | 默认值 | 行为 |
 |---|---:|---|
 | `--batch` | 1 | 1 至 64 路，每路独立预留 KV |
-| `--context` | 8192 | 每路输入与输出合计上限，最多 1048576，同时受模型窗口和可用内存约束 |
-| `--kv-cache-dtype` | `auto` | `auto` 保持原精度。CUDA 可选 `fp8`，仅压缩目标模型的全局层 KV |
+| `--context` | 8192 | 每路输入与输出合计上限，最高 1048576，受模型配置、草稿配置和可用内存约束 |
+| `--kv-cache-dtype` | `auto` | `auto` 保持原精度。SM75 及以上可选 `fp8`，仅压缩目标模型的全局层 KV |
 | `--chunk` | 1024 | 每次预填充最多 8192 行，跨请求合并计算 |
 | `--threads` | 16 | 读权重的工作线程数，CPU 模式也用于 OpenMP |
 | `--device` | 0 | CUDA 可见设备序号，`--tp 1` 指第二张卡的序号 |
@@ -157,7 +189,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 双卡 FP8-block 和 NVFP4 的小批量投影每块最多处理 48 行。更大批次可使用多个行块或分块矩阵乘，窄尾块独立处理。切换算子不影响整步图回放。原生接口最多支持 64 路，固定 7 个草稿时最多验证 512 行。W8A8 和 Q8_0 的整步图仍以 16 行为限。SM75 的单卡 FP8-block 和无双向 P2P 路径仍为大矩阵乘预留展开区。
 
-目标词表完整计算。DFlash2 共享目标嵌入与输出头，只对草稿选取前 16 个候选。草稿在原始 logits 上叠加前一个候选的修正分数。目标模型的缩放和软截断只用于目标分布。验证阶段从目标分布采样，直至与确定性候选不符，逐路推进已接受位置。批形状和数值路径变化可能改变贪心结果，固定随机种子也不能保证不同宽度逐 token 一致。
+目标词表完整计算。DFlash2 共享目标嵌入与输出头，只对草稿选取前 16 个候选。叠加转移分数前，草稿按自身配置中的 `output_multiplier` 和 `final_logit_softcapping` 处理候选分数。两项均缺省时保留原始分数。验证阶段从目标分布采样，直至与确定性候选不符，逐路推进已接受位置。批形状和数值路径变化可能改变贪心结果，固定随机种子也不能保证不同宽度逐 token 一致。
 
 使用 `--draft` 时可加 `--lookahead auto`，或在 C++ 中设置 `Config::adaptiveDraft = true` 并用 `lookahead` 指定上限。每轮开始前，根据已完成轮次的接受率和耗时估算吞吐。默认自动档包括 0、3、7、15 个候选，指定上限时保留比上限小的档位和上限本身。0 表示普通解码，连续 6 轮后短暂重试草稿。各并发数独立统计，贪心和采样分开计时。同一批共用宽度，剩余上下文不足时逐档缩短。
 
@@ -182,7 +214,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --draft "$D" --lookahead
 
 `Engine::lastGraphReplay()` 反映最近一次 `forward` 或 `step` 是否回放了整步图。服务仅累计命中整步图的预填充行和多请求解码批次，单算子图不计入。
 
-引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重和严格内存模式，KV 默认 BF16，可选 `--kv fp8`，草稿上限为 7。SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2 和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
+引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重、严格内存模式，KV 默认 BF16，可选 `--kv fp8`，草稿上限为 7。SM70、SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2、SM70 四卡和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
 
 在节点上设置下列绝对路径，再启动 FastLLM Hub。没有兼容的 Muse 草稿时省略 `FASTLLM_HUB_FASTMUSE_DFLASH_DIR`。引擎独立运行和受管运行都只读取 Muse 专属的草稿目录，显式配置的目录无效时会拒绝规划。统一 CLI 依赖 `nvidia-smi` 检查可用设备，`--dry-run` 只生成计划。仅使用与原生命令重名的选项时，加 `--hub` 进入规划模式。
 

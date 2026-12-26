@@ -6,7 +6,6 @@
 #include <fastllm_runtime/file.h>
 #include <cstring>
 #include <map>
-#include <set>
 #include <deque>
 
 namespace fastmuse {
@@ -141,24 +140,30 @@ struct Import {
         }
     }
     void openModel(const std::filesystem::path &dir) {
-        auto index = dir / "model.safetensors.index.json";
-        if (!std::filesystem::exists(index)) {
-            open(shards.emplace_back(), (dir / "model.safetensors").string());
+        const auto manifest = dir / "model.safetensors.index.json";
+        if (!std::filesystem::exists(manifest)) {
+            if (std::filesystem::exists(dir / "model.safetensors"))
+                open(shards.emplace_back(), (dir / "model.safetensors").string());
+            else
+                for (const char *name : {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"})
+                    open(shards.emplace_back(), (dir / name).string());
             return;
         }
-        auto doc = meta::load(index);
-        auto &map = meta::field(doc, "weight_map");
-        require(map.IsObject() && !map.ObjectEmpty(), "Invalid safetensors index");
-        std::set<std::string> names;
-        for (auto &entry : map.GetObject()) {
-            auto name = meta::text(entry.value);
-            require(name.ends_with(".safetensors") && name.find_first_of("/\\") == name.npos &&
-                        name.find(char(0)) == name.npos,
-                    "Invalid safetensors shard name");
-            names.emplace(name);
+        const auto index = meta::shardIndex(meta::load(manifest));
+        const size_t before = entries.size();
+        std::map<std::string, File *> opened;
+        for (const auto &[tensor, name] : index) {
+            auto [it, added] = opened.try_emplace(name);
+            if (added) {
+                require(opened.size() <= 4096, "Too many safetensors shards");
+                it->second = &shards.emplace_back();
+                open(*it->second, (dir / name).string());
+            }
+            auto entry = entries.find(tensor);
+            if (entry == entries.end() || entry->second.file != it->second)
+                throw std::invalid_argument("Tensor does not match safetensors index: " + tensor);
         }
-        for (auto &name : names)
-            open(shards.emplace_back(), (dir / name).string());
+        require(entries.size() - before == index.size(), "Incomplete safetensors index");
     }
 #ifdef FASTMUSE_SM75
     const Tensor &tensor(const std::string &name, const char *type, int n, int k, size_t size) {
@@ -330,7 +335,7 @@ struct Import {
         return left;
     }
 #endif
-    void plan(Model &m, bool direct) {
+    void plan(Model &m, bool direct, [[maybe_unused]] bool hasDraft) {
         const std::string root = "model.language_model.";
 #ifdef FASTMUSE_SM75
         if (primary.nvTarget) {
@@ -343,8 +348,19 @@ struct Import {
         {
 #ifdef FASTMUSE_SM75
             if (direct) {
+#if FASTMUSE_SM == 70
+                // Store the embedding on the other GPU when the main GPU also owns the draft.
+                if (hasDraft) {
+                    m.embed = peer->take<B>(size_t(Vocab) * H);
+                    if (m.embed)
+                        add(root + "embed_tokens.weight", {Vocab, H}, m.embed, false, false, false, m.embed, 0);
+                } else {
+                    m.embed = bf(root + "embed_tokens.weight", Vocab, H);
+                }
+#else
                 // Both ranks can read the owning row over P2P. Keep a single copy of each row.
                 m.embed = shard(root + "embed_tokens.weight", Vocab, H, m.otherEmbed);
+#endif
                 m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
             } else
 #endif
@@ -771,7 +787,7 @@ struct Import {
             jobs, threads, device,
             [&](const Job &j, flrt::io::UploadWindows *windows) {
         // BF16 expansion runs backwards, including in the final CPU storage.
-#ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 75
                 if (j.scaleFd >= 0) {
                     auto win = windows->acquire(j.bytes + j.bytes / 8);
                     require(readExact(j.fd, win.data, j.bytes, j.offset) &&
@@ -863,7 +879,7 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
         if (files.target)
             loader.planGG(d.model, c.draft != nullptr);
         else
-            loader.plan(d.model, d.sent != nullptr);
+            loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
         if (files.projector)
             loader.planProjector(d.vision);
         else if (c.media)
@@ -875,11 +891,13 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
     };
     plan();
     auto reserve = [&](Allocation &a) {
+#if FASTMUSE_SM != 70
         if (!a.cpu) {
             size_t available, total;
             GPU(cudaMemGetInfo(&available, &total));
             require(a.used <= available, "Insufficient GPU memory for weights. Reduce batch, context or chunk");
         }
+#endif
         a.reserve();
     };
     reserve(arena);

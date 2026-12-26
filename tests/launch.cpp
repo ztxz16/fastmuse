@@ -63,6 +63,29 @@ int main() try {
     require(checkDraft(automatic) == 0 &&
                 std::find(mapped.storage.begin(), mapped.storage.end(), "--lookahead") == mapped.storage.end(),
             "unexpected draft arguments");
+    auto longRequest = automatic;
+    longRequest.context = cli::quantity("--context", "1m");
+    longRequest.batch = 1;
+    longRequest.chunk = 8192;
+    bool rejected = false;
+    try {
+        search<Muse>(longRequest, w, gpu, host);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    require(rejected, "1M request with 128K weights");
+    auto longWeights = w;
+    longWeights.maxContext = fastmuse::MaxContext;
+    auto longPlans = search<Muse>(longRequest, longWeights, gpu, host);
+    // 13 full layers at 1M and 39 local layers at 2048 + 8192, 1 KiB per token per layer.
+    require(!longPlans.empty() && longPlans.front().context == 1048576 &&
+                longPlans.front().kv == 13 * 1024 + 39 * 10 && longPlans.front().width == 0,
+            "1M windowed KV plan");
+    longRequest.spec = "dflash2";
+    longPlans = search<Muse>(longRequest, longWeights, gpu, host);
+    require(!longPlans.empty() && longPlans.front().context == 1048576 &&
+                longPlans.front().width == 7 && longPlans.front().draft == longWeights.draft + 720,
+            "1M DFlash2 ring and features");
     r.budget = 1;
     require(search<Muse>(r, w, gpu, host).empty() && gpu > 0, "missing budget shortfall");
     r.cards = 2;

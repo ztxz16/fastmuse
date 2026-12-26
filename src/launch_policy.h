@@ -33,7 +33,10 @@ struct Muse : LaunchDefaults {
             require(Path(draft).is_absolute() &&
                         std::filesystem::is_regular_file(Path(draft) / "model.safetensors"),
                     "Expected an absolute Muse draft directory with model.safetensors");
-            require(fastmuse::meta::validateConfig(draft, true) >= w.maxContext, "Insufficient draft context");
+            // Launch v1 advertises one context limit. A shorter optional draft
+            // must not block target-only plans. Native --draft checks the request.
+            if (fastmuse::meta::validateConfig(draft, true) < w.maxContext)
+                return w;
             w.draft = mib(std::filesystem::file_size(Path(draft) / "model.safetensors"));
             w.draftDir = draft;
             w.draftLimit = 7;
@@ -69,6 +72,9 @@ struct Muse : LaunchDefaults {
         p.workspace = mib(Size(m) * 260000) + 512;
         p.graphs = 512;
         p.host = 1024 + Size(r.threads ? r.threads : 16) * 16;
+        // Request buffers above the 1 MiB baseline, formatted prompt and token IDs.
+        p.host += mib((httpClients(p.batch) + 1) * (httpInputBytes(p.context) - (1u << 20)) +
+                      Size(p.batch + 1) * p.context * sizeof(int));
         p.extra = 512;
         p.arg("--chunk", p.chunk);
         if (r.threads)

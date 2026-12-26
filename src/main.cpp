@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <charconv>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -23,7 +24,8 @@ int number(std::string_view text, int lo, int hi) {
     return n;
 }
 void usage() {
-    puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
+    puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT | --prompt-file FILE] [--chat] [--tokens N]\n"
+         "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
          "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
@@ -43,6 +45,8 @@ int main(int argc, char **argv) try {
     Config c;
     c.model = argv[1];
     std::string prompt = "Write a Python function for the nth Fibonacci number.\n\ndef fib(n):\n";
+    const char *promptFile = nullptr;
+    bool hasPrompt = false;
     const char *mediaFile = nullptr;
     bool video = false;
     bool pathStats = false, chat = false, printIds = false, stop = true;
@@ -62,14 +66,17 @@ int main(int argc, char **argv) try {
             if (!c.media)
                 c.media = video ? 6912 : 4096;
         } else if (flag == "--media")
-            c.media = number(next(), 1, MaxContext);
+            c.media = number(next(), 1, MaxMedia);
         else if (flag == "--serve")
             port = number(next(), 1, 65535);
         else if (flag == "--model-name")
             modelName = next();
-        else if (flag == "--prompt")
+        else if (flag == "--prompt-file")
+            promptFile = next();
+        else if (flag == "--prompt") {
             prompt = next();
-        else if (flag == "--prefix")
+            hasPrompt = true;
+        } else if (flag == "--prefix")
             c.prefix = true;
         else if (flag == "--cpu")
             c.cpu = true;
@@ -118,6 +125,19 @@ int main(int argc, char **argv) try {
             printIds = true;
         else
             throw std::runtime_error("Unknown option: " + std::string(flag));
+    }
+    if (promptFile) {
+        if (hasPrompt || port)
+            throw std::runtime_error("--prompt-file cannot be combined with --prompt or --serve");
+        std::ifstream file(promptFile, std::ios::binary | std::ios::ate);
+        if (!file)
+            throw std::runtime_error("Cannot open prompt file");
+        const std::streamsize size = file.tellg();
+        if (size < 0 || size > 64 * 1024 * 1024)
+            throw std::runtime_error("Invalid prompt file size (maximum 64 MiB)");
+        prompt.resize(size);
+        if (!file.seekg(0).read(prompt.data(), size))
+            throw std::runtime_error("Cannot read prompt file");
     }
     auto start = Clock::now();
     Tokenizer codec(c.model);

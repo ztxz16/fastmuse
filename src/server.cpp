@@ -36,8 +36,8 @@ struct Client {
     Clock::time_point touched{};
     fhv1::Timing timing;
     Sampling sampler;
-    void allocate(bool media, size_t inputBytes) {
-        in.allocate(media ? 16 * MiB : inputBytes);
+    void allocate(size_t inputBytes) {
+        in.allocate(inputBytes);
         out.allocate(4 * MiB);
         text.allocate(MiB);
         reason.allocate(MiB);
@@ -177,12 +177,11 @@ struct Server {
     Buffer prompt, args, calls;
     Client *slots[MaxBatch]{};
     Server(Config cfg, Tokenizer &t, View name)
-        : c(cfg), codec(t), engine(cfg), media(engine, c.media), model(name), clients(c.batch + 12),
+        : c(cfg), codec(t), engine(cfg), media(engine, c.media), model(name), clients(httpClients(c.batch)),
           events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(c.chunk) {
-        // Reserve before seal. Long chat requests include UTF-8 and JSON overhead.
-        size_t inputBytes = std::max(MiB, size_t(c.context) * 8);
+        const size_t inputBytes = httpInputBytes(c.context);
         for (auto &client : clients)
-            client.allocate(c.media > 0, inputBytes);
+            client.allocate(c.media ? 16 * MiB : inputBytes);
         prompt.allocate(inputBytes + MiB);
         args.allocate(2 * MiB);
         calls.allocate(2 * MiB);
@@ -246,6 +245,8 @@ struct Server {
         meter.finish(x.prompt, x.cached, x.generated, x.timing.firstUs(), x.timing.decodeUs());
         slots[x.slot] = nullptr;
         x.active = false;
+        // A non-streaming prefill can take longer than the socket idle timeout.
+        x.touched = Clock::now();
         x.phase = Sending;
     }
     void emit(Client &x, int id) {

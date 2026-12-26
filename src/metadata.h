@@ -1,7 +1,9 @@
 #pragma once
+#include "draft_logits.h"
 #include <rapidjson/document.h>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -79,9 +81,12 @@ inline Span tensorSpan(const Value &v, size_t available) {
 
 enum class Format { BF16, FP8, W8A8, NVFP4 };
 Format modelFormat(const Value &quant, bool draft);
-bool isW8A8(const Value &quant);
 int contextLimit(double declared);
+std::map<std::string, std::string> shardIndex(const Value &manifest);
+bool isW8A8(const Value &quant);
+DraftLogits draftLogits(const Value &config);
 
 // Validate the same checkpoint contract for direct loads and FastLLM Hub plans.
-int validateConfig(const std::filesystem::path &dir, bool draft, Format *format = nullptr);
+int validateConfig(const std::filesystem::path &dir, bool draft, Format *format = nullptr,
+                   DraftLogits *logits = nullptr);
 } // namespace fastmuse::meta

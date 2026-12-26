@@ -18,11 +18,27 @@ bool matches(const Value &v, std::initializer_list<int> expected) {
 }
 } // namespace
 
-// A checkpoint may support longer sequences than the engine can schedule.
 int contextLimit(double declared) {
-    if (!(declared >= Window && declared <= std::numeric_limits<int>::max()) || int(declared) != declared)
+    if (!(declared >= Window && declared <= MaxContext) || int(declared) != declared)
         throw std::invalid_argument("Invalid Muse context length");
-    return std::min(int(declared), MaxContext);
+    return int(declared);
+}
+
+std::map<std::string, std::string> shardIndex(const Value &manifest) {
+    const auto &weights = field(manifest, "weight_map");
+    if (!weights.IsObject() || weights.ObjectEmpty())
+        throw std::invalid_argument("Invalid safetensors weight map");
+    std::map<std::string, std::string> index;
+    for (const auto &entry : weights.GetObject()) {
+        const auto name = text(entry.name), file = text(entry.value);
+        constexpr std::string_view suffix = ".safetensors";
+        if (file.size() <= suffix.size() || !file.ends_with(suffix) ||
+            file.find_first_of("/\\:") != file.npos || file.find('\0') != file.npos)
+            throw std::invalid_argument("Invalid safetensors shard filename");
+        if (name.empty() || name.find('\0') != name.npos || !index.emplace(name, file).second)
+            throw std::invalid_argument("Invalid or duplicate tensor in safetensors index");
+    }
+    return index;
 }
 
 bool isW8A8(const Value &quant) {
@@ -76,14 +92,33 @@ Format modelFormat(const Value &quant, bool draft) {
     return isW8A8(quant) ? Format::W8A8 : Format::FP8;
 }
 
+DraftLogits draftLogits(const Value &config) {
+    const auto &params = field(config, "dflash_config");
+    if (!params.IsObject())
+        throw std::invalid_argument("Invalid dflash_config");
+    auto setting = [&](const char *key, float fallback) {
+        const auto &obj = params.HasMember(key) ? params : config;
+        if (!obj.HasMember(key) || obj[key].IsNull())
+            return fallback;
+        const double value = number(obj[key]);
+        if (value < 0 || value > std::numeric_limits<float>::max() || (value > 0 && float(value) == 0))
+            throw std::invalid_argument("Invalid DFlash2 logit parameter");
+        return float(value);
+    };
+    DraftLogits logits{setting("output_multiplier", 1.f), setting("final_logit_softcapping", 0.f)};
+    if (logits.scale == 0.f)
+        throw std::invalid_argument("Invalid DFlash2 logit transform");
+    return logits;
+}
+
 // Tensor shapes alone cannot distinguish different attention patterns,
 // rotary conventions or draft feature layers with the same hidden size.
-int validateConfig(const std::filesystem::path &dir, bool draft, Format *format) {
+int validateConfig(const std::filesystem::path &dir, bool draft, Format *format, DraftLogits *logits) {
     auto root = load(dir / "config.json");
     const Value &cfg = draft ? static_cast<const Value &>(root) : field(root, "text_config");
     auto get = [&](const char *key) -> const Value & { return field(cfg, key); };
     auto &eos = get("eos_token_id");
-    bool validEos = eos.IsInt() ? eos.GetInt() == 200001 : draft && matches(eos, {200001, 200008});
+    bool validEos = eos.IsInt() ? eos.GetInt() == 200001 : draft && eos.IsArray() && matches(eos, {200001, 200008});
     int context = contextLimit(integer(get("max_position_embeddings")));
     if (integer(get("hidden_size")) != H || integer(get("intermediate_size")) != F ||
         integer(get("num_hidden_layers")) != (draft ? DraftLayers : L) || integer(get("vocab_size")) != Vocab ||
@@ -109,6 +144,9 @@ int validateConfig(const std::filesystem::path &dir, bool draft, Format *format)
             number(field(c, "selector_rank")) != Rank || number(field(c, "selector_top_k")) != 16 ||
             !matches(field(c, "target_layer_ids"), {1, 13, 25, 37, 49}))
             throw std::invalid_argument("Unsupported Muse DFlash2 configuration");
+        const auto scores = draftLogits(cfg);
+        if (logits)
+            *logits = scores;
         return context;
     }
     if (text(field(root, "model_type")) != "muse_glimmer" || number(get("qk_scale_factor")) != 3.87 ||
