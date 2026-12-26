@@ -75,23 +75,24 @@ bool checkMask(bool local) {
 #ifdef FASTMUSE_SM75
 // Distinct impulses make slot aliasing visible. Exercise short and long
 // sequences together, including empty KV splits and a wrapped sliding window.
-bool checkBatch(bool local, bool shard, int width, int count = 4) {
+bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true) {
     const int starts[] = {count == 1 ? 65536 : 5 * Window + 13, 0, 30, 2 * Window + 17};
     // Two equal unaligned spans between a full group and a one-row tail.
     const int sizes[] = {513, 5, 5, 1};
     const int slots[] = {2, 0, 3, 1};
     std::vector<Row> rows;
-    int ends[4];
+    int ends[MaxBatch];
     for (int i = 0; i < count; ++i) {
-        for (int j = 0; j < (width ? width : sizes[i]); ++j)
-            rows.push_back({1, count == 1 ? 0 : slots[i], starts[i] + j});
+        const int slot = count == 4 ? slots[i] : (i + count / 2) % count;
+        for (int j = 0; j < (width ? width : sizes[i % 4]); ++j)
+            rows.push_back({1, slot, starts[i % 4] + j});
         ends[i] = int(rows.size()) - 1;
     }
     const int n = int(rows.size()), channels = shard ? D : KV;
     const int stride = shard ? Packed / 2 : Packed;
     Device d{};
     d.batch = count;
-    d.nvTarget = true;
+    d.nvTarget = nv;
     Layer l{};
     l.cap = local ? Window + bucket(n) : starts[0] + n;
     auto &a = d.t;
@@ -151,6 +152,14 @@ int main() {
 #ifdef FASTMUSE_SM75
         if (!local && (!checkBatch(false, true, 8, 1) || !checkBatch(false, false, 1, 1)))
             return 1;
+        // Exercise both TP formats with real slot boundaries up to 512 verification rows.
+        for (bool nv : {false, true}) {
+            for (int batch : {3, 4, 9, 17, 33, MaxBatch})
+                if (!checkBatch(local, true, 8, batch, nv))
+                    return 1;
+            if (!checkBatch(local, true, 1, 17, nv))
+                return 1;
+        }
         for (bool shard : {false, true})
             for (int width : {0, 1, 4, 8, 16})
                 if (!checkBatch(local, shard, width))

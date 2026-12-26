@@ -198,8 +198,8 @@ struct Engine::Impl {
         a.proj = space.take<B>(m * H);
         a.attention = space.take<B>(temporaryRows * Q);
 #ifdef FASTMUSE_SM75
-        // Both NVFP4 feed-forward networks fuse the product into GateUp.
-        if (!d.nvTarget || (c.draft && !d.nvDraft))
+        // Direct TP fuses both feed-forward products into GateUp.
+        if (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft)))
 #endif
             a.gateup = space.take<B>(temporaryRows * 2 * F);
         a.mid = space.take<B>(m * F);
@@ -284,7 +284,7 @@ struct Engine::Impl {
             int projected = ggPeer ? 0 : m * F;
 #ifdef FASTMUSE_SM75
             if (direct)
-                projected = std::max(m * H, std::min(m, turingRowLimit(d)) * F);
+                projected = m * H;
 #endif
             peer.t.proj = peerSpace.take<B>(projected);
 #ifdef FASTMUSE_SM75
@@ -294,7 +294,7 @@ struct Engine::Impl {
                 planTuring(peer, peerSpace, layout, true, direct, true);
             if (direct) {
                 peer.t.packed = peer.t.proj;
-                peer.t.hidden = peerSpace.take<B>(std::min(m, turingRowLimit(d)) * H);
+                peer.t.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
                 peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
                 peer.t.row = peerSpace.take<Row>(m);
                 peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
@@ -571,31 +571,26 @@ void Engine::warm() {
         GPU(cudaStreamSynchronize(s.d.stream));
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
+    // Only direct P2P links can fork and join both streams in a graph.
+    const bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start);
 #ifdef FASTMUSE_SM75
     shortlist(s.d, s.layout.outputs);
     if (s.d.sent)
         gatherScoresTuring(s.d, 1);
+    const bool allShapes = capture && tiledGraphs(s.d);
+    auto captureRows = [&](int rows) { return capture && (allShapes || rows <= turingRowLimit(s.d)); };
+#else
+    constexpr bool allShapes = false;
+    auto captureRows = [&](int) { return capture; };
 #endif
     for (int n = 1; n <= s.config.batch; ++n) {
         auto &plan = s.plans[n];
         plan.widths = DraftWidths(s.layout.width(n), s.config.adaptiveDraft);
-        if (n > 8 && (n & (n - 1)) && n != s.config.batch)
+        if (!allShapes && n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
-#ifdef FASTMUSE_SM75
-        // Only direct P2P links can fork and join both streams in a graph.
-        // Larger batches dispatch tiled prefill kernels or individual GEMM plans.
-        bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start) && n <= turingRowLimit(s.d);
-#else
-        bool capture = s.config.graphs && (!s.d.peer || s.d.gg.start);
-#endif
-        plan.warmMs[0] = s.prepare(n, n, capture);
-        for (int i = 1; i < plan.widths.count; ++i) {
-            bool graph = capture;
-#ifdef FASTMUSE_SM75
-            graph = graph && n * plan.widths.rows[i] <= turingRowLimit(s.d);
-#endif
-            s.prepareDraft(n, i, graph);
-        }
+        plan.warmMs[0] = s.prepare(n, n, captureRows(n));
+        for (int i = 1; i < plan.widths.count; ++i)
+            s.prepareDraft(n, i, captureRows(n * plan.widths.rows[i]));
     }
     // Above eight slots the width limit is constant. For an unwarmed batch
     // use the next larger batch's cost prior until a live timing is available.
@@ -613,10 +608,11 @@ void Engine::warm() {
     if (s.d.gg.target == GGLayout::Native)
         warmRows(33);
 #ifdef FASTMUSE_SM75
-    if (s.d.nvTarget) {
-        // Four-tile paired columns, multiple row blocks, then tiled GEMM.
+    if (turingRowLimit(s.d) > TuringSmallRows) {
+        // Touch the additional projection tile shapes before sealing.
         warmRows(25);
         warmRows(33);
+        warmRows(41);
         warmRows(turingRowLimit(s.d) + 1);
     }
     constexpr int prefillRows = Q8MmaMinRows;

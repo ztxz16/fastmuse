@@ -255,11 +255,19 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
                                                 d.vision.features, d.vision.limit);
     };
 #ifdef FASTMUSE_SM75
-    if (d.sent && d.nvTarget && m <= turingRowLimit(d)) {
+    if (d.sent && (d.nvTarget || blockFp8(d)) && m <= turingRowLimit(d)) {
         auto &peer = *d.peer;
-        nvEmbedding(d, d, t.row, t.hidden, m);
-        embedNorm2<<<m, 1024, 0, stream>>>(t.hidden, peer.t.hidden, t.x, peerNormBuffer(d), model.layer[0].pre,
-                                           t.row, peer.t.row, m);
+        if (d.nvTarget) {
+            nvEmbedding(d, d, t.row, t.hidden, m);
+            embedNorm2<<<m, 1024, 0, stream>>>(t.hidden, peer.t.hidden, t.x, peerNormBuffer(d),
+                                               model.layer[0].pre, t.row, peer.t.row, m);
+        } else {
+            embedding(d, t.hidden);
+            rms<true><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr, nullptr, 0,
+                                              peerNormBuffer(d));
+            copyRowsToPeer(d, m);
+            copyPeerBytes(d, t.hidden, peer.t.hidden, m * H / 8);
+        }
         forkPeer(d);
         GPU(cudaSetDevice(d.device));
     } else if (d.sent && m > turingRowLimit(d)) {
@@ -301,7 +309,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
 #ifdef FASTMUSE_SM75
         if (d.sent && next) {
-            if (m > turingRowLimit(d) || d.nvTarget)
+            if (m > turingRowLimit(d) || d.nvTarget || blockFp8(d))
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
             else if (packSmallQ8(d.gg.target, m)) {
                 if (capture)

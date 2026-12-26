@@ -959,7 +959,7 @@ void propose(Device &d, int batch, int width) {
                 if (d.sent) {
                     auto &peer = *d.peer;
                     auto runDraftAttn = [&](Device &rank, B *qkvBuf, B *cacheBuf, B *outLocal, B *outMirror) {
-                        if ((d.gg.target == GGLayout::Q8Tiles || d.nvTarget) && width <= 8) {
+                        if (!d.w8a8 && width <= 8) {
                             const int slots = partialSlotsTuring(rank);
                             auto runMma = [&](auto count) {
                                 constexpr int splits = decltype(count)::value;
@@ -1075,13 +1075,15 @@ void warmDense(Device &d, int m, int outputs) {
     auto &t = d.t;
     auto &w = d.draft;
 #ifdef FASTMUSE_SM75
-    if (d.nvTarget && m >= 128) {
+    // Exercise the first aligned prefill tile above the small-row path.
+    constexpr int warmRows = (NvRows / 128 + 1) * 128;
+    if (d.nvTarget && m >= warmRows) {
         auto &l = d.model.layer[0];
         auto warmNv = [&](Device &r, const B *inBuf, const void *gu, const void *dn) {
-            nvProject(r, inBuf, gu, r.t.mid, 128, d.sent ? F : 2 * F, H, F, nullptr, true, true);
-            nvProject(r, r.t.mid, dn, r.t.proj, 128, d.sent ? H / 2 : H, F, H, nullptr, false, true);
-            nvProject(r, inBuf, gu, r.t.mid, 128, d.sent ? F : 2 * F, H, F, nullptr, true, false);
-            nvProject(r, r.t.mid, dn, r.t.proj, 128, d.sent ? H / 2 : H, F, H, nullptr, false, false);
+            for (bool halfInput : {true, false}) {
+                nvProject(r, inBuf, gu, r.t.mid, warmRows, d.sent ? F : 2 * F, H, F, nullptr, true, halfInput);
+                nvProject(r, r.t.mid, dn, r.t.proj, warmRows, d.sent ? H / 2 : H, F, H, nullptr, false, halfInput);
+            }
         };
         if (d.sent) {
             auto &peer = *d.peer;

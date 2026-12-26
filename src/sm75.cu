@@ -857,21 +857,18 @@ constexpr int PackRows = 1024;
 void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, bool direct, bool secondary) {
     auto &p = *d.plans;
     const int m = layout.rows;
-    // The selector and convolution operate on verification rows only.
+    // A separate GEMM plan is only needed for a non-tiled draft selector.
     const int verifyRows = bucket(layout.outputs);
     const int firstGemm = bucket(turingRowLimit(d) + 1);
-    auto planDraft = [&](bool convolution) {
+    auto planSelector = [&]() {
         if (verifyRows < firstGemm)
             return;
-        p.output = arena.take<float>(size_t(verifyRows) * (convolution ? Dynamic : Rank));
+        p.output = arena.take<float>(size_t(verifyRows) * Rank);
         if (!arena.ptr)
             return;
         GPU(cublasSetWorkspace(p.blas, d.t.blasSpace, BlasBytes));
-        for (int rows = firstGemm; rows <= verifyRows; rows *= 2) {
+        for (int rows = firstGemm; rows <= verifyRows; rows *= 2)
             p.prepare(d, rows, Rank, H);
-            if (convolution)
-                p.prepare(d, rows, Dynamic, H);
-        }
     };
     // One slot covers 16 heads with D outputs and two statistics on
     // the smaller rank. Match the existing partial buffer in engine.cpp.
@@ -879,7 +876,7 @@ void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, b
     p.partialFloats = size_t(p.maxPartialRows) * (secondary ? 16 : 32) * (D + 2);
     if (direct) {
         // Direct GEMMs read packed weights. A single stripe suffices for the
-        // initial permutation. Only the primary draft selector uses cuBLAS.
+        // initial permutation. Only non-tiled selectors can require cuBLAS.
         constexpr size_t stripe = size_t(PackRows) * H * DraftLayers;
         static_assert(stripe >= size_t(Rank) * H && H * DraftLayers >= F);
         // Packing and the draft selector never overlap the target projections.
@@ -898,26 +895,20 @@ void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, b
         // Reserve staging for the largest small-row draft FC.
         size_t input = size_t(m) * H;
         if (secondary)
-            input = std::max((size_t(m) * 2 + 4) * H, size_t(std::min(m, turingRowLimit(d))) * H * DraftLayers);
+            input = std::max((size_t(m) * 2 + 4) * H, size_t(std::min(m, directTileRows(d))) * H * DraftLayers);
         p.input = arena.take<__half>(input);
         p.shared = reinterpret_cast<__half *>(d.t.mid);
         if (d.w8a8) {
             d.t.quant = reinterpret_cast<uint8_t *>(p.weight);
             d.t.scales = arena.take<float>(m);
         }
-        if (!secondary && d.draft.selector && d.gg.draft == GGLayout::None)
-            planDraft(false);
+        if (!secondary && d.draft.selector && d.gg.draft == GGLayout::None && !tiledGraphs(d))
+            planSelector();
         return;
     }
     if (!peer && d.nvTarget && (!d.draft.fc || d.nvDraft)) {
-        // Only the unquantized selector and convolution need conversion workspace.
-        if (d.draft.fc) {
-            const int rows = verifyRows < firstGemm ? PackRows : std::max(PackRows, Dynamic);
-            p.weight = arena.take<__half>(size_t(rows) * H);
-            if (verifyRows >= firstGemm)
-                p.input = arena.take<__half>(size_t(verifyRows) * H);
-            planDraft(true);
-        }
+        if (d.draft.fc)
+            p.weight = arena.take<__half>(size_t(PackRows) * H);
         return;
     }
     const int tp = peer ? 2 : 1;
@@ -1046,7 +1037,7 @@ struct NormStage {
     uint4 *dst{};
 };
 
-template <int Width, int Warps> __device__ __forceinline__ void stageNvNorm(NormStage stage, int baseCol) {
+template <int Width, int Warps> __device__ __forceinline__ void stageNorm(NormStage stage, int baseCol) {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (stage.dst && blockIdx.z == 0 && blockIdx.y == 0 && warp == Warps - 1 && lane < Width) {
         int i = baseCol + lane;
@@ -1055,12 +1046,12 @@ template <int Width, int Warps> __device__ __forceinline__ void stageNvNorm(Norm
     }
 }
 
-// Keep the eight K partitions in their original FP32 reduction order.
+// Keep the K partitions in their original FP32 reduction order.
 // Gate/Up emits 16 fused outputs, a plain projection emits 32 columns.
 template <bool Product, bool HalfOut, int Warps, int Tiles>
-__device__ __forceinline__ void finishNvPair(const float4 (&sumG)[Tiles], const float4 (&sumU)[Tiles],
-                                             float factor, B *y, B *mirror, int m, int stride, int t,
-                                             int baseCol, NormStage stage = {}) {
+__device__ __forceinline__ void finishPair(const float4 (&sumG)[Tiles], const float4 (&sumU)[Tiles],
+                                           float factor, B *y, B *mirror, int m, int stride, int t, int baseCol,
+                                           NormStage stage = {}) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = lane >> 2, col = lane & 3;
     constexpr int Width = Product ? 16 : 32;
@@ -1075,7 +1066,7 @@ __device__ __forceinline__ void finishNvPair(const float4 (&sumG)[Tiles], const 
         __syncthreads();
         if constexpr (!Product) {
             if (first)
-                stageNvNorm<Width, Warps>(stage, baseCol);
+                stageNorm<Width, Warps>(stage, baseCol);
         }
         float4 out{};
         if (warp < Tiles) {
@@ -1131,20 +1122,22 @@ __device__ __forceinline__ void finishNvPair(const float4 (&sumG)[Tiles], const 
     }
 }
 
-// For 17-32 rows two adjacent Gate/Up tiles reuse the same activation
-// fragments. Keep one K group live to fit two blocks per SM.
+// Adjacent Gate/Up tiles reuse activation fragments, with one K group live.
 template <int Tiles, bool HalfIn>
-__global__ __launch_bounds__(256, 2) void smallNvGate32(const B *__restrict__ x, const NvTile *__restrict__ w,
-                                                       float factor, B *__restrict__ y, int m, int n,
-                                                       int stride, B *__restrict__ mirror) {
-    static_assert(Tiles == 3 || Tiles == 4);
+__global__ __launch_bounds__(256, Tiles <= 4 ? 2 : 1) void smallNvGate32(const B *__restrict__ x,
+                                                                         const NvTile *__restrict__ w,
+                                                                         float factor, B *__restrict__ y, int m,
+                                                                         int n, int stride,
+                                                                         B *__restrict__ mirror) {
+    static_assert(Tiles >= 3 && Tiles <= 6);
     constexpr int Warps = 8, Groups = H / 32;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = lane >> 2, col = lane & 3;
+    const int t = blockIdx.y * (8 * Tiles);
     int offset[Tiles];
 #pragma unroll
     for (int i = 0; i < Tiles; ++i)
-        offset[i] = min(8 * i + row, m - 1) * H + 8 * col;
+        offset[i] = min(t + 8 * i + row, m - 1) * H + 8 * col;
 
     // The packed matrix holds all gate columns followed by all up columns.
     // Accumulate in the order gate0, up0, gate1, up1.
@@ -1176,9 +1169,9 @@ __global__ __launch_bounds__(256, 2) void smallNvGate32(const B *__restrict__ x,
     }
 
     const int baseCol = blockIdx.x * 32;
-    finishNvPair<true, HalfIn, Warps>(sum[0], sum[1], factor, y, mirror, m, stride, 0, baseCol);
+    finishPair<true, HalfIn, Warps>(sum[0], sum[1], factor, y, mirror, m, stride, t, baseCol);
     __syncthreads(); // The second tile reuses the reduction buffer.
-    finishNvPair<true, HalfIn, Warps>(sum[2], sum[3], factor, y, mirror, m, stride, 0, baseCol + 16);
+    finishPair<true, HalfIn, Warps>(sum[2], sum[3], factor, y, mirror, m, stride, t, baseCol + 16);
 }
 
 // Interleave 16 channels across the MMA output. Short K at 9-16 rows benefits
@@ -1272,7 +1265,7 @@ __global__ __launch_bounds__(Warps * 32) void smallNv(const B *__restrict__ x, c
             step(cqG, csG, cqU, csU, curX);
         }
 
-        finishNvPair<Product, HalfOut, Warps>(sumG, sumU, factor, y, mirror, m, stride, t, baseCol, stage);
+        finishPair<Product, HalfOut, Warps>(sumG, sumU, factor, y, mirror, m, stride, t, baseCol, stage);
         return;
     }
 
@@ -1418,7 +1411,7 @@ __global__ __launch_bounds__(Warps * 32) void smallNv(const B *__restrict__ x, c
     };
 
     if constexpr (!Product)
-        stageNvNorm<Width, Warps>(stage, baseCol);
+        stageNorm<Width, Warps>(stage, baseCol);
     if constexpr (SplitK == 1) {
         float4 out{};
         if (warp < Tiles) {
@@ -1483,6 +1476,120 @@ __global__ __launch_bounds__(Warps * 32) void smallNv(const B *__restrict__ x, c
             emitWarp(out, warp);
         }
     }
+}
+
+// One CTA reuses the FP16 activation fragments across two output tiles.
+// E4M3 is decoded without rounding the FP32 block scales to half precision.
+template <int Tiles, bool Product, int Warps = 4>
+__global__ __launch_bounds__(Warps * 32) void smallFp8Pair(const B *__restrict__ x,
+                                                           const uint8_t *__restrict__ w,
+                                                           const float *__restrict__ scales, B *y, B *mirror,
+                                                           int m, int stride, int k, NormStage stage) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = lane >> 2, col = lane & 3;
+    // Adjacent CTAs share a weight tile in L2 on wide projections.
+    const int t = (Product ? blockIdx.x : blockIdx.y) * (Tiles * 8);
+    const int base = Product ? blockIdx.y * 16 : blockIdx.x * 32;
+    constexpr int delta = Product ? F / 2 : 16;
+    float4 sums[2][Tiles] = {};
+    int src[Tiles];
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i)
+        src[i] = min(t + 8 * i + row, m - 1) * k + col * 16;
+#pragma unroll 1
+    for (int g = warp; g < k / 128; g += Warps) {
+        float4 partial[2][Tiles] = {};
+#pragma unroll
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            const int off = g * 128 + chunk * 64;
+            uint4 data[Tiles][2];
+#pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                auto *p = reinterpret_cast<const uint4 *>(x + src[i] + off);
+                data[i][0] = p[0];
+                data[i][1] = p[1];
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                auto *p = w + offset<128>(base + j * delta + row, k, off + col * 16);
+                uint4 a = loadStreaming(p);
+                uint4 b = loadStreaming(p + 8 * 128);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    unsigned u = reinterpret_cast<unsigned *>(&a)[h / 2];
+                    unsigned v = reinterpret_cast<unsigned *>(&b)[h / 2];
+                    unsigned z = h % 2 ? 0x3424u : 0x1404u;
+                    unsigned aa = __byte_perm(u, 0, z);
+                    unsigned bb = __byte_perm(v, 0, z);
+                    aa = fp8Lop3Ea(aa, 0x80008000u, (aa >> 1) & 0x3f803f80u);
+                    bb = fp8Lop3Ea(bb, 0x80008000u, (bb >> 1) & 0x3f803f80u);
+#pragma unroll
+                    for (int i = 0; i < Tiles; ++i)
+                        mma(partial[j][i], aa, bb, reinterpret_cast<unsigned *>(data[i])[h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float s = scales[(base + j * delta) / 128 * (k / 128) + g] * 256.f;
+#pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                sums[j][i].x += partial[j][i].x * s;
+                sums[j][i].y += partial[j][i].y * s;
+                sums[j][i].z += partial[j][i].z * s;
+                sums[j][i].w += partial[j][i].w * s;
+            }
+        }
+    }
+    if constexpr (Tiles <= Warps) {
+        finishPair<Product, true, Warps>(sums[0], sums[1], 1.f, y, mirror, m, stride, t, base, stage);
+    } else {
+        using Head = float4[Warps];
+        using Tail = float4[Tiles - Warps];
+        finishPair<Product, true, Warps>(*reinterpret_cast<Head *>(sums[0]), *reinterpret_cast<Head *>(sums[1]),
+                                         1.f, y, mirror, m, stride, t, base, stage);
+        __syncthreads();
+        finishPair<Product, true, Warps>(*reinterpret_cast<Tail *>(sums[0] + Warps),
+                                         *reinterpret_cast<Tail *>(sums[1] + Warps), 1.f, y, mirror, m, stride,
+                                         t + Warps * 8, base);
+    }
+}
+
+// Keep the packed BF16 vocabulary and draft weights. Reuse each converted
+// activation across two adjacent fragments or a matched gate and up pair.
+template <int Tiles, bool Product, int Warps = 4>
+__global__ __launch_bounds__(Warps * 32) void smallBfPair(const B *__restrict__ x, const B *__restrict__ w,
+                                                          B *y, B *mirror, int m, int stride, int k) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = lane >> 2, col = lane & 3;
+    const int t = blockIdx.x * (Tiles * 8), base = blockIdx.y * (Product ? 16 : 32);
+    constexpr int delta = Product ? F / 2 : 16;
+    float4 sums[2][Tiles] = {};
+    int src[Tiles];
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i)
+        src[i] = min(t + 8 * i + row, m - 1) * k + col * 2;
+#pragma unroll 1
+    for (int g = warp; g < k / 128; g += Warps) {
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            const int off = g * 128 + h * 8;
+            unsigned v[Tiles];
+#pragma unroll
+            for (int i = 0; i < Tiles; ++i)
+                v[i] = halves(*reinterpret_cast<const unsigned *>(x + src[i] + off));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                auto *p = w + offset<8>(base + j * delta + row, k, off + col * 2);
+                auto a = halves(*reinterpret_cast<const unsigned *>(p));
+                auto b = halves(*reinterpret_cast<const unsigned *>(p + 64));
+#pragma unroll
+                for (int i = 0; i < Tiles; ++i)
+                    mma(sums[j][i], a, b, v[i]);
+            }
+        }
+    }
+    finishPair<Product, false, Warps>(sums[0], sums[1], 1.f, y, mirror, m, stride, t, base);
 }
 
 template <bool FP8, int Tiles, bool Product = false, int Warps = 4>
@@ -1799,14 +1906,33 @@ void launchSmall(Device &d, const B *x, const void *w, const float *scales, B *y
     }
     B *yOut = y + outOffset;
     B *mOut = mirror ? mirror + outOffset : nullptr;
+    if constexpr (!FP8 && !Q8) {
+        if (m > 16 && n % 32 == 0 && k >= H && blockFp8(d)) {
+            auto run = [&](auto count) {
+                constexpr int Tiles = decltype(count)::value;
+                dim3 grid((m + 8 * Tiles - 1) / (8 * Tiles), n / 32);
+                smallBfPair<Tiles, Product>
+                    <<<grid, 128, 0, d.stream>>>(x, static_cast<const B *>(w), yOut, mOut, m, stride, k);
+            };
+            if ((m + 23) / 24 * 3 < (m + 31) / 32 * 4)
+                run(std::integral_constant<int, 3>{});
+            else
+                run(std::integral_constant<int, 4>{});
+            return;
+        }
+    }
     if (m <= 8) {
         if (!FP8 && !Product && d.gg.target == GGLayout::Q8Tiles && n <= 1024 && k >= 1024)
             small<FP8, 1, Product, 8>
                 <<<n / 16, 256, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
         else
-            small<FP8, 1, Product, 4>
-                <<<n / 16, 128, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
-    } else
+            small<FP8, 1, Product, 4><<<n / 16, 128, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
+    } else if (m > 24)
+        small<FP8, 4, Product, 4>
+            <<<dim3(n / 16, (m + 31) / 32), 128, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
+    else if (m > 16)
+        small<FP8, 3, Product, 4><<<n / 16, 128, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
+    else
         small<FP8, 2, Product, 4>
             <<<dim3(n / 16, (m + 15) / 16), 128, 0, d.stream>>>(x, w, scales, yOut, m, stride, k, mOut);
 }
@@ -1849,7 +1975,7 @@ template <bool FP8> void gemm(Device &d, const void *w, const float *scales, int
 template <bool FP8>
 void linear(Device &d, B *x, const void *w, const float *scales, B *y, int m, int n, int k) {
     auto &p = *d.plans;
-    if (m <= turingRowLimit(d) || (!FP8 && (n == Vocab || n == 2 * F))) {
+    if (m <= turingRowLimit(d) || (!FP8 && (n == Vocab || n == 2 * F || tiledGraphs(d)))) {
         launchSmall<FP8, false>(d, x, w, scales, y, m, n, k, n);
         return;
     }
@@ -1858,21 +1984,79 @@ void linear(Device &d, B *x, const void *w, const float *scales, B *y, int m, in
     toBf<<<(m * n + 255) / 256, 256, 0, d.stream>>>(p.output, y, m * n);
 }
 } // namespace
+// Use one group for 1-48 rows. Beyond that, balance the 24/32-row tiles
+// to avoid paying for a full extra group just past a multiple of 32.
+template <class Launch> void dispatchRows(int m, Launch launch) {
+    if (m <= 8)
+        launch(std::integral_constant<int, 1>{});
+    else if (m <= 16)
+        launch(std::integral_constant<int, 2>{});
+    else if (m > 32 && m <= 40)
+        launch(std::integral_constant<int, 5>{});
+    else if (m > 40 && m <= 48)
+        launch(std::integral_constant<int, 6>{});
+    else if ((m + 23) / 24 * 3 < (m + 31) / 32 * 4)
+        launch(std::integral_constant<int, 3>{});
+    else
+        launch(std::integral_constant<int, 4>{});
+}
+
+template <int K, bool Product, bool Dual>
+void launchFp8Project(Device &r, const B *x, const uint8_t *w, const float *scale, B *y, B *mirror, int m,
+                      int n, int stride, NormStage stage) {
+    // Both ranks consume FP16 fragments after BF16 rounding. Keep the
+    // final partial tile on the small kernel when that avoids padding.
+    const int tail = m <= Fp8Rows ? m : (m % 128 <= 32 ? m % 128 : 0);
+    const int full = m - tail;
+    if (full) {
+        auto run = [&](auto tag) {
+            constexpr bool pad = decltype(tag)::value;
+            const int blocks = ((full + 127) / 128) * (n / 128);
+            auto *a = reinterpret_cast<const __half *>(x);
+            if constexpr (Product)
+                fp8GateUp128<4, pad><<<blocks, 256, 32768, r.stream>>>(
+                    a, w, scale, reinterpret_cast<__half *>(y), reinterpret_cast<__half *>(mirror), full, 0);
+            else
+                fp8GemmBf16_128<K == F ? 2 : 4, K, Dual, pad>
+                    <<<blocks, 256, 32768, r.stream>>>(a, w, scale, y, mirror, full, n, stride, 0);
+        };
+        if (full % 128)
+            run(std::true_type{});
+        else
+            run(std::false_type{});
+    }
+    if (tail) {
+        dispatchRows(tail, [&](auto count) {
+            constexpr int Tiles = decltype(count)::value;
+            const int groups = (tail + 8 * Tiles - 1) / (8 * Tiles);
+            dim3 grid(Product ? groups : n / 32, Product ? n / 32 : groups);
+            smallFp8Pair<Tiles, Product><<<grid, 128, 0, r.stream>>>(x + full * K, w, scale, y + full * stride,
+                                                                     mirror ? mirror + full * stride : nullptr,
+                                                                     tail, stride, K, stage);
+        });
+    }
+}
+
 static void launchNvProject(Device &d, const B *x, const void *weights, B *out, int m, int n, int k, int stride,
                             B *mirror, bool product, bool halfInput, NormStage stage) {
     float factor = d.nvScales.at(weights);
-    if (m <= turingRowLimit(d) || n % 128 || n >= Vocab / 2) {
+    const int tail = m <= NvRows || n % 128 || n >= Vocab / 2 ? m : (m % 128 <= 64 ? m % 128 : 0);
+    if (tail) {
+        const int full = m - tail;
+        const auto *input = x + full * k;
+        auto *dst = out + full * stride;
+        auto *other = mirror ? mirror + full * stride : nullptr;
         auto *tiles = static_cast<const NvTile *>(weights);
         auto run = [&](auto count, auto halfIn) {
             constexpr int Tiles = decltype(count)::value;
             constexpr bool HalfIn = decltype(halfIn)::value;
             constexpr int Rows = 8 * Tiles;
-            dim3 grid(n / 16, (m + Rows - 1) / Rows);
+            dim3 grid(n / 16, (tail + Rows - 1) / Rows);
             if (product) {
                 if constexpr (Tiles >= 3) {
-                    if (m <= 32 && k == H && n % 64 == 0) {
-                        smallNvGate32<Tiles, HalfIn><<<n / 64, 256, 0, d.stream>>>(
-                            x, tiles, factor, out, m, n, stride, mirror);
+                    if (k == H && n % 64 == 0) {
+                        smallNvGate32<Tiles, HalfIn><<<dim3(n / 64, grid.y), 256, 0, d.stream>>>(
+                            input, tiles, factor, dst, tail, n, stride, other);
                         return;
                     }
                 }
@@ -1880,14 +2064,14 @@ static void launchNvProject(Device &d, const B *x, const void *weights, B *out, 
                 if constexpr (Tiles >= 2)
                     grid.x = n / 32;
                 smallNv<true, 8, Tiles, HalfIn>
-                    <<<grid, 256, 0, d.stream>>>(x, tiles, factor, out, m, n, k, stride, mirror);
+                    <<<grid, 256, 0, d.stream>>>(input, tiles, factor, dst, tail, n, k, stride, other);
                 return;
             }
             if constexpr (Tiles >= 3) {
-                if (m <= 32 && n % 32 == 0) {
+                if (n % 32 == 0) {
                     grid.x = n / 32;
                     smallNv<false, 8, Tiles, HalfIn, 1, false, true><<<grid, 256, 0, d.stream>>>(
-                        x, tiles, factor, out, m, n, k, stride, mirror, nullptr, nullptr, stage);
+                        input, tiles, factor, dst, tail, n, k, stride, other, nullptr, nullptr, stage);
                     return;
                 }
             }
@@ -1899,19 +2083,19 @@ static void launchNvProject(Device &d, const B *x, const void *weights, B *out, 
                     auto *done = reinterpret_cast<int *>(d.t.partial + d.plans->partialFloats);
                     grid.z = 2;
                     smallNv<false, 4, 1, HalfIn, 2><<<grid, 128, 0, d.stream>>>(
-                        x, tiles, factor, out, m, n, k, stride, mirror, scratch, done, stage);
+                        input, tiles, factor, dst, tail, n, k, stride, other, scratch, done, stage);
                     return;
                 }
             }
             if constexpr (Tiles == 2) {
                 if (k < F) {
                     smallNv<false, 8, Tiles, HalfIn, 1, true><<<grid, 256, 0, d.stream>>>(
-                        x, tiles, factor, out, m, n, k, stride, mirror, nullptr, nullptr, stage);
+                        input, tiles, factor, dst, tail, n, k, stride, other, nullptr, nullptr, stage);
                     return;
                 }
             }
-            smallNv<false, 8, Tiles, HalfIn><<<grid, 256, 0, d.stream>>>(x, tiles, factor, out, m, n, k, stride,
-                                                                         mirror, nullptr, nullptr, stage);
+            smallNv<false, 8, Tiles, HalfIn><<<grid, 256, 0, d.stream>>>(
+                input, tiles, factor, dst, tail, n, k, stride, other, nullptr, nullptr, stage);
         };
         auto rows = [&](auto count) {
             if (halfInput)
@@ -1919,15 +2103,10 @@ static void launchNvProject(Device &d, const B *x, const void *weights, B *out, 
             else
                 run(count, std::false_type{});
         };
-        if (m <= 8)
-            rows(std::integral_constant<int, 1>{});
-        else if (m <= 16)
-            rows(std::integral_constant<int, 2>{});
-        else if (m <= 24)
-            rows(std::integral_constant<int, 3>{});
-        else
-            rows(std::integral_constant<int, 4>{});
-        return;
+        dispatchRows(tail, rows);
+        if (!full)
+            return;
+        m = full;
     }
     int blocks = ((m + 127) / 128) * (n / 128);
     auto *a = reinterpret_cast<const __half *>(x);
@@ -2064,32 +2243,13 @@ void exchangeBarrier(Device &d) {
     GPU(cudaSetDevice(d.device));
     GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
 }
-__global__ void shareProduct(const B *src, B *local, B *remote, int start, int limit) {
-    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < limit; i += gridDim.x * blockDim.x * 8) {
-        int idx = i + i / (F / 2) * (F / 2);
-        uint4 out;
-        auto *values = src + idx;
-        uint4 g = *reinterpret_cast<const uint4 *>(values);
-        uint4 u = *reinterpret_cast<const uint4 *>(values + F / 2);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float gate = float(reinterpret_cast<B *>(&g)[j]);
-            float up = float(reinterpret_cast<B *>(&u)[j]);
-            reinterpret_cast<B *>(&out)[j] = B((gate / (1.f + expf(-gate))) * up);
-        }
-        int pos = (idx + start) / 8;
-        reinterpret_cast<uint4 *>(local)[pos] = out;
-        reinterpret_cast<uint4 *>(remote)[pos] = out;
-    }
-}
-
 // During paired prefill each device replays the same residual path. O
 // and Down exchange only their half of the result. The full normalized
 // input is then immediately available locally for QKV or GateUp.
 B *peerResidual(Device &peer, int m) {
     return reinterpret_cast<B *>(peer.plans->input) + size_t(bucket(m)) * H;
 }
-void startPair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool product, bool first = false) {
+void startQ8Pair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool product, bool first = false) {
     auto &peer = *d.peer;
     const int k = w.k, n = w.n / 2;
     GPU(cudaEventRecord(d.sent, d.stream));
@@ -2097,37 +2257,28 @@ void startPair(Device &d, B *x, Matrix w, B *local, B *other, int m, bool produc
     GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
     if (first)
         copyRows<<<(m * k + 1023) / 1024, 128, 0, peer.stream>>>(x, peer.t.hidden, m * k / 8);
-    auto run = [&](Device &rank, Device &mirror, B *input, uint8_t *weight, float *scales, B *out, int offset) {
+    auto run = [&](Device &rank, Device &mirror, B *input, uint8_t *weight, B *out, int offset) {
         const bool packX = packSmallQ8(d.gg.target, m);
-        if (product && (d.gg.target == GGLayout::Q8Tiles || m <= 8)) {
-            if (d.gg.target == GGLayout::Q8Tiles)
-                launchSmall<false, true, true>(rank, input, weight, nullptr, rank.t.mid, m, n, k, F, mirror.t.mid,
-                                               packX, offset, packX);
-            else
-                small<true, 1, true><<<n / 16, 128, 0, rank.stream>>>(input, weight, scales, rank.t.mid + offset, m,
-                                                                      F, k, mirror.t.mid + offset);
-        } else if (d.gg.target == GGLayout::Q8Tiles)
-            launchSmall<false, true>(rank, input, weight, nullptr, out, m, n, k, n, nullptr, packX);
+        if (product)
+            launchSmall<false, true, true>(rank, input, weight, nullptr, rank.t.mid, m, n, k, F, mirror.t.mid,
+                                           packX, offset, packX);
         else
-            launchSmall<true, false>(rank, input, weight, scales, out, m, n, k, n);
+            launchSmall<false, true>(rank, input, weight, nullptr, out, m, n, k, n, nullptr, packX);
     };
-    run(peer, d, peer.t.hidden, w.other, w.otherScales, other, F / 2);
+    run(peer, d, peer.t.hidden, w.other, other, F / 2);
     GPU(cudaSetDevice(d.device));
-    run(d, peer, x, w.w, w.s, local, 0);
+    run(d, peer, x, w.w, local, 0);
 }
-void endPair(Device &d, Matrix w, B *x, B *other, B *y, int m, bool packedX = false) {
+void endQ8Pair(Device &d, Matrix w, B *x, B *other, B *y, int m, bool packedX = false) {
     auto &peer = *d.peer;
     GPU(cudaSetDevice(peer.device));
-    auto run = [&](Device &rank, B *input, uint8_t *weight, float *scales, B *out) {
-        if (d.gg.target == GGLayout::Q8Tiles)
-            launchSmall<false, true>(rank, input, weight, nullptr, out, m, w.n / 2, w.k, w.n, nullptr, packedX);
-        else
-            launchSmall<true, false>(rank, input, weight, scales, out, m, w.n / 2, w.k, w.n);
+    auto run = [&](Device &rank, B *input, uint8_t *weight, B *out) {
+        launchSmall<false, true>(rank, input, weight, nullptr, out, m, w.n / 2, w.k, w.n, nullptr, packedX);
     };
-    run(peer, other, w.other, w.otherScales, y + w.n / 2);
+    run(peer, other, w.other, y + w.n / 2);
     GPU(cudaEventRecord(d.received, peer.stream));
     GPU(cudaSetDevice(d.device));
-    run(d, x, w.w, w.s, y);
+    run(d, x, w.w, y);
     GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
 }
 } // namespace
@@ -2139,7 +2290,7 @@ int partialSlotsTuring(const Device &d) {
 void parallelNorm(Device &d, int m, const float *post, const float *next, B *capture, B *peerCapture,
                   bool prefill) {
     auto &peer = *d.peer;
-    if (d.nvTarget && m <= turingRowLimit(d)) {
+    if ((d.nvTarget || blockFp8(d)) && m <= turingRowLimit(d)) {
         auto *staged = reinterpret_cast<const float *>(peer.plans->input + size_t(m) * H);
         GPU(cudaSetDevice(peer.device));
         if (peerCapture)
@@ -2279,7 +2430,7 @@ void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m, bool quantize) {
 }
 
 namespace {
-// In paired prefill and NVFP4 decode both ranks own a normalized input and residual.
+// In paired prefill and FP8/NVFP4 decode both ranks own a normalized input and residual.
 // Other decode paths broadcast normalized BF16 and only rank 0 needs the final output.
 template <int K, bool Product, bool Dual, int GroupM = 4>
 void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y, B *peerY, int m,
@@ -2287,7 +2438,7 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
     auto &peer = *d.peer;
     int n = w.n / 2;
     int stride = Product ? F : (Dual ? 2 * n : n);
-    const bool nvParNorm = d.nvTarget && m <= turingRowLimit(d);
+    const bool parallel = !d.w8a8 && m <= turingRowLimit(d);
     auto run = [&](Device &r, bool right) {
         const auto *x = right ? peerInput : input;
         const auto *weight = right ? w.other : w.w;
@@ -2295,10 +2446,10 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
         int shift = (right && Dual) ? stride / 2 : 0;
         auto *dst = (right ? peerY : y) + shift;
         auto *other = Dual ? (right ? y : peerY) + shift : nullptr;
-        if (d.nvTarget) {
+        if (!d.w8a8) {
             NormStage stage{};
             if constexpr (Dual && !Product) {
-                if (nvParNorm) {
+                if (parallel) {
                     if (!auxNext) {
                         dst = y + shift;
                         other = nullptr;
@@ -2309,7 +2460,10 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
                     }
                 }
             }
-            launchNvProject(r, x, weight, dst, m, n, K, stride, other, Product, true, stage);
+            if (d.nvTarget)
+                launchNvProject(r, x, weight, dst, m, n, K, stride, other, Product, true, stage);
+            else
+                launchFp8Project<K, Product, Dual>(r, x, weight, scale, dst, other, m, n, stride, stage);
             return;
         }
         if (m <= turingRowLimit(d)) {
@@ -2329,9 +2483,8 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
                 r.t.quant, weight, r.t.scales, scale, dst, other, m, n, stride);
         }
     };
-    // QKV and GateUp depend on rank 0's broadcast in non-NVFP4 decode. For NVFP4
-    // decode and O/Down, the preceding parallel norm or exchange already ordered both.
-    if (m <= turingRowLimit(d) && K == H && !nvParNorm)
+    // Only W8A8 decode depends on rank 0's input broadcast.
+    if (m <= turingRowLimit(d) && K == H && d.w8a8)
         forkPeer(d);
     else
         GPU(cudaSetDevice(peer.device));
@@ -2339,7 +2492,7 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
     GPU(cudaSetDevice(d.device));
     run(d, false);
     if constexpr (Dual) {
-        if (!Product && m <= turingRowLimit(d) && !(nvParNorm && auxNext))
+        if (!Product && m <= turingRowLimit(d) && !(parallel && auxNext))
             joinPeer(d);
         else
             exchangeBarrier(d);
@@ -2349,11 +2502,11 @@ void pairedAttention(Device &d, int layer, int m, AttentionBatch batch) {
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
     bool smallRows = m <= turingRowLimit(d);
-    if (!layer && smallRows && !d.nvTarget) {
+    if (!layer && smallRows && d.w8a8) {
         copyRowsToPeer(d, m);
         copyRows<<<(m * H + 1023) / 1024, 128, 0, d.stream>>>(d.t.x, peer.t.hidden, m * H / 8);
     }
-    const B *peerIn = (smallRows && !d.nvTarget) ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input);
+    const B *peerIn = (smallRows && d.w8a8) ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input);
     pairedProject<H, false, false>(d, l.qkv, smallRows ? d.t.x : reinterpret_cast<B *>(d.plans->input), peerIn,
                                    d.t.packed, peer.t.packed, m);
     GPU(cudaSetDevice(peer.device));
@@ -2363,44 +2516,37 @@ void pairedAttention(Device &d, int layer, int m, AttentionBatch batch) {
     attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, batch);
     exchangeBarrier(d);
     pairedProject<Q, false, true>(d, l.o, d.t.mid, peer.t.mid, d.t.proj, peer.t.proj, m,
-                                  (smallRows && d.nvTarget) ? l.post : nullptr,
-                                  (smallRows && d.nvTarget) ? l.ff : nullptr);
+                                  (smallRows && !d.w8a8) ? l.post : nullptr,
+                                  (smallRows && !d.w8a8) ? l.ff : nullptr);
 }
 void pairedFfn(Device &d, Layer &l, int m, const float *nextPre) {
     auto &peer = *d.peer;
     bool smallRows = m <= turingRowLimit(d);
-    const B *peerIn = (smallRows && !d.nvTarget) ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input);
+    const B *peerIn = (smallRows && d.w8a8) ? peer.t.hidden : reinterpret_cast<B *>(peer.plans->input);
     pairedProject<H, true, true>(d, l.gateup, smallRows ? d.t.x : reinterpret_cast<B *>(d.plans->input), peerIn,
                                  d.t.mid, peer.t.mid, m);
     pairedProject<F, false, true, 2>(d, l.down, d.t.mid, peer.t.mid, d.t.proj, peer.t.proj, m,
-                                     (smallRows && d.nvTarget && nextPre) ? l.out : nullptr,
-                                     (smallRows && d.nvTarget) ? nextPre : nullptr);
+                                     (smallRows && !d.w8a8 && nextPre) ? l.out : nullptr,
+                                     (smallRows && !d.w8a8) ? nextPre : nullptr);
 }
 
 } // namespace
 
 void parallelAttention(Device &d, int layer, int m, bool prefill, AttentionBatch batch) {
-    if (d.w8a8 || d.nvTarget)
+    if (d.gg.target != GGLayout::Q8Tiles)
         return pairedAttention(d, layer, m, batch);
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
-    if (m > TuringSmallRows) {
+    if (m > turingRowLimit(d)) {
         const int tilesM = (m + 127) >> 7;
-        const bool tail = (m & 127) != 0;
         const bool q8Mma = useQ8Mma(d, m, prefill);
         auto runQkv = [&](Device &r, uint8_t *w, float *s) {
             int grid = tilesM * ((Packed / 2) >> 7);
             if (q8Mma)
-                q8Project<H, false, false, Q8Input::PackedBack>(r, nullptr, w, r.t.packed, nullptr, m, Packed / 2,
-                                                                Packed / 2, 0);
-            else if (d.gg.target == GGLayout::Q8Tiles)
-                fp8GemmBf16_128<4, H, false, true, true><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
-            else if (!tail)
-                fp8GemmBf16_128<4, H, false, false><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
+                q8Project<H, false, false, Q8Input::PackedBack>(r, nullptr, w, r.t.packed, nullptr, m,
+                                                                Packed / 2, Packed / 2, 0);
             else
-                fp8GemmBf16_128<4, H, false, true><<<grid, 256, 32768, r.stream>>>(
+                fp8GemmBf16_128<4, H, false, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.t.packed, nullptr, m, Packed / 2, Packed / 2, 0);
         };
         GPU(cudaSetDevice(peer.device));
@@ -2415,16 +2561,10 @@ void parallelAttention(Device &d, int layer, int m, bool prefill, AttentionBatch
         auto runO = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
             if (q8Mma)
-                q8Project<Q, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H,
-                                                                startCol);
-            else if (d.gg.target == GGLayout::Q8Tiles)
-                fp8GemmBf16_128<4, Q, true, true, true><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
-            else if (!tail)
-                fp8GemmBf16_128<4, Q, true, false><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+                q8Project<Q, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2,
+                                                                H, startCol);
             else
-                fp8GemmBf16_128<4, Q, true, true><<<grid, 256, 32768, r.stream>>>(
+                fp8GemmBf16_128<4, Q, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
         };
         GPU(cudaSetDevice(peer.device));
@@ -2436,7 +2576,7 @@ void parallelAttention(Device &d, int layer, int m, bool prefill, AttentionBatch
     }
     if (!layer)
         copyRowsToPeer(d, m);
-    startPair(d, d.t.x, l.qkv, d.t.packed, peer.t.packed, m, false, layer == 0);
+    startQ8Pair(d, d.t.x, l.qkv, d.t.packed, peer.t.packed, m, false, layer == 0);
     // The last attention reduction already owns the final gated
     // values. Write the same local shard into both O inputs.
     attendShard(d, l, m, localLayer(layer), d.t.mid, peer.t.mid, batch);
@@ -2445,30 +2585,23 @@ void parallelAttention(Device &d, int layer, int m, bool prefill, AttentionBatch
                 batch);
     GPU(cudaSetDevice(d.device));
     exchangeBarrier(d);
-    endPair(d, l.o, d.t.mid, peer.t.x, d.t.proj, m);
+    endQ8Pair(d, l.o, d.t.mid, peer.t.x, d.t.proj, m);
 }
 
 void parallelFfn(Device &d, Layer &l, int m, bool prefill, const float *nextPre) {
-    if (d.w8a8 || d.nvTarget)
+    if (d.gg.target != GGLayout::Q8Tiles)
         return pairedFfn(d, l, m, nextPre);
     auto &peer = *d.peer;
-    if (m > TuringSmallRows) {
+    if (m > turingRowLimit(d)) {
         const int tilesM = (m + 127) >> 7;
-        const bool tail = (m & 127) != 0;
         auto runGu = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((F / 2) / 64);
             if (useQ8Mma(d, m, prefill))
-                q8Project<H, true, true, Q8Input::PackedBack>(r, nullptr, w, r.plans->shared, other.plans->shared,
-                                                              m, F, F, startCol);
-            else if (d.gg.target == GGLayout::Q8Tiles)
+                q8Project<H, true, true, Q8Input::PackedBack>(r, nullptr, w, r.plans->shared,
+                                                              other.plans->shared, m, F, F, startCol);
+            else
                 fp8GateUp128<4, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->input, w, s, r.plans->shared, other.plans->shared, m, startCol);
-            else if (!tail)
-                fp8GateUp128<4, false><<<grid, 256, 32768, r.stream>>>(r.plans->input, w, s, r.plans->shared,
-                                                                       other.plans->shared, m, startCol);
-            else
-                fp8GateUp128<4, true><<<grid, 256, 32768, r.stream>>>(r.plans->input, w, s, r.plans->shared,
-                                                                      other.plans->shared, m, startCol);
         };
         GPU(cudaSetDevice(peer.device));
         runGu(peer, d, l.gateup.other, l.gateup.otherScales, F / 2);
@@ -2478,16 +2611,10 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill, const float *nextPre)
         auto runDown = [&](Device &r, Device &other, uint8_t *w, float *s, int startCol) {
             int grid = tilesM * ((H / 2) >> 7);
             if (useQ8Mma(d, m, prefill))
-                q8Project<F, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2, H,
-                                                                startCol);
-            else if (d.gg.target == GGLayout::Q8Tiles)
-                fp8GemmBf16_128<2, F, true, true, true><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
-            else if (!tail)
-                fp8GemmBf16_128<2, F, true, false><<<grid, 256, 32768, r.stream>>>(
-                    r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
+                q8Project<F, false, true, Q8Input::PackedFront>(r, nullptr, w, r.t.proj, other.t.proj, m, H / 2,
+                                                                H, startCol);
             else
-                fp8GemmBf16_128<2, F, true, true><<<grid, 256, 32768, r.stream>>>(
+                fp8GemmBf16_128<2, F, true, true, true><<<grid, 256, 32768, r.stream>>>(
                     r.plans->shared, w, s, r.t.proj, other.t.proj, m, H / 2, H, startCol);
         };
         GPU(cudaSetDevice(peer.device));
@@ -2497,21 +2624,10 @@ void parallelFfn(Device &d, Layer &l, int m, bool prefill, const float *nextPre)
         exchangeBarrier(d);
         return;
     }
-    startPair(d, d.t.x, l.gateup, d.t.gateup, peer.t.proj, m, true);
-
-    auto run = [&](Device &rank, B *local, int start) {
-        if (m <= 8 || d.gg.target == GGLayout::Q8Tiles)
-            return;
-        int blocks = (m * (F / 2) + 1023) / 1024;
-        shareProduct<<<blocks, 128, 0, rank.stream>>>(local, d.t.mid, peer.t.x, start, m * (F / 2));
-    };
-    run(d, d.t.gateup, 0);
-    GPU(cudaSetDevice(peer.device));
-    run(peer, peer.t.proj, F / 2);
-    GPU(cudaSetDevice(d.device));
+    startQ8Pair(d, d.t.x, l.gateup, nullptr, nullptr, m, true);
     exchangeBarrier(d);
     const bool packMid = packSmallQ8(d.gg.target, m);
-    endPair(d, l.down, d.t.mid, peer.t.x, d.t.proj, m, packMid);
+    endQ8Pair(d, l.down, d.t.mid, peer.t.x, d.t.proj, m, packMid);
 }
 
 // CUDA graph capture accepts kernels on a P2P stream, but not

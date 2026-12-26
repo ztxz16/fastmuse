@@ -15,7 +15,7 @@ float value(const uint8_t *src, size_t count, size_t i) {
 }
 constexpr float factor = .000731f;
 bool verify() {
-    constexpr int rows = 129, n = 256, stride = F, offset = F / 2;
+    constexpr int rows = 321, n = 256, stride = F, offset = F / 2;
     constexpr int count = n * H, blocks = count / (16 * 32);
     std::vector<uint8_t> raw(blocks * sizeof(NvTile));
     for (int i = 0; i < count / 2; ++i)
@@ -71,7 +71,8 @@ bool verify() {
             put(H - 1 - j, -.25f);
         }
         GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
-        for (int m : {1, 8, 16, 17, 24, 25, 31, 32, 33, 48, 63, 64, 65, 129}) {
+        for (int m : {1,  8,  16, 17, 24,  25,  31,  32,  33,  40,  41,  48, 49,
+                      63, 64, 65, 96, 129, 192, 193, 256, 257, 265, 289, 321}) {
             for (bool product : {false, true}) {
                 size_t bytes = m * stride * sizeof(B);
                 GPU(cudaMemset(y, 0, bytes));

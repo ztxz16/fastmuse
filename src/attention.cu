@@ -213,11 +213,12 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     // groups on the warp-reduced kernel, particularly in the sliding window.
     const int pairs = m * Heads;
     const bool longKv = !local && l.cap > 4 * Window;
-    const bool verify = batch.width >= 4 && batch.width % 4 == 0 && m <= 64 && a.blasSpace && q8GroupOffset < 0 &&
+    const bool verify = batch.width >= 4 && batch.width % 4 == 0 && a.blasSpace && q8GroupOffset < 0 &&
+                        (m <= 64 || ((d.nvTarget || (Heads == 1 && blockFp8(d))) && pairs <= 512)) &&
                         (pairs > 16 || (!local && pairs >= 12) || (longKv && pairs >= 8));
     if (verify) {
-        // The idle BLAS workspace covers at most 512 (row, KV head, partition) triples.
-        static_assert(512 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
+        // The idle BLAS workspace covers at most 1024 (row, KV head, partition) triples.
+        static_assert(1024 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
         if (Heads == 1 && !local && pairs == 8 && batch.width == 8 && l.cap >= 65536)
             splits = 64;
         else if (pairs <= 16)
@@ -225,7 +226,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         else if (pairs <= 32)
             splits = longKv ? 16 : 8;
         else
-            splits = pairs <= 64 ? 8 : 4;
+            splits = pairs <= 64 ? 8 : pairs <= 128 ? 4 : 2;
         scratch = static_cast<float *>(a.blasSpace);
     }
 #endif
@@ -233,7 +234,8 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     auto *ml = reinterpret_cast<float2 *>(scratch + heads * D);
 #ifdef FASTMUSE_SM75
     if constexpr (Heads == 1) {
-        if (m > turingRowLimit(d) && !verify) {
+        // Both shards use the same crossover. Only the first owns the TP events.
+        if (m > directTileRows(d) && !verify) {
             if (q8GroupOffset >= 0) {
                 const int blocks = (m + 3) / 4;
                 const float scale = 1.f / sqrtf(128.f);
@@ -302,7 +304,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             mergeAttention<2, Heads, HalfOut>
                 <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
     };
-    if (d.nvTarget || (Heads == 1 && m > turingRowLimit(d) && !d.w8a8))
+    if (d.nvTarget || (Heads == 1 && !d.w8a8 && (blockFp8(d) || m > TuringSmallRows)))
         runGrouped(std::true_type{});
     else
         runGrouped(std::false_type{});

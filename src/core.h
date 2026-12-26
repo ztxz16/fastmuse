@@ -234,11 +234,21 @@ __host__ __device__ inline float softcap(float score) {
 void project(Device &, Matrix, B *, B *, int, bool prefill = true);
 void createPlans(Device &);
 #ifdef FASTMUSE_SM75
-constexpr int TuringSmallRows = 16;
-// NVFP4 reuses each weight tile for up to 32 rows. Two such tiles are
-// still faster than the large prefill GEMM for eight-way verification.
+constexpr int TuringSmallRows = 16, Fp8Rows = 96, NvRows = 192;
+// The projection crossover is independent of the graph capture policy.
+inline bool blockFp8(const Device &d) {
+    return !d.nvTarget && !d.w8a8 && d.gg.target == GGLayout::None;
+}
+inline int directTileRows(const Device &d) {
+    return d.nvTarget ? NvRows : blockFp8(d) ? Fp8Rows : TuringSmallRows;
+}
 inline int turingRowLimit(const Device &d) {
-    return d.nvTarget ? 64 : TuringSmallRows;
+    return d.sent || d.nvTarget ? directTileRows(d) : TuringSmallRows;
+}
+// A direct TP call and a fully packed single-card NVFP4 call never
+// replay nested cuBLAS plans, even when a projection changes tile size.
+inline bool tiledGraphs(const Device &d) {
+    return (d.sent && (d.nvTarget || blockFp8(d))) || (!d.peer && d.nvTarget && (!d.draft.fc || d.nvDraft));
 }
 constexpr int Q8MmaMinRows = 192;
 inline bool packSmallQ8(GGLayout layout, int m) {
