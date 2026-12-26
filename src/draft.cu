@@ -636,7 +636,9 @@ __global__ void top(const B *scores, Result *tmp) {
         tmp[(row * Tiles + blockIdx.x) * Top + threadIdx.x] = {ids[0], vals[0]};
 }
 #endif
-template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result *tmp, Result *out) {
+// Keep each input's score domain. The sampler tiles already carry target
+// scores. DFlash2 adds its predecessor correction to raw assistant logits.
+template <int Count, int K> __global__ void mergeTop(const Result *tmp, Result *out) {
 #ifdef FASTMUSE_SM75
     constexpr int Items = (Count * K + 255) / 256;
     static_assert(Items >= 1 && Items <= 8);
@@ -658,7 +660,7 @@ template <int Count, int K, bool ApplyCap> __global__ void mergeTop(const Result
     }
     Sort(storage).SortDescendingBlockedToStriped(vals, ids);
     if (threadIdx.x < K)
-        out[row * K + threadIdx.x] = {ids[0], ApplyCap ? softcap(vals[0]) : vals[0]};
+        out[row * K + threadIdx.x] = {ids[0], vals[0]};
 }
 __global__ void selectDraft(const B *pred, const B *succ, const B *features, const Result *top16,
                             const Row *anchors, Row *proposals, int width, bool q8Codes) {
@@ -786,12 +788,12 @@ void shortlist(Device &d, int count) {
         rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), 256, 0, d.stream>>>(
             t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, Vocab, 0, 0, 2 * HalfSampleTiles);
         joinPeer(d);
-        mergeTop<2 * HalfSampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
+        mergeTop<2 * HalfSampleTiles, SampleTop><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
         return;
     }
     rankTile<SampleTop, SampleTile, true>
         <<<dim3(SampleTiles, count), 256, 0, d.stream>>>(t.scores, t.cappedOrder, t.softcapTable, tmp);
-    mergeTop<SampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
+    mergeTop<SampleTiles, SampleTop><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
 }
 #endif
 void draftPlan(Device &d, Allocation &space, const Layout &layout) {
@@ -1049,7 +1051,7 @@ void propose(Device &d, int batch, int width) {
         rankTile<Top, Tile, false><<<dim3(HalfTiles, n), 256, 0, stream>>>(
             a.scores, nullptr, nullptr, w.tiles, Vocab / 2, Vocab, 0, 0, 2 * HalfTiles);
         joinPeer(d);
-        mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
+        mergeTop<2 * HalfTiles, Top><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
         selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row,
                                                width, w.q8Codes);
         return;
@@ -1064,7 +1066,7 @@ void propose(Device &d, int batch, int width) {
 #else
     top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
-    mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
+    mergeTop<Tiles, Top><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates);
     selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width,
                                            w.q8Codes);
 }
