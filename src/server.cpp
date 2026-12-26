@@ -477,7 +477,7 @@ struct Server {
                 release(x);
         }
     }
-    void network(bool busy) {
+    bool network(bool busy) {
         events[0] = {listener, POLLIN, 0};
         int i = 1;
         for (auto &x : clients) {
@@ -485,7 +485,7 @@ struct Server {
         }
         int rc = poll(events.data(), events.size(), busy ? 0 : 200);
         if (rc < 0)
-            return;
+            return false;
         auto now = Clock::now();
         for (size_t j = 0; j < clients.size(); j++) {
             auto &x = clients[j];
@@ -511,7 +511,9 @@ struct Server {
                 int one = 1;
                 setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 x.reset(sock);
+                read(x);
             }
+        return rc > 0;
     }
     void run() {
         Row anchors[MaxBatch];
@@ -526,6 +528,20 @@ struct Server {
                     break;
                 }
             network(busy);
+            // A burst can leave requests queued while the first prompt is
+            // tokenized. Drain ready sockets without waiting or delaying
+            // active decodes. Stop once a pass admits no additional slots.
+            if (!busy && c.batch > 1) {
+                int previous = 0;
+                for (;;) {
+                    int ready = 0;
+                    for (auto x : slots)
+                        ready += x != nullptr;
+                    if (ready <= previous || ready == c.batch || !network(true))
+                        break;
+                    previous = ready;
+                }
+            }
             int n = 0;
             for (auto x : slots)
                 if (x && x->phase == Decode) {
