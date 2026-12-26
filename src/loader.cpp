@@ -687,11 +687,12 @@ struct Import {
         const bool dflash2 = r.numbers.count("dflash.conv_kernel_size");
         if (dflash2) {
             w.selector = reinterpret_cast<B *>(ggMatrix(r, H, {{"selector_hidden", Rank}}, false).w);
-            // The selector gathers just 16 rows per position. Retain Q8 codebooks
+            // The selector gathers just 16 rows per position. Retain quantized codebooks
             // in file order and decode those rows directly in selectDraft.
             auto table = [&](const char *name) {
                 const auto &t = r.tensor(name, {Vocab, Rank});
-                require(t.type == gguf::Q8_0 || t.type == gguf::BF16, "Unsupported candidate codebook");
+                require(t.type == gguf::Q4_0 || t.type == gguf::Q8_0 || t.type == gguf::BF16,
+                        "Unsupported candidate codebook");
                 auto *data = arena.take<uint8_t>(t.bytes);
                 importRows(t, 0, Vocab, Rank, data, 0, 0, GGLayout::Native);
                 return reinterpret_cast<B *>(data);
@@ -700,7 +701,7 @@ struct Import {
             w.succ = table("selector_successor.weight");
             auto type = r.tensors.at("selector_predecessor.weight").type;
             require(type == r.tensors.at("selector_successor.weight").type, "Mixed candidate codebooks");
-            w.q8Codes = type == gguf::Q8_0;
+            w.codeType = type;
         }
         assign(ggMatrix(r, H * DraftLayers, {{"fc", H}}), w.fc, w.otherFc);
         w.norm = vector(r, "output_norm.weight", H);

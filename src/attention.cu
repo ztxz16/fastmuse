@@ -1,4 +1,5 @@
 #include "device.cuh"
+#include "tree.h"
 #include <cuda_fp8.h>
 #if FASTMUSE_SM == 70
 #include <mma.h>
@@ -452,7 +453,8 @@ __global__ void scatterQkv(B *packed, Cache *k, Cache *v, const Row *rows, int c
     if (head >= 18 * Heads)
         return;
     const Row row = rows[r];
-    const auto offset = (size_t(row.slot) * cap + row.pos % cap) * (Heads * D) + (head % Heads) * D;
+    const auto offset =
+        (size_t(row.slot) * cap + tree::location(row, row.pos) % cap) * (Heads * D) + (head % Heads) * D;
     using Pair = __nv_bfloat162;
     Pair *src = reinterpret_cast<Pair *>(packed + size_t(r) * (17 * 2 * D * Heads) + head * D) + lane;
     // Store the operands exactly as consumed by the MMA. On SM75 a
@@ -536,10 +538,10 @@ template <int Heads, typename Cache>
 static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror,
                          AttentionBatch batch, int q8GroupOffset = -1) {
     auto &a = d.t;
-    constexpr bool fp8 = sizeof(Cache) == 1;
     auto *k = reinterpret_cast<Cache *>(l.cache), *v = k + size_t(d.batch) * l.cap * (Heads * D);
     scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
 #ifdef FASTMUSE_SM75
+    constexpr bool fp8 = sizeof(Cache) == 1;
     // A short append to a long prefix would launch only ceil(m/4) blocks
     // per KV head. Reuse the verifier's split-KV reduction for a single run.
     const int pairs = m * Heads;
@@ -600,6 +602,14 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 #endif
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
     float *scratch = a.partial;
+#if FASTMUSE_SM == 120
+    // Keep a fixed reduction order across single-token and speculative decode.
+    if (d.gg.target != GGLayout::None && m <= 16) {
+        splits = 8;
+        if (m * splits > 64)
+            scratch = static_cast<float *>(a.blasSpace);
+    }
+#endif
 #ifdef FASTMUSE_SM75
     const bool splitShard = Heads == 1 && (d.gg.target == GGLayout::Q8Tiles || d.nvTarget);
     if (splitShard && m <= 8)
@@ -723,17 +733,30 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         runGrouped(std::false_type{});
 #else
     auto *done = reinterpret_cast<int *>(ml + heads);
-    if (splits > 1)
+#if FASTMUSE_SM == 120
+    // The eight-way path never fuses activation quantization. One warp
+    // per head replaces the last-block fence and the counter reset.
+    if (splits == 8)
+        done = nullptr;
+#endif
+    if (splits > 1 && done)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
     if (m >= 8 && !d.peer && d.gg.target == GGLayout::None)
         groupedAttention<true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
-            a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, a.partial, ml, done, m, Heads,
+            a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, scratch, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
     else
         groupedAttention<false, Heads == 1><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
-            a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, a.partial, ml, done, m, Heads,
+            a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, scratch, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits,
             mirror);
+#if FASTMUSE_SM == 120
+    if (!done) {
+        int threads = m <= 4 ? 32 : 64;
+        mergeAttention<8, Heads><<<Heads * m * 16 * 32 / threads, threads, 0, d.stream>>>(
+            a.packed, output, mirror, scratch, ml, m);
+    }
+#endif
 #endif
 }
 template <int Heads>

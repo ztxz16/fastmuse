@@ -1,4 +1,6 @@
 #include "device.cuh"
+#include "tree.h"
+#include "ggdecode.cuh"
 #include "q8.cuh"
 #include <type_traits>
 #if FASTMUSE_SM == 70
@@ -85,7 +87,7 @@ __global__ void positions(B *packed, const B *qw, const B *kw, B *kv, const Row 
     B *src = packed + size_t(r) * (Append ? KVStride : QKVStride) + h * D;
     B *out = src;
     if (Append)
-        out = kv + (size_t(row.slot) * cap + pos % cap) * KVStride + h * D;
+        out = kv + (size_t(row.slot) * cap + tree::location(row, pos) % cap) * KVStride + h * D;
     if (head >= QH + KVH) {
         if constexpr (Append) {
             for (int i = lane; i < D; i += 32)
@@ -250,7 +252,7 @@ __global__ void positions(B *packed, const B *qw, const B *kw, B *kv, const Row 
     B *src = packed + size_t(r) * (Append ? KVStride : QKVStride) + h * D;
     B *out = src;
     if (Append)
-        out = kv + (size_t(row.slot) * cap + pos % cap) * KVStride + h * D;
+        out = kv + (size_t(row.slot) * cap + tree::location(row, pos) % cap) * KVStride + h * D;
     if (head >= QH + KVH) {
         if constexpr (Append) {
             for (int i = lane; i < D; i += 32)
@@ -967,8 +969,9 @@ __global__ void mergeTop(const Result *tmp, Result *out, DraftLogits logits = {}
     if (threadIdx.x < K)
         out[row * K + threadIdx.x] = {ids[0], DraftScores ? logits(vals[0]) : vals[0]};
 }
+template <bool Branch = false>
 __global__ void selectDraft(const B *pred, const B *succ, const B *features, const Result *top16,
-                            const Row *anchors, Row *proposals, int width, bool q8Codes) {
+                            const Row *anchors, Row *proposals, int width, gguf::Type codeType) {
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int start = blockIdx.x * width;
     Row anchor = anchors[blockIdx.x];
@@ -980,22 +983,30 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
         return;
     }
     __shared__ float scores[Top];
+    __shared__ float frontier[(tree::Width - 1) * Top], priority;
     __shared__ int previous;
     if (!tid) {
+        if constexpr (Branch)
+            priority = 0;
         previous = anchor.id;
         proposals[start] = anchor;
     }
     __syncthreads();
     for (int i = 1; i < width; i++) {
-        int r = blockIdx.x * (width - 1) + i - 1;
+        int depth = Branch ? proposals[start + i - 1].pos - anchor.pos : i - 1;
+        int r = blockIdx.x * (width - 1) + depth;
         auto candidate = top16[r * Top + warp];
         float dot = 0;
         auto code = [&](const B *base, int token, int j) {
+            if (codeType == gguf::Q4_0)
+                return float(
+                    B(gguf::unpack<gguf::Q4_0>(reinterpret_cast<const uint8_t *>(base), token * Rank + j)));
+            if (codeType == gguf::Q8_0)
+                return float(q8Embedding<Rank>(base, token, j));
 #ifdef FASTMUSE_SM75
-            return q8Codes ? float(q8Embedding<Rank>(base, token, j))
-                           : bf16ToFloatFast(__bfloat16_as_ushort(__ldg(base + token * Rank + j)));
+            return bf16ToFloatFast(__bfloat16_as_ushort(__ldg(base + token * Rank + j)));
 #else
-            return float(q8Codes ? q8Embedding<Rank>(base, token, j) : base[token * Rank + j]);
+            return float(base[token * Rank + j]);
 #endif
         };
         for (int j = lane; j < Rank; j += 32) {
@@ -1010,7 +1021,51 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
         if (!lane)
             scores[warp] = dot + candidate.score;
         __syncthreads();
-        if (!tid) {
+        if constexpr (Branch) {
+            // Expand the last selected prefix. Keep unselected siblings available
+            // when the top path reaches an uncertain transition. This ranking
+            // only decides which tokens to verify, never which tokens to emit.
+            if (!warp) {
+                // Soften overconfident draft scores before comparing paths
+                // of different depths. Target sampling is independent of this.
+                constexpr float inverseTemperature = 0.7f;
+                float s = lane < Top ? inverseTemperature * scores[lane] : -INFINITY;
+                float mx = s;
+                for (int a = 16; a; a /= 2)
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, a));
+                float z = sumWarp(expf(s - mx));
+                if (lane < Top)
+                    frontier[(i - 1) * Top + lane] = priority + s - mx - logf(z);
+                __syncwarp();
+                float best = -INFINITY;
+                int pick = 0;
+                for (int k = lane; k < i * Top; k += 32) {
+                    if (frontier[k] > best) {
+                        best = frontier[k];
+                        pick = k;
+                    }
+                }
+                for (int a = 16; a; a /= 2) {
+                    float v = __shfl_down_sync(0xffffffff, best, a);
+                    int k = __shfl_down_sync(0xffffffff, pick, a);
+                    if (v > best || (v == best && k < pick)) {
+                        best = v;
+                        pick = k;
+                    }
+                }
+                if (!lane) {
+                    int parent = pick / Top;
+                    Row prev = proposals[start + parent];
+                    int step = prev.pos + 1 - anchor.pos;
+                    unsigned path = tree::path(prev) | (1u << i);
+                    int idx = blockIdx.x * (width - 1) + step - 1;
+                    previous = top16[idx * Top + pick % Top].token;
+                    proposals[start + i] = {previous, anchor.slot, prev.pos + 1, ~int(path)};
+                    priority = best;
+                    frontier[pick] = -INFINITY;
+                }
+            }
+        } else if (!tid) {
             int best = 0;
             for (int j = 1; j < Top; j++)
                 if (scores[j] > scores[best])
@@ -1695,7 +1750,7 @@ void propose(Device &d, int batch, int width) {
         joinPeer(d);
         mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
         selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row,
-                                               width, w.q8Codes);
+                                               width, w.codeType);
         return;
     }
 #endif
@@ -1730,8 +1785,63 @@ void propose(Device &d, int batch, int width) {
     top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
     mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
-    selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width, w.q8Codes);
+#if FASTMUSE_SM == 120
+    if (tree::enabled(d, width)) {
+        selectDraft<true><<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors,
+                                                     a.row, width, w.codeType);
+        return;
+    }
+#endif
+    selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width,
+                                           w.codeType);
 }
+
+#if FASTMUSE_SM == 120
+namespace tree {
+struct Cache {
+    uint4 *base;
+    int capacity;
+    int vectors;
+};
+struct Caches {
+    Cache layers[L + DraftLayers];
+};
+
+// Each vector belongs to the same thread for the entire move. Traverse
+// in logical order because each source is at or after its destination.
+__global__ void gatherPath(Caches storage, Moves moves, int batch) {
+    auto [slot, start, count, path] = moves.seq[blockIdx.y];
+    auto [base, cap, stride] = storage.layers[blockIdx.x];
+    for (int i = 1; i <= count; ++i) {
+        int offset = int(__fns(path, 0, i)) - i;
+        if (!offset)
+            continue;
+        size_t dst = size_t(slot) * cap + (start + i) % cap;
+        size_t src = size_t(slot) * cap + (start + i + offset) % cap;
+        for (int j = threadIdx.x; j < 2 * stride; j += blockDim.x) {
+            if (blockIdx.x < L) {
+                size_t col = (j >= stride ? size_t(batch) * cap * stride : 0) + j % stride;
+                base[dst * stride + col] = base[src * stride + col];
+            } else {
+                base[dst * 2 * stride + j] = base[src * 2 * stride + j];
+            }
+        }
+    }
+}
+
+void compact(Device &d, const Moves &moves, int count) {
+    Caches storage;
+    for (int i = 0; i < L; ++i) {
+        auto &l = d.model.layer[i];
+        storage.layers[i] = {reinterpret_cast<uint4 *>(l.cache), l.cap, KV / (l.fp8 ? 16 : 8)};
+    }
+    for (int i = 0; i < DraftLayers; ++i)
+        storage.layers[L + i] = {reinterpret_cast<uint4 *>(d.draft.layers[i].cache), d.draft.capacity,
+                                 DraftKV / 8};
+    gatherPath<<<dim3(L + DraftLayers, count), 64, 0, d.stream>>>(storage, moves, d.batch);
+}
+} // namespace tree
+#endif
 
 void warmDense(Device &d, int m, int outputs) {
     auto &t = d.t;

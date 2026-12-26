@@ -1,4 +1,5 @@
 #include "core.h"
+#include "tree.h"
 #include <array>
 #include <algorithm>
 #include <cstring>
@@ -84,6 +85,24 @@ uint32_t checksum(const uint16_t *src, int stride) {
 }
 
 #if FASTMUSE_SM == 120
+bool checkTree() {
+    // Both branches predict token 9. The second branch matches the target,
+    // so node 3 must not contribute a token or advance the sampler.
+    Row nodes[] = {{1, 2, 40}, {7, 2, 41, ~2}, {8, 2, 41, ~4}, {9, 2, 42, ~10}, {9, 2, 42, ~20}};
+    int tokens[] = {8, 2, 9, 3, 11};
+    Step out;
+    int calls = 0;
+    auto select = [&](int i) {
+        ++calls;
+        return tokens[i];
+    };
+    if (tree::verify(nodes, 5, false, out, select) != 0 || calls != 1 || out.count != 1 || out.ids[0] != 8)
+        return false;
+    calls = 0;
+    int leaf = tree::verify(nodes, 5, true, out, select);
+    return leaf == 4 && calls == 3 && out.count == 3 && out.ids[0] == 8 && out.ids[1] == 9 && out.ids[2] == 11;
+}
+
 // Use the native projection as an independent reference. Distinct rows and
 // blocks expose the direction of the GGUF rotary permutation. One-hot inputs
 // visit every coefficient, including a partial final activation tile.
@@ -274,7 +293,7 @@ int main(int argc, char **argv) {
     if (!checkEmbedding())
         return 1;
 #if FASTMUSE_SM == 120
-    if (!checkMma() || (!projectionOnly && !checkPrefill(true)))
+    if (!checkTree() || !checkMma() || (!projectionOnly && !checkPrefill(true)))
         return 1;
 #endif
     Allocation a;

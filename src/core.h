@@ -104,7 +104,7 @@ struct Draft {
     bool loaded() const { return fc != nullptr; }
 #endif
     B *features, *dynamic, *projection;
-    bool q8Codes = false;
+    gguf::Type codeType = gguf::BF16;
     DraftLogits logits;
     int capacity = 0;
     Row *anchors;

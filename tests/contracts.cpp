@@ -239,6 +239,14 @@ bool testDraftWidths() {
         }
     }
     DraftWidths w(16, true);
+    DraftWidths busy(8, true, true);
+    if (busy.count != 4 || busy.rows[busy.fitting(3)] != 2 || busy.rows[busy.fitting(7)] != 4 ||
+        busy.rows[busy.fitting(8)] != 8 || DraftWidths(8, false, true).count != 2)
+        return false;
+    DraftHistory branch;
+    branch.observePath(w, 3, (1u << 1) | (1u << 7) | (1u << 12));
+    if (branch.missed[1] != 0.2 || branch.missed[2] != 0.1 || branch.missed[3] != 0.)
+        return false;
     DraftHistory history;
     const DraftWidths::Timings ms{10, 13, 14, 15};
     auto choose = [&] { return history.choose(w, 3, ms); };
@@ -246,7 +254,7 @@ bool testDraftWidths() {
         int i = choose();
         Step result{};
         result.count = accept ? w.rows[i] : 1;
-        history.observe(i, w.rows[i], &result, 1, ms[i]);
+        history.observe(w, i, &result, 1, ms[i]);
     };
     if (choose() != 2)
         return false;
@@ -256,7 +264,7 @@ bool testDraftWidths() {
     // Warm estimates must yield to the measured cost of the full block.
     Step full{};
     full.count = 16;
-    history.observe(3, 16, &full, 1, 80);
+    history.observe(w, 3, &full, 1, 80);
     if (choose() != 2)
         return false;
     history = DraftHistory{};

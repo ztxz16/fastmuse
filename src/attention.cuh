@@ -341,7 +341,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
         };
 #else
         auto getKvOffset = [&](int tok) -> size_t {
-            return (slotOffset + tok % capacity) * tokElemStride + kvhOff;
+            return (slotOffset + tree::location(rows[b], tok) % capacity) * tokElemStride + kvhOff;
         };
 #endif
         const int vRow = lane & 15;
@@ -578,7 +578,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     // Splits are read by a separate kernel, no device-wide last-CTA fence.
     return;
 #else
-    if (numSplits == 1)
+    if (numSplits == 1 || !doneCnt)
         return;
 
     __threadfence();
@@ -621,7 +621,7 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
 #endif
 }
 
-#ifdef FASTMUSE_SM75
+#if defined(FASTMUSE_SM75) || FASTMUSE_SM == 120
 template <int numSplits, int Heads, bool HalfOut = false>
 __global__ void mergeAttention(const B *__restrict__ qkv, B *__restrict__ outBf16, B *__restrict__ mirror,
                                const float *__restrict__ partialO, const float2 *__restrict__ partialML,

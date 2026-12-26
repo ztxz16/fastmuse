@@ -3,6 +3,7 @@
 #include <fastllm_runtime/memory/budget.h>
 #include "core.h"
 #include "draft_width.h"
+#include "tree.h"
 #include "metadata.h"
 #include "gguf.h"
 #include <algorithm>
@@ -149,6 +150,10 @@ struct Engine::Impl {
         GPU(cudaMemcpyAsync(d.draft.anchors, host.rows, n * sizeof(Row), cudaMemcpyHostToDevice, stream));
         GPU(cudaMemcpyAsync(d.t.indices, host.indices, total * sizeof(int), cudaMemcpyHostToDevice, stream));
         plan.warmMs[index] = warmStep(capture ? &plan.graphs[index] : nullptr, [&] { draft(n, width); });
+#if FASTMUSE_SM == 120
+        if (tree::enabled(d, width))
+            tree::compact(d, {}, 1);
+#endif
     }
     void planCache(Allocation &pool, Layer &l, int i, int channels) {
         l.cap = localLayer(i) ? layout.localKv : config.context;
@@ -606,7 +611,8 @@ void Engine::warm() {
 #endif
     for (int n = 1; n <= s.config.batch; ++n) {
         auto &plan = s.plans[n];
-        plan.widths = DraftWidths(s.layout.width(n), s.config.adaptiveDraft);
+        bool shortStep = FASTMUSE_SM == 120 && n >= 8 && s.d.gg.target == GGLayout::Native;
+        plan.widths = DraftWidths(s.layout.width(n), s.config.adaptiveDraft, shortStep);
         if (!allShapes && n > 8 && (n & (n - 1)) && n != s.config.batch)
             continue;
         plan.warmMs[0] = s.prepare(n, n, captureRows(n));
@@ -708,8 +714,9 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     uint64_t slots = 0;
     for (int i = 0; i < batch; i++) {
         auto a = anchors[i];
-        require(unsigned(a.slot) < unsigned(s.config.batch) && unsigned(a.id) < Vocab &&
-                    unsigned(a.pos) < unsigned(s.config.context) && !(slots & (1ull << a.slot)),
+        require(unsigned(a.slot) < unsigned(s.config.batch) && unsigned(a.id) < Vocab && a.feature >= -1 &&
+                    a.feature < s.config.media && unsigned(a.pos) < unsigned(s.config.context) &&
+                    !(slots & (1ull << a.slot)),
                 "Invalid anchor");
         slots |= 1ull << a.slot;
         remaining = std::min(remaining, s.config.context - a.pos);
@@ -721,13 +728,15 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     Clock::time_point start;
     if (s.config.adaptiveDraft && index) {
         history = &plan.history[Impl::stochastic(batch, sampling)];
-        index = history->choose(widths, index, plan.warmMs);
+        // A full first tree also measures which branches smaller trees lose.
+        if (batch != 1 || history->round || !tree::enabled(s.d, widths.rows[index]))
+            index = history->choose(widths, index, plan.warmMs);
         start = Clock::now();
     }
     const int width = widths.rows[index];
     auto observe = [&] {
         if (history)
-            history->observe(index, width, output, batch,
+            history->observe(widths, index, output, batch,
                              std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     };
     if (width == 1) {
@@ -752,20 +761,27 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
     GPU(cudaStreamSynchronize(stream));
-    for (int i = 0; i < batch; i++) {
+    const bool branching = tree::enabled(s.d, width);
+    tree::Moves moves{};
+    int count = 0;
+    for (int i = 0; i < batch; ++i) {
+        const Row *nodes = s.host.rows + i * width;
         auto &o = output[i];
-        o.count = 0;
-        for (int j = 0; j < width; j++) {
-            int idx = i * width + j;
-            // A deterministic proposal has unit mass at its candidate.
-            // Drawing from p accepts it with probability p(candidate). On
-            // mismatch the same draw is distributed as the exact residual.
-            int token = s.select(sampling ? sampling[i] : nullptr, idx, compact).token;
-            o.ids[o.count++] = token;
-            if (j + 1 == width || s.host.rows[idx + 1].id != token)
-                break;
-        }
+        int leaf = tree::verify(nodes, width, branching, o, [&](int j) {
+            return s.select(sampling ? sampling[i] : nullptr, i * width + j, compact).token;
+        });
+        if (!branching)
+            continue;
+        unsigned path = tree::path(nodes[leaf]);
+        if (history && batch == 1)
+            history->observePath(widths, index, path);
+        if (leaf != o.count - 1)
+            moves.seq[count++] = {nodes->slot, nodes->pos, o.count - 1, path};
     }
+#if FASTMUSE_SM == 120
+    if (count)
+        tree::compact(s.d, moves, count);
+#endif
     observe();
     return width;
 }
