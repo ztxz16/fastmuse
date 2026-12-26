@@ -5,7 +5,8 @@ namespace fastmuse {
 #include "attention.cuh"
 
 #ifdef FASTMUSE_FLASHINFER
-void flashPrefill(B *packed, B *k, B *v, float *tmp, int rows, int keys, bool local, cudaStream_t);
+template <typename Cache>
+void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, bool local, cudaStream_t);
 
 // Use the same gate, rounding and optional per-head FP8 packing as groupedAttention.
 template <bool Quant>
@@ -35,20 +36,21 @@ __global__ void gatherWindow(const uint4 *k, const uint4 *v, uint4 *dst, int fir
     }
 }
 
-static void contiguousPrefill(Device &d, Layer &l, B *k, B *v, int m, bool local, const Row &first) {
+template <typename Cache>
+static void contiguousPrefill(Device &d, Layer &l, Cache *k, Cache *v, int m, bool local, const Row &first) {
     int begin = local ? std::max(0, first.pos - Window + 1) : 0;
     int count = first.pos + m - begin, offset = begin % l.cap;
     size_t base = size_t(first.slot) * l.cap * KV;
     auto &a = d.t;
     // The 257-row warmup starts at position zero, so explicitly exercise the
     // gather there before the runtime seals CUDA's lazy kernel initialization.
-    if (local && (offset + count > l.cap || (m == AttentionPrefillMin && !sealed()))) {
+    if (sizeof(Cache) == sizeof(B) && local && (offset + count > l.cap || (m == AttentionPrefillMin && !sealed()))) {
         int vectors = count * KV * sizeof(B) / sizeof(uint4);
         gatherWindow<<<(vectors + 255) / 256, 256, 0, d.stream>>>(
             reinterpret_cast<const uint4 *>(k + base), reinterpret_cast<const uint4 *>(v + base),
             reinterpret_cast<uint4 *>(a.mid), offset, count, l.cap);
-        k = a.mid;
-        v = a.mid + count * KV;
+        k = reinterpret_cast<Cache *>(a.mid);
+        v = k + count * KV;
     } else {
         k += base + offset * KV;
         v += base + offset * KV;
@@ -63,8 +65,8 @@ static void contiguousPrefill(Device &d, Layer &l, B *k, B *v, int m, bool local
 }
 #endif
 
-template <int Heads>
-__global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary) {
+template <int Heads, typename Cache>
+__global__ void scatterQkv(B *packed, Cache *k, Cache *v, const Row *rows, int cap, bool rotary) {
     int r = blockIdx.x, head = blockIdx.y * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (head >= 18 * Heads)
         return;
@@ -82,10 +84,19 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         return pair;
 #endif
     };
+    auto store = [&](Cache *cache, Pair left, Pair right) {
+        if constexpr (sizeof(Cache) == 1) {
+            auto *dst = reinterpret_cast<uint16_t *>(cache + offset) + lane;
+            dst[0] = __nv_fp8x2_e4m3(__bfloat1622float2(left)).__x;
+            dst[32] = __nv_fp8x2_e4m3(__bfloat1622float2(right)).__x;
+        } else {
+            auto *dst = reinterpret_cast<Pair *>(cache + offset) + lane;
+            dst[0] = operand(left);
+            dst[32] = operand(right);
+        }
+    };
     if (head >= 17 * Heads) {
-        auto *dst = reinterpret_cast<Pair *>(v + offset) + lane;
-        dst[0] = operand(src[0]);
-        dst[32] = operand(src[32]);
+        store(v, src[0], src[32]);
         return;
     }
 #ifdef FASTMUSE_SM75
@@ -103,7 +114,7 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
 #ifdef FASTMUSE_SM75
     Pair left = floats2Bf162RnFast(a.x * scale * w, a.y * scale * w);
     Pair right = floats2Bf162RnFast(b.x * scale * w, b.y * scale * w);
-    if (rotary) {
+    if (sizeof(Cache) == sizeof(B) && rotary) {
         float2 lf = bf162ToFloat2Fast(left), rf = bf162ToFloat2Fast(right);
         auto rotateF = [&](float &lo, float &hi, int d) {
             float angle = float(row.pos) / powf(500000.f, float(d) / 64);
@@ -120,9 +131,6 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         dst[32] = *reinterpret_cast<Pair *>(&h1);
         return;
     }
-    Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
-    dst[0] = operand(left);
-    dst[32] = operand(right);
 #else
     Pair left = __floats2bfloat162_rn(a.x * scale * w, a.y * scale * w);
     Pair right = __floats2bfloat162_rn(b.x * scale * w, b.y * scale * w);
@@ -136,21 +144,29 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
         rotate(left.x, right.x, 2 * lane);
         rotate(left.y, right.y, 2 * lane + 1);
     }
-    Pair *dst = head < 16 * Heads ? src : reinterpret_cast<Pair *>(k + offset) + lane;
-    dst[0] = operand(left);
-    dst[32] = operand(right);
 #endif
+    if (head < 16 * Heads) {
+        src[0] = operand(left);
+        src[32] = operand(right);
+    } else
+        store(k, left, right);
 }
-template <int Heads>
+template <int Heads, typename Cache>
 static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror,
                          AttentionBatch batch, int q8GroupOffset = -1) {
     auto &a = d.t;
-    auto *k = l.cache, *v = k + size_t(d.batch) * l.cap * (Heads * D);
+    constexpr bool fp8 = sizeof(Cache) == 1;
+    auto *k = reinterpret_cast<Cache *>(l.cache), *v = k + size_t(d.batch) * l.cap * (Heads * D);
     scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
 #ifdef FASTMUSE_SM75
+    // A short append to a long prefix would launch only ceil(m/4) blocks
+    // per KV head. Reuse the verifier's split-KV reduction for a single run.
+    const int pairs = m * Heads;
+    const bool splitPrompt = fp8 && batch.prompt && batch.runs <= 1 && q8GroupOffset < 0 &&
+                             a.blasSpace && m >= 4 && pairs <= 256 && batch.prompt[0].pos >= 16384;
     // A CTA shares KV across four queries. Bound the tail of every
     // unaligned request without copying or padding any rows.
-    if (batch.prompt && q8GroupOffset < 0 && m >= AttentionPrefillMin) {
+    if (!splitPrompt && batch.prompt && q8GroupOffset < 0 && m >= AttentionPrefillMin) {
         auto launch = [&](int start, int n, int spans) {
             const dim3 blocks((n + 3) / 4, Heads, spans);
             const bool halfOutput = Heads == 1 ? !d.w8a8 : d.nvTarget;
@@ -158,7 +174,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             auto *x = a.packed + start * Heads * (Packed / 2);
             auto *y = output + start * Q;
             auto *other = mirror ? mirror + start * Q : nullptr;
-            if (local)
+            if (!fp8 && local)
                 prefillTuring<true, Heads, false><<<blocks, 128, 0, d.stream>>>(
                     x, k, v, a.row + start, l.cap, y, other, n, Window - 1, scale, -1, halfOutput);
             else
@@ -175,7 +191,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             start = end;
         }
         // Short TP prompts have too little parallelism after sharing KV.
-        if (longest >= AttentionPrefillMin && (Heads == 2 || (m >= 384 && maxEnd > Window))) {
+        if (longest >= AttentionPrefillMin && (fp8 || Heads == 2 || (m >= 384 && maxEnd > Window))) {
             start = 0;
             for (int i = 0; i < runs; ++i) {
                 int end = endRow(i);
@@ -211,15 +227,19 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         splits = Heads == 1 && !local && l.cap > 4 * Window ? 32 : 16;
     // Four queries from the same request share one KV tile. Keep very small
     // groups on the warp-reduced kernel, particularly in the sliding window.
-    const int pairs = m * Heads;
     const bool longKv = !local && l.cap > 4 * Window;
+    const bool wideSplit = fp8 && pairs == 4 && l.cap >= 131072;
     const bool verify = batch.width >= 4 && batch.width % 4 == 0 && a.blasSpace && q8GroupOffset < 0 &&
                         (m <= 64 || ((d.nvTarget || (Heads == 1 && blockFp8(d))) && pairs <= 512)) &&
-                        (pairs > 16 || (!local && pairs >= 12) || (longKv && pairs >= 8));
-    if (verify) {
-        // The idle BLAS workspace covers at most 1024 (row, KV head, partition) triples.
-        static_assert(1024 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
-        if (Heads == 1 && !local && pairs == 8 && batch.width == 8 && l.cap >= 65536)
+                        (pairs > 16 || (!local && pairs >= 12) || (longKv && pairs >= 8) || wideSplit);
+    // The idle BLAS workspace covers 1024 (row, KV head, partition) triples.
+    static_assert(1024 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
+    const bool splitTiles = verify || splitPrompt;
+    if (splitTiles) {
+        if (wideSplit)
+            splits = 128;
+        else if ((splitPrompt && pairs <= 8) ||
+            (Heads == 1 && !local && pairs == 8 && batch.width == 8 && l.cap >= 65536))
             splits = 64;
         else if (pairs <= 16)
             splits = longKv ? 32 : 16;
@@ -228,6 +248,11 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         else
             splits = pairs <= 64 ? 8 : pairs <= 128 ? 4 : 2;
         scratch = static_cast<float *>(a.blasSpace);
+    } else if (longKv && a.blasSpace && pairs <= 16) {
+        // Ordinary decode and short verification widths otherwise launch as
+        // few as 16 CTAs. Keep the graph fixed, cap active work at run time.
+        splits = pairs <= 2 ? 64 : pairs <= 4 ? 32 : 16;
+        scratch = static_cast<float *>(a.blasSpace);
     }
 #endif
     const size_t heads = size_t(m) * (Heads * 16) * splits;
@@ -235,32 +260,36 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
 #ifdef FASTMUSE_SM75
     if constexpr (Heads == 1) {
         // Both shards use the same crossover. Only the first owns the TP events.
-        if (m > directTileRows(d) && !verify) {
+        if (m > directTileRows(d) && !splitTiles) {
             if (q8GroupOffset >= 0) {
                 const int blocks = (m + 3) / 4;
                 const float scale = 1.f / sqrtf(128.f);
-                if (local)
+                if (!fp8 && local)
                     prefillTuring<true, 1, true><<<blocks, 128, 0, d.stream>>>(
                         a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, scale, q8GroupOffset, true);
                 else
                     prefillTuring<false, 1, true><<<blocks, 128, 0, d.stream>>>(
                         a.packed, k, v, a.row, l.cap, output, mirror, m, -1, scale, q8GroupOffset, true);
-            } else if (local) {
-                int blocks = ((m + 127) / 128) * 64;
-                groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f), !d.w8a8);
-            } else {
-                groupedAttentionPrefill2<false><<<(m + 1) / 2, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f), !d.w8a8);
+                return;
             }
-            return;
+            if constexpr (!fp8) {
+                if (local) {
+                    int blocks = ((m + 127) / 128) * 64;
+                    groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f), !d.w8a8);
+                } else {
+                    groupedAttentionPrefill2<false><<<(m + 1) / 2, 128, 0, d.stream>>>(
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f), !d.w8a8);
+                }
+                return;
+            }
         }
     }
     auto runGrouped = [&](auto halfOut) {
         constexpr bool HalfOut = decltype(halfOut)::value;
-        if (verify) {
-            dim3 grid(m / 4, Heads, splits);
-            if (local)
+        if (splitTiles) {
+            dim3 grid((m + 3) / 4, Heads, splits);
+            if (!fp8 && local)
                 prefillTuring<true, Heads, false, true><<<grid, 128, 0, d.stream>>>(
                     a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1,
                     1.f / sqrtf(float(D)), -1, HalfOut, scratch, ml);
@@ -285,7 +314,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             return;
         const int Threads = (m <= 2 || (Heads == 1 && m <= 8)) ? 32 : (Heads == 1 && m <= 16) ? 64 : 128;
         int blocks = Heads * m * 16 * 32 / Threads;
-        if (splits == 64)
+        if (splits == 128)
+            mergeAttention<128, Heads, HalfOut>
+                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+        else if (splits == 64)
             mergeAttention<64, Heads, HalfOut>
                 <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
         else if (splits == 32)
@@ -323,8 +355,16 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             mirror);
 #endif
 }
+template <int Heads>
+static void dispatchAttention(Device &d, Layer &l, int m, bool local, B *output, B *mirror,
+                              AttentionBatch batch, int q8GroupOffset = -1) {
+    if (l.fp8)
+        runAttention<Heads, __nv_fp8_e4m3>(d, l, m, false, output, mirror, batch, q8GroupOffset);
+    else
+        runAttention<Heads, B>(d, l, m, local, output, mirror, batch, q8GroupOffset);
+}
 void attend(Device &d, Layer &l, int m, bool local, AttentionBatch batch) {
-    runAttention<2>(d, l, m, local, d.t.attention, nullptr, batch);
+    dispatchAttention<2>(d, l, m, local, d.t.attention, nullptr, batch);
 }
 #ifdef FASTMUSE_SM75
 void initAttentionTuring() {
@@ -333,16 +373,21 @@ void initAttentionTuring() {
     };
     cfg((const void *)prefillTuring<true, 1, false, true>);
     cfg((const void *)prefillTuring<false, 1, false, true>);
+    cfg((const void *)prefillTuring<false, 1, false, true, __nv_fp8_e4m3>);
     cfg((const void *)prefillTuring<true, 2, false, true>);
     cfg((const void *)prefillTuring<false, 2, false, true>);
+    cfg((const void *)prefillTuring<false, 2, false, true, __nv_fp8_e4m3>);
     cfg((const void *)groupedAttentionPrefill2<true>);
     cfg((const void *)groupedAttentionPrefill2<false>);
     cfg((const void *)prefillTuring<true, 1, false>);
     cfg((const void *)prefillTuring<true, 2, false>);
     cfg((const void *)prefillTuring<true, 1, true>);
     cfg((const void *)prefillTuring<false, 1, false>);
+    cfg((const void *)prefillTuring<false, 1, false, false, __nv_fp8_e4m3>);
     cfg((const void *)prefillTuring<false, 2, false>);
+    cfg((const void *)prefillTuring<false, 2, false, false, __nv_fp8_e4m3>);
     cfg((const void *)prefillTuring<false, 1, true>);
+    cfg((const void *)prefillTuring<false, 1, true, false, __nv_fp8_e4m3>);
     cfg((const void *)groupedAttention<false, true, false, false>);
     cfg((const void *)groupedAttention<false, true, true, false>);
     cfg((const void *)groupedAttention<false, true, false, true>);
@@ -352,7 +397,7 @@ void initAttentionTuring() {
 }
 void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, AttentionBatch batch,
                  int q8GroupOffset) {
-    runAttention<1>(d, l, m, local, output, mirror, batch, q8GroupOffset);
+    dispatchAttention<1>(d, l, m, local, output, mirror, batch, q8GroupOffset);
 }
 #endif
 } // namespace fastmuse

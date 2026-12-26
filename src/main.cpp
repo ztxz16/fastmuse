@@ -24,7 +24,7 @@ int number(std::string_view text, int lo, int hi) {
 }
 void usage() {
     puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT] [--chat] [--tokens N] [--batch N] [--chunk N]\n"
-         "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--threads N]\n"
+         "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
          "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
          "[--serve PORT] [--model-name ID]\n"
@@ -93,7 +93,12 @@ int main(int argc, char **argv) try {
             c.batch = number(next(), 1, MaxBatch);
         else if (flag == "--context")
             c.context = number(next(), 2, MaxContext);
-        else if (flag == "--chunk")
+        else if (flag == "--kv-cache-dtype") {
+            std::string_view dtype = next();
+            if (dtype != "auto" && dtype != "fp8")
+                throw std::runtime_error("Expected --kv-cache-dtype auto or fp8");
+            c.fp8Kv = dtype == "fp8";
+        } else if (flag == "--chunk")
             c.chunk = number(next(), 1, 8192);
         else if (flag == "--threads")
             c.threads = number(next(), 1, 64);

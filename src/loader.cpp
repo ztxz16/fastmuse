@@ -330,7 +330,7 @@ struct Import {
         return left;
     }
 #endif
-    void plan(Model &m, bool direct, bool hasDraft) {
+    void plan(Model &m, bool direct) {
         const std::string root = "model.language_model.";
 #ifdef FASTMUSE_SM75
         if (primary.nvTarget) {
@@ -341,20 +341,17 @@ struct Import {
         } else
 #endif
         {
-            // Store the embedding on the other GPU when the main GPU also owns the draft.
-            if (direct && hasDraft) {
-                m.embed = peer->take<B>(size_t(Vocab) * H);
-                if (m.embed)
-                    add(root + "embed_tokens.weight", {Vocab, H}, m.embed, false, false, false, m.embed, 0);
-            } else {
-                m.embed = bf(root + "embed_tokens.weight", Vocab, H);
-            }
 #ifdef FASTMUSE_SM75
-        if (direct)
-            m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
-        else
+            if (direct) {
+                // Both ranks can read the owning row over P2P. Keep a single copy of each row.
+                m.embed = shard(root + "embed_tokens.weight", Vocab, H, m.otherEmbed);
+                m.head = shard("lm_head.weight", Vocab, H, m.otherHead);
+            } else
 #endif
-            m.head = bf("lm_head.weight", Vocab, H);
+            {
+                m.embed = bf(root + "embed_tokens.weight", Vocab, H);
+                m.head = bf("lm_head.weight", Vocab, H);
+            }
         }
         bool paired = false;
 #ifdef FASTMUSE_SM75
@@ -866,7 +863,7 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
         if (files.target)
             loader.planGG(d.model, c.draft != nullptr);
         else
-            loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
+            loader.plan(d.model, d.sent != nullptr);
         if (files.projector)
             loader.planProjector(d.vision);
         else if (c.media)
@@ -878,10 +875,10 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
     };
     plan();
     auto reserve = [&](Allocation &a) {
-        if (files.target || files.assistant) {
+        if (!a.cpu) {
             size_t available, total;
             GPU(cudaMemGetInfo(&available, &total));
-            require(a.used <= available, "Insufficient GPU memory for GGUF weights");
+            require(a.used <= available, "Insufficient GPU memory for weights. Reduce batch, context or chunk");
         }
         a.reserve();
     };

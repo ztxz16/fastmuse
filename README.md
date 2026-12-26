@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 ### Muse Glimmer 1.5 NVFP4
 
-SM75 可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。当前支持单卡文本推理和双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。引擎的上下文上限仍是 131072，即使模型声明了更大的窗口。
+SM75 可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。当前支持单卡文本推理和双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
 
 ```bash
 V="$HOME/models/Muse-Glimmer-1.5-30B-NVFP4"
@@ -118,14 +118,15 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content`、`temperature`、`top_p`、`top_k`、`seed`。HTTP 默认使用 high 思考强度，`reasoning_effort` 可取 none、low、medium、high。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
-- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。文本请求上限约 1 MiB，开启媒体时约 16 MiB，含请求头。
+- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。纯文本请求按每个上下文 token 预留 8 字节，至少 1 MiB，1M 上下文时为 8 MiB。开启媒体后请求上限为 16 MiB，均包含请求头。
 
 ## 执行与内存
 
 | 参数 | 默认值 | 行为 |
 |---|---:|---|
 | `--batch` | 1 | 1 至 64 路，每路独立预留 KV |
-| `--context` | 8192 | 每路输入与输出合计上限，模型最大 131072，受可用内存约束 |
+| `--context` | 8192 | 每路输入与输出合计上限，最多 1048576，同时受模型窗口和可用内存约束 |
+| `--kv-cache-dtype` | `auto` | `auto` 保持原精度。CUDA 可选 `fp8`，仅压缩目标模型的全局层 KV |
 | `--chunk` | 1024 | 每次预填充最多 8192 行，跨请求合并计算 |
 | `--threads` | 16 | 读权重的工作线程数，CPU 模式也用于 OpenMP |
 | `--device` | 0 | CUDA 可见设备序号，`--tp 1` 指第二张卡的序号 |
@@ -136,7 +137,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 加载器先校验模型结构、权重形状与类型，再按最终布局分配空间。多个线程用 pread 和双缓冲直接写入最终位置，每个线程的临时窗口共 16 MiB。Q/K/V/Gate 与 gate/up 在加载时合并。FP8-block 模型的量化矩阵保持原始 FP8 E4M3，每 128×128 块的比例与归一化系数展开为 FP32。词表、视觉和草稿权重保留 BF16。双卡按输出维度分片。FP8-block 在无双向 P2P 时，主卡保留词表和 KV，通过固定的主机缓冲传输。
 
-SM80 及以上的 FP8-block 后端上，残差、KV 和常规中间结果使用 BF16。小于 8 行的目标投影直接读取 BF16 激活，大矩阵按检查点的配置对每 128 个输入动态量化至 FP8。
+SM80 及以上的 FP8-block 后端上，残差和常规中间结果使用 BF16，KV 默认也使用 BF16。小于 8 行的目标投影直接读取 BF16 激活，大矩阵按检查点的配置对每 128 个输入动态量化至 FP8。
 
 通用 GGUF 路径在加载时按行完成 Q/K 置换、分卡和张量拼接。每个权重块连同比例系数只存一份，保留原始编码。词嵌入按 token 解包。解码直接从压缩块计算点积，Q4_K、Q8_0 对短批次复用解包结果。
 
@@ -150,9 +151,9 @@ SM80 及以上设备在主模型预填充达到 128 行时，自动对 Q4_K 和 
 
 SM75 专用后端运行 Q8_0 主模型时，若一次预填充有至少 192 行，主模型的 QKV、O、GateUp 和 Down 投影按 32 个激活值一组动态量化。INT8 Tensor Core 在组内用 INT32 点积，按各组缩放后使用 FP32 累加。SwiGLU 输出在同一个核函数内量化并写入两卡，Down 直接使用这份结果。较短分块、推测验证、解码及草稿网络保持原计算路径。激活量化会引入小幅数值偏差，不同分块可能得到不同的采样结果。
 
-SM75 对 safetensors 在预热前分块重排权重，每张矩阵只保留一份。FP8 与 BF16 线性层使用 FP16 乘法和 FP32 累加。W8A8 的 416 张文本投影矩阵按输出通道缩放，激活逐 token 动态对称量化，使用 INT8 乘法和 INT32 累加。预填充和解码共用权重，量化缓冲区与重排工作区复用。残差保持 BF16，目标 KV 按注意力使用的 FP16 存放。
+SM75 对 safetensors 在预热前分块重排权重，每张矩阵只保留一份。FP8 与 BF16 线性层使用 FP16 乘法和 FP32 累加。W8A8 的 416 张文本投影矩阵按输出通道缩放，激活逐 token 动态对称量化，使用 INT8 乘法和 INT32 累加。预填充和解码共用权重，量化缓冲区与重排工作区复用。残差保持 BF16，目标 KV 默认按注意力使用的 FP16 存放。
 
-SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半词表头，并行计算注意力和主要投影。FP8-block 和 NVFP4 主模型在预热时为每个并发数和启用的草稿档位捕获整步 CUDA Graph。普通解码和验证都可跨卡回放。单卡 NVFP4 在无草稿或搭配 NVFP4 草稿时也支持逐批次捕获。增大 `--batch` 或增加动态草稿档位会增加预热时间和图占用。
+SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半词表头。FP8-block 和 W8A8 的 BF16 词嵌入按词表行均分，仅保留一份。两卡并行计算注意力和主要投影。FP8-block 和 NVFP4 主模型在预热时为每个并发数和启用的草稿档位捕获整步 CUDA Graph。普通解码和验证都可跨卡回放。单卡 NVFP4 在无草稿或搭配 NVFP4 草稿时也支持逐批次捕获。增大 `--batch` 或增加动态草稿档位会增加预热时间和图占用。
 
 双卡 FP8-block 和 NVFP4 的小批量投影每块最多处理 48 行。更大批次可使用多个行块或分块矩阵乘，窄尾块独立处理。切换算子不影响整步图回放。原生接口最多支持 64 路，固定 7 个草稿时最多验证 512 行。W8A8 和 Q8_0 的整步图仍以 16 行为限。SM75 的单卡 FP8-block 和无双向 P2P 路径仍为大矩阵乘预留展开区。
 
@@ -162,7 +163,16 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 满足整图条件的档位在预热时捕获，共享最大宽度的工作区和 KV。切换宽度无需重新捕获。CLI 加 `--path-stats` 可查看 `adaptive_draft` 行，其中 `replays` 包含普通解码，`candidates` 按候选数列出轮次。Runtime 的验证图计数只包含实际执行草稿的轮次。
 
-默认启用原生窗口 KVMem。13 个全局层保留整个历史，39 个局部层保留 2048 个历史位置及一块写入余量。每路目标 KV 的字节数为 `1024 × (13 × context + 39 × min(context, 2048 + M))`。M 为预填充、解码和验证所需的最大工作区行数。每路 DFlash2 草稿 KV 的字节数为 `5 × 4096 × min(context, 2048 + M)`。视觉特征另计。具体容量计算见 [layout.h](src/layout.h)。
+默认启用原生窗口 KVMem。13 个全局层保留整个历史，39 个局部层保留 2048 个历史位置及一块写入余量。默认每路目标 KV 的字节数为 `1024 × (13 × context + 39 × min(context, 2048 + M))`。M 为预填充、解码和验证所需的最大工作区行数。每路 DFlash2 草稿 KV 的字节数为 `5 × 4096 × min(context, 2048 + M)`。视觉特征另计。具体容量计算见 [layout.h](src/layout.h)。
+
+设置 `--kv-cache-dtype fp8` 后，13 个全局层在写入时直接转换为 E4M3，读入注意力分块时还原为计算所需的精度。每路全局 KV 从每 token 13312 字节降至 6656 字节。39 个滑窗层和草稿沿用原精度。该选项会引入量化误差。KV 仍全部驻留显存，长输入的全局注意力计算量随历史长度增长。
+
+双卡启动 1M 单路文本服务的示例，要求主模型和草稿均支持该窗口。两路各 512K 时改用 `--batch 2 --context 524288`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --draft "$D" --lookahead 7 \
+    --kv-cache-dtype fp8 --context 1048576 --chunk 2048 --prefix --serve 8000
+```
 
 推理前分配固定工作区并预热图和形状。调用 `seal()` 后，进程内受拦截的分配会导致退出码 86。拦截覆盖 glibc 常用分配、内存映射以及链接的 CUDA 分配入口。NVIDIA 驱动内部记账与独立 FFmpeg 子进程不在此保证内。CUPTI 审计独立运行。CPU 模式支持文本，构建与动态链接仍需要 CUDA 库。
 
@@ -172,7 +182,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 `Engine::lastGraphReplay()` 反映最近一次 `forward` 或 `step` 是否回放了整步图。服务仅累计命中整步图的预填充行和多请求解码批次，单算子图不计入。
 
-引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重、BF16 KV 和严格内存模式，草稿上限为 7。SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2 和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
+引擎提供 FastLLM Hub Engine v1、Metrics v1、Launch v1 和统一 CLI 入口。受管启动限 Linux x86-64 的单张 SM120a 显卡，使用 FP8-block 权重和严格内存模式，KV 默认 BF16，可选 `--kv fp8`，草稿上限为 7。SM75 和 GGUF 请使用原生 CLI 或 C++ 接口。原生 CLI 支持 TP2 和更长的草稿。FastLLM Hub 节点需要包含 `muse_glimmer` 注册项，发行目录单独维护。
 
 在节点上设置下列绝对路径，再启动 FastLLM Hub。没有兼容的 Muse 草稿时省略 `FASTLLM_HUB_FASTMUSE_DFLASH_DIR`。引擎独立运行和受管运行都只读取 Muse 专属的草稿目录，显式配置的目录无效时会拒绝规划。统一 CLI 依赖 `nvidia-smi` 检查可用设备，`--dry-run` 只生成计划。仅使用与原生命令重名的选项时，加 `--hub` 进入规划模式。
 

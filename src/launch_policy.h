@@ -14,11 +14,11 @@ struct Muse : LaunchDefaults {
     static constexpr int sm = FASTMUSE_SM, depth = 7;
     static inline const std::string description =
         R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":)" + std::to_string(sm) +
-        R"(,"kv":["bf16"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
+        R"(,"kv":["bf16","fp8"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":[],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
     static constexpr const char *help =
         " MODEL --hub [--dry-run] [--port 8000] [--candidate 0|1|2]\n"
         "  --profile auto|chat|agent|api|long --context 8K --concurrency 2 --devices 0\n"
-        "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16\n"
+        "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16|fp8\n"
         "  --precision auto|fp8 --prefix-cache auto|on|off --chunk N --threads N\n"
         "  --speculative auto|off|dflash2 --draft-tokens auto|1..7\n"
         "Omit options for automatic planning. DFlash2 uses FASTLLM_HUB_FASTMUSE_DFLASH_DIR.\n";
@@ -44,8 +44,9 @@ struct Muse : LaunchDefaults {
         require(r.cards == 1 && r.parallel == "auto", "only one local CUDA device supported by Launch v1");
         require(r.batch <= fastmuse::MaxBatch && r.chunk <= 8192 && r.threads <= 64 && r.width <= 7,
                 "excessive engine limits");
-        require((r.kv == "auto" || r.kv == "bf16") && (r.precision == "auto" || r.precision == "fp8"),
-                "expected FP8 block weights and BF16 KV");
+        require((r.kv == "auto" || r.kv == "bf16" || r.kv == "fp8") &&
+                    (r.precision == "auto" || r.precision == "fp8"),
+                "expected FP8 block weights and BF16 or FP8 KV");
         require(r.spec == "off" || r.spec == "auto" || (r.spec == "dflash2" && w.draftLimit > 0),
                 "draft not available");
         require(!r.resident && r.memory != "pooled" && r.engram == "auto" && r.threshold == "auto",
@@ -54,13 +55,17 @@ struct Muse : LaunchDefaults {
     static void fit(Plan &p, const Request &r, const Weights &w) {
         if (p.prefix)
             p.args.push_back("--prefix");
-        p.dtype = "bf16";
+        const bool fp8 = r.kv == "fp8";
+        p.dtype = fp8 ? "fp8" : "bf16";
+        if (fp8)
+            p.arg("--kv-cache-dtype", p.dtype);
         p.precision = "fp8";
         p.fixed = w.fixed + 80;
         using namespace fastmuse;
         const Layout layout(p.batch, p.context, p.chunk, p.width);
         int m = layout.rows;
-        p.kv = mib(Size(p.batch) * 4 * KV * (GlobalLayers * p.context + (L - GlobalLayers) * layout.localKv));
+        p.kv = mib(Size(p.batch) * 2 * KV * ((fp8 ? 1 : 2) * GlobalLayers * p.context +
+                                             2 * (L - GlobalLayers) * layout.localKv));
         p.workspace = mib(Size(m) * 260000) + 512;
         p.graphs = 512;
         p.host = 1024 + Size(r.threads ? r.threads : 16) * 16;

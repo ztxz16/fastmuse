@@ -198,10 +198,10 @@ __global__ void embedQ8(const B *__restrict__ tokens, B *__restrict__ hidden, co
 }
 #endif
 __global__ void embed(const B *__restrict__ tokens, B *__restrict__ hidden, const Row *__restrict__ anchors,
-                      int width) {
+                      int width, const B *other) {
     int r = blockIdx.x;
     int id = r % width ? Mask : anchors[r / width].id;
-    const uint4 *src = reinterpret_cast<const uint4 *>(tokens + size_t(id) * H);
+    const uint4 *src = reinterpret_cast<const uint4 *>(embeddingRow(tokens, other, id));
     uint4 *dst = reinterpret_cast<uint4 *>(hidden + size_t(r) * H);
     for (int i = threadIdx.x; i < H / 8; i += blockDim.x)
         dst[i] = __ldg(src + i);
@@ -933,7 +933,7 @@ void propose(Device &d, int batch, int width) {
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
 #endif
     else
-        embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
+        embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width, d.model.otherEmbed);
     for (int li = 0; li < DraftLayers; ++li) {
         auto &l = w.layers[li];
         for (int j = 0; j < 2; j++) {

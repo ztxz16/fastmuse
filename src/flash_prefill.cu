@@ -1,10 +1,12 @@
 #include "device.cuh"
+#include <cuda_fp8.h>
 #include <attention/default_prefill_params.cuh>
 #include <attention/prefill.cuh>
 
 namespace fastmuse {
-void flashPrefill(B *packed, B *k, B *v, float *tmp, int rows, int keys, bool local, cudaStream_t stream) {
-    using Params = flashinfer::SinglePrefillParams<B, B, B>;
+template <typename Cache>
+void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, bool local, cudaStream_t stream) {
+    using Params = flashinfer::SinglePrefillParams<B, Cache, B>;
     // scatterQkv already applied Q/K normalization and local RoPE. Q remains
     // interleaved with K/V and the gate, while cache rows are contiguous NHD.
     Params p(packed, k, v, nullptr, reinterpret_cast<B *>(tmp), nullptr, nullptr, Q / D, KV / D, rows, keys,
@@ -19,4 +21,6 @@ void flashPrefill(B *packed, B *k, B *v, float *tmp, int rows, int keys, bool lo
     else
         launch(std::false_type{});
 }
+template void flashPrefill(B *, B *, B *, float *, int, int, bool, cudaStream_t);
+template void flashPrefill(B *, __nv_fp8_e4m3 *, __nv_fp8_e4m3 *, float *, int, int, bool, cudaStream_t);
 } // namespace fastmuse

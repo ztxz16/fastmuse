@@ -23,7 +23,7 @@
   "features": {
     "host": "cpu-only-fp8",
     "hybrid": "unsupported, separate CPU inference only",
-    "kv": "FP16 target KV on SM75, BF16 on SM80+, no tiered KV",
+    "kv": "FP16 target KV on SM75, BF16 on SM80+, optional FP8 E4M3 for global layers, no tiered KV",
     "draft": "DFlash2 on CUDA, fixed or adaptive lookahead",
     "parallel": "CLI TP2 subject to P2P and format, single GPU Hub",
     "loading": "in-place CPU conversion, double-buffered CUDA DMA"

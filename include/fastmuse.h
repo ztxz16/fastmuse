@@ -4,7 +4,7 @@
 #include <memory>
 #include <string_view>
 namespace fastmuse {
-constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 131072, MaxLookahead = 15;
+constexpr int Vocab = 202048, MaxBatch = 64, MaxContext = 1 << 20, MaxLookahead = 15;
 struct Config {
     const char *model = nullptr;
     const char *draft = nullptr;
@@ -14,6 +14,7 @@ struct Config {
     bool window = true, graphs = true, cpu = false, prefix = false;
     const char *mmproj = nullptr;
     bool adaptiveDraft = false; // Treat lookahead as a cap. Requires a draft.
+    bool fp8Kv = false; // E4M3 storage for the target's full-attention layers only.
 };
 struct Row {
     int id, slot, pos, feature = -1;

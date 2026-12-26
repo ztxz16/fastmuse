@@ -150,6 +150,12 @@ struct Engine::Impl {
         GPU(cudaMemcpyAsync(d.t.indices, host.indices, total * sizeof(int), cudaMemcpyHostToDevice, stream));
         plan.warmMs[index] = warmStep(capture ? &plan.graphs[index] : nullptr, [&] { draft(n, width); });
     }
+    void planCache(Allocation &pool, Layer &l, int i, int channels) {
+        l.cap = localLayer(i) ? layout.localKv : config.context;
+        l.fp8 = config.fp8Kv && !localLayer(i);
+        size_t elements = size_t(config.batch) * l.cap * channels;
+        l.cache = pool.take<B>(elements * (l.fp8 ? 1 : 2));
+    }
     void plan() {
         auto &c = config;
         auto &a = d.t;
@@ -173,13 +179,12 @@ struct Engine::Impl {
             auto &l = d.model.layer[i];
             // Keep enough tail space for a whole chunk. Later positions in a
             // batched append must not overwrite the first query's window.
-            l.cap = localLayer(i) ? layout.localKv : c.context;
             int channels = KV;
 #ifdef FASTMUSE_SM75
             if (d.sent)
                 channels /= 2;
 #endif
-            l.cache = space.take<B>(size_t(c.batch) * l.cap * 2 * channels);
+            planCache(space, l, i, channels);
         }
         if (c.peer >= 0 && !d.sent && !d.gg.start)
             a.q = space.take<B>(m * F);
@@ -300,11 +305,8 @@ struct Engine::Impl {
                 peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
                 peer.t.softcapTable = peerSpace.take<float>(65536);
                 peer.t.cappedOrder = peerSpace.take<uint16_t>(65536);
-                for (int i = 0; i < L; ++i) {
-                    auto &l = peer.model.layer[i];
-                    l.cap = localLayer(i) ? layout.localKv : config.context;
-                    l.cache = peerSpace.take<B>(size_t(config.batch) * l.cap * KV);
-                }
+                for (int i = 0; i < L; ++i)
+                    planCache(peerSpace, peer.model.layer[i], i, KV / 2);
                 if (config.draft) {
                     for (auto &l : peer.draft.layers)
                         l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
@@ -319,6 +321,9 @@ struct Engine::Impl {
 #endif
         };
         allocate();
+        size_t available, total;
+        GPU(cudaMemGetInfo(&available, &total));
+        require(peerSpace.used <= available, "Insufficient peer GPU memory. Reduce batch, context or chunk");
         peerSpace.reserve();
         allocate();
 #ifdef FASTMUSE_SM75
@@ -363,6 +368,7 @@ struct Engine::Impl {
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
+        require(!c.fp8Kv || !c.cpu, "FP8 KV requires CUDA");
         const GGFiles files(c);
         if (files.target)
             d.gg.target = GGLayout::Native;

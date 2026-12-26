@@ -41,6 +41,16 @@ int main() try {
     require(argv[argc] == nullptr && arg("--serve") == "18321" && arg("--model-name") == "fastmuse" &&
                 arg("--batch") == "2" && arg("--draft") == "draft" && arg("--lookahead") == "7",
             "native argument mismatch");
+    auto fp8 = r;
+    fp8.kv = "fp8";
+    auto compact = search<Muse>(fp8, w, gpu, host);
+    require(!compact.empty(), "missing FP8 KV plan");
+    const auto &plan = compact.front();
+    // Only the 13 global target layers shrink. Local and draft windows are unchanged.
+    require(plan.dtype == "fp8" && plan.kv + 104 == plans.front().kv && plan.draft == plans.front().draft,
+            "FP8 KV budget mismatch");
+    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, fp8, compact, 0);
+    require(arg("--kv-cache-dtype") == "fp8", "missing native FP8 KV argument");
     auto checkDraft = [&](Request request) {
         auto choices = search<Muse>(request, w, gpu, host);
         mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, request, choices, 0);

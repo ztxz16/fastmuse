@@ -73,13 +73,14 @@ __global__ __launch_bounds__(1024) void embedNorm2(B *__restrict__ hidden, B *__
 #endif
 template <bool Half = false, bool Q8 = false, bool Q8Out = false, bool PackHalf = false>
 __global__ void rms(const B *in, void *out, const float *w, const int *indices, const Row *rows,
-                    const B *features = nullptr, int limit = 0, B *mirror = nullptr, int m = 0) {
+                    const B *features = nullptr, int limit = 0, B *mirror = nullptr, int m = 0,
+                    const B *otherEmbed = nullptr) {
     const int r = blockIdx.x, base = indices ? indices[r] : rows ? rows[r].id : r;
     __shared__ float partial[32];
 #ifdef FASTMUSE_SM75
     __shared__ __align__(16) __half2 q8Buf[Q8Out ? H / 2 : 1];
 #endif
-    const auto *src = Q8 ? nullptr : (const MusePair *)(in + size_t(base) * H);
+    const auto *src = Q8 ? nullptr : reinterpret_cast<const MusePair *>(embeddingRow(in, otherEmbed, base));
     auto *dst = (MusePair *)((B *)out + size_t(r) * H);
     if (rows && rows[r].feature >= 0)
         src = (const MusePair *)(features + (size_t(rows[r].slot) * limit + rows[r].feature) * H);
@@ -252,7 +253,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
 #endif
         rms<false><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
-                                                d.vision.features, d.vision.limit);
+                                                d.vision.features, d.vision.limit, nullptr, 0, model.otherEmbed);
     };
 #ifdef FASTMUSE_SM75
     if (d.sent && (d.nvTarget || blockFp8(d)) && m <= turingRowLimit(d)) {

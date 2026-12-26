@@ -10,6 +10,11 @@
 #endif
 
 namespace fastmuse {
+__device__ __forceinline__ const B *embeddingRow(const B *table, const B *other, int id) {
+    if (other && id >= Vocab / 2)
+        return other + size_t(id - Vocab / 2) * H;
+    return table + size_t(id) * H;
+}
 #ifdef FASTMUSE_SM75
 // Round-to-nearest-even IEEE-754 BF16 <-> FP32 bit conversions.
 __device__ __forceinline__ float bf16ToFloatFast(uint16_t u) {

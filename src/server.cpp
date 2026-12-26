@@ -36,8 +36,8 @@ struct Client {
     Clock::time_point touched{};
     fhv1::Timing timing;
     Sampling sampler;
-    void allocate(bool media) {
-        in.allocate(media ? 16 * MiB : MiB);
+    void allocate(bool media, size_t inputBytes) {
+        in.allocate(media ? 16 * MiB : inputBytes);
         out.allocate(4 * MiB);
         text.allocate(MiB);
         reason.allocate(MiB);
@@ -179,9 +179,11 @@ struct Server {
     Server(Config cfg, Tokenizer &t, View name)
         : c(cfg), codec(t), engine(cfg), media(engine, c.media), model(name), clients(c.batch + 12),
           events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(c.chunk) {
+        // Reserve before seal. Long chat requests include UTF-8 and JSON overhead.
+        size_t inputBytes = std::max(MiB, size_t(c.context) * 8);
         for (auto &client : clients)
-            client.allocate(c.media > 0);
-        prompt.allocate(2 * MiB);
+            client.allocate(c.media > 0, inputBytes);
+        prompt.allocate(inputBytes + MiB);
         args.allocate(2 * MiB);
         calls.allocate(2 * MiB);
         metrics.capacity = int64_t(c.context) * c.batch;

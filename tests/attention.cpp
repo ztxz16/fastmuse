@@ -1,11 +1,13 @@
 #include "core.h"
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 using namespace fastmuse;
 
 namespace {
 // Zero Q and K give an exact uniform distribution. Put impulses on both
 // sides of each mask boundary so even a one-token error changes the result.
+template <typename Cache>
 bool checkMask(bool local) {
     constexpr int n = AttentionPrefillMin, start = 2 * Window + 17;
     constexpr int pulses[] = {start - Window, start - Window + 1, start - 1, start + 1, start + n - 1};
@@ -13,11 +15,12 @@ bool checkMask(bool local) {
     d.batch = 2;
     d.gg.target = GGLayout::Native;
     Layer l{};
+    l.fp8 = sizeof(Cache) == 1;
     l.cap = local ? Window + bucket(n) : start + n;
     auto &a = d.t;
     Allocation mem;
     auto plan = [&] {
-        l.cache = mem.take<B>(2 * d.batch * l.cap * KV);
+        l.cache = reinterpret_cast<B *>(mem.take<Cache>(2 * d.batch * l.cap * KV));
         a.row = mem.take<Row>(n);
         a.packed = mem.take<B>(n * Packed);
         a.attention = mem.take<B>(n * Q);
@@ -30,11 +33,6 @@ bool checkMask(bool local) {
     GPU(cudaMemset(mem.ptr, 0, mem.used));
     std::vector<Row> rows(n);
     // Packed V is BF16. Scatter converts it to the native cache representation.
-#ifdef FASTMUSE_SM75
-    using Cache = __half;
-#else
-    using Cache = B;
-#endif
     std::vector<Cache> history(l.cap * KV, Cache(0.f));
     std::vector<B> packed(n * Packed, B(0.f)), output(n * Q);
     for (int i = 0; i < n; ++i)
@@ -47,7 +45,7 @@ bool checkMask(bool local) {
             else
                 packed[(t - start) * Packed + Q + KV + j] = B(value);
         }
-    B *slot = l.cache + (d.batch + 1) * l.cap * KV;
+    auto *slot = reinterpret_cast<Cache *>(l.cache) + (d.batch + 1) * l.cap * KV;
     GPU(cudaMemcpy(slot, history.data(), history.size() * sizeof(Cache), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(a.row, rows.data(), n * sizeof(Row), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(a.packed, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
@@ -75,8 +73,9 @@ bool checkMask(bool local) {
 #ifdef FASTMUSE_SM75
 // Distinct impulses make slot aliasing visible. Exercise short and long
 // sequences together, including empty KV splits and a wrapped sliding window.
-bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true) {
-    const int starts[] = {count == 1 ? 65536 : 5 * Window + 13, 0, 30, 2 * Window + 17};
+bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true, bool fp8 = false,
+                bool prompt = false) {
+    const int starts[] = {count == 1 ? 131072 : 5 * Window + 13, 0, 30, 2 * Window + 17};
     // Two equal unaligned spans between a full group and a one-row tail.
     const int sizes[] = {513, 5, 5, 1};
     const int slots[] = {2, 0, 3, 1};
@@ -94,11 +93,12 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     d.batch = count;
     d.nvTarget = nv;
     Layer l{};
+    l.fp8 = fp8;
     l.cap = local ? Window + bucket(n) : starts[0] + n;
     auto &a = d.t;
     Allocation mem;
     auto plan = [&] {
-        l.cache = mem.take<B>(2 * d.batch * l.cap * channels);
+        l.cache = mem.take<B>((fp8 ? 1 : 2) * d.batch * l.cap * channels);
         a.row = mem.take<Row>(n);
         a.packed = mem.take<B>(n * stride);
         a.attention = mem.take<B>(n * Q);
@@ -111,14 +111,16 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     GPU(cudaMemset(mem.ptr, 0, mem.used));
     GPU(cudaMemset(a.blasSpace, 0xff, BlasBytes));
     std::vector<B> packed(n * stride, B(0.f));
+    // Keep slot impulses exactly representable, including the largest slot.
+    const float amplitude = fp8 ? 4.f : 256.f;
     for (int i = 0; i < n; ++i)
         if (!i || rows[i].slot != rows[i - 1].slot)
             for (int j = 0; j < channels; ++j)
-                packed[i * stride + 17 * channels + j] = B(256.f * (rows[i].slot + 1));
+                packed[i * stride + 17 * channels + j] = B(amplitude * (rows[i].slot + 1));
     GPU(cudaMemcpy(a.row, rows.data(), n * sizeof(Row), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(a.packed, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
-    AttentionBatch batch = width ? AttentionBatch{nullptr, nullptr, 0, width}
-                                 : AttentionBatch{rows.data(), ends, count};
+    AttentionBatch batch = width && !prompt ? AttentionBatch{nullptr, nullptr, 0, width}
+                                            : AttentionBatch{rows.data(), ends, count};
     if (shard)
         attendShard(d, l, n, local, a.attention, nullptr, batch);
     else
@@ -127,7 +129,7 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     GPU(cudaMemcpy(out.data(), a.attention, out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
     for (int i = 0; i < n; ++i) {
         int length = rows[i].pos + 1;
-        float ref = 128.f * (rows[i].slot + 1) / (local ? std::min(Window, length) : length);
+        float ref = .5f * amplitude * (rows[i].slot + 1) / (local ? std::min(Window, length) : length);
         for (int j = 0; j < 16 * channels; ++j) {
             float got = float(out[i * Q + j]);
             if (!std::isfinite(got) || std::fabs(got - ref) > .005f * ref) {
@@ -146,12 +148,27 @@ int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count)
         return 77;
+#ifdef FASTMUSE_SM75
+    using Native = __half;
+#else
+    using Native = B;
+#endif
+    if (!checkMask<__nv_fp8_e4m3>(false))
+        return 1;
     for (bool local : {false, true}) {
-        if (!checkMask(local))
+        if (!checkMask<Native>(local))
             return 1;
 #ifdef FASTMUSE_SM75
         if (!local && (!checkBatch(false, true, 8, 1) || !checkBatch(false, false, 1, 1)))
             return 1;
+        if (!local) {
+            for (int width : {1, 4, 8})
+                if (!checkBatch(false, true, width, 1, true, true))
+                    return 1;
+            for (int n : {5, 31, 128, 255})
+                if (!checkBatch(false, true, n, 1, true, true, true))
+                    return 1;
+        }
         // Exercise both TP formats with real slot boundaries up to 512 verification rows.
         for (bool nv : {false, true}) {
             for (int batch : {3, 4, 9, 17, 33, MaxBatch})
@@ -162,7 +179,8 @@ int main() {
         }
         for (bool shard : {false, true})
             for (int width : {0, 1, 4, 8, 16})
-                if (!checkBatch(local, shard, width))
+                if (!checkBatch(local, shard, width) ||
+                    (!local && !checkBatch(false, shard, width, 4, true, true)))
                     return 1;
 #endif
     }

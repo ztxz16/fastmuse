@@ -59,6 +59,7 @@ struct Layer {
     float *pre, *post, *ff, *out;
     B *cache;
     int cap;
+    bool fp8 = false;
 };
 struct DraftLayer {
     B *otherGate = nullptr, *otherDown = nullptr;
@@ -93,7 +94,7 @@ struct Vision {
 };
 struct Model {
     Layer layer[L]{};
-    B *embed = nullptr, *head = nullptr, *otherHead = nullptr;
+    B *embed = nullptr, *otherEmbed = nullptr, *head = nullptr, *otherHead = nullptr;
     float *norm = nullptr;
 };
 constexpr int SampleTop = 32;
