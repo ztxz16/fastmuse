@@ -10,18 +10,29 @@ __device__ __forceinline__ __half2 nvfp4ScaleMul64(uint8_t sByte) {
 
 // Move sign and magnitude into the high byte of each FP16 value for four pairs
 // at once. Interleave even/odd bytes before the same exact power-of-two scaling.
+template <bool Interleave = false>
 __device__ __forceinline__ void nvfp4Dequant8Fast(unsigned v, __half2 sc, uint4 &out) {
     unsigned lo = fp8Lop3Ea(v << 4, 0x80808080u, (v << 1) & 0x0e0e0e0eu);
     unsigned hi = fp8Lop3Ea(v, 0x80808080u, (v >> 3) & 0x0e0e0e0eu);
     auto pair = [&](unsigned bits) {
-        bits &= 0xff00ff00u;
+        if constexpr (!Interleave)
+            bits &= 0xff00ff00u;
         __half2 r = __hmul2(*reinterpret_cast<__half2 *>(&bits), sc);
         return *reinterpret_cast<unsigned *>(&r);
     };
-    out.x = pair(__byte_perm(lo, hi, 0x4000));
-    out.y = pair(__byte_perm(lo, hi, 0x5010));
-    out.z = pair(__byte_perm(lo, hi, 0x6020));
-    out.w = pair(__byte_perm(lo, hi, 0x7030));
+    if constexpr (Interleave) {
+        // Interleave the high bytes first, then insert zeros with the same two selectors.
+        unsigned a = __byte_perm(lo, hi, 0x5140), b = __byte_perm(lo, hi, 0x7362);
+        out.x = pair(__byte_perm(a, 0, 0x1404));
+        out.y = pair(__byte_perm(a, 0, 0x3424));
+        out.z = pair(__byte_perm(b, 0, 0x1404));
+        out.w = pair(__byte_perm(b, 0, 0x3424));
+    } else {
+        out.x = pair(__byte_perm(lo, hi, 0x4000));
+        out.y = pair(__byte_perm(lo, hi, 0x5010));
+        out.z = pair(__byte_perm(lo, hi, 0x6020));
+        out.w = pair(__byte_perm(lo, hi, 0x7030));
+    }
 }
 
 // Embedding lookup + RMSNorm directly from native NVFP4 embed_tokens (416 thr = 416 groups of 16 = 6656).
@@ -357,6 +368,28 @@ struct NormStage {
     }
 };
 
+// Each step consumes two groups of 16 weights. Interleave activation loads with MMA
+// instructions while keeping the original FP32 accumulation order.
+__device__ __forceinline__ void nvfp4ProjectionStep(float *acc, uint4 w, uint16_t scales, const B *x) {
+    auto load = [&](int i) { return __ldg(reinterpret_cast<const uint4 *>(x) + i); };
+    auto dot = [&](uint4 a, unsigned bits, __half2 sc) {
+        uint4 b;
+        nvfp4Dequant8Fast<true>(bits, sc, b);
+        mma8(acc, make_uint2(a.x, a.y), make_uint2(b.x, b.y));
+        mma8(acc, make_uint2(a.z, a.w), make_uint2(b.z, b.w));
+    };
+    uint4 a0 = load(0), a1 = load(1);
+    // Same conversion as nvfp4ScaleMul64, one E4M3 scale per half lane.
+    unsigned packed = __byte_perm(scales, 0, 0x1404);
+    unsigned h = fp8Lop3Ea(packed, 0x80008000u, (packed >> 1) & 0x3f803f80u);
+    __half2 pair = __hmul2(*reinterpret_cast<__half2 *>(&h), __float2half2_rn(16384.f));
+    dot(a0, w.x, __low2half2(pair));
+    uint4 a2 = load(2), a3 = load(3);
+    dot(a1, w.y, __low2half2(pair));
+    dot(a2, w.z, __high2half2(pair));
+    dot(a3, w.w, __high2half2(pair));
+}
+
 // Eight warps reduce disjoint K stripes with the original FP32 addition order.
 template <bool Product, bool TwoCols, int Fixed, int Rows, int MinBlocks = 3, bool Push = false,
           bool Gather = false, bool StripedQkv = false>
@@ -419,73 +452,109 @@ __global__ __launch_bounds__(256, MinBlocks) void batchDotNVFP4(
             return __ldg(p);
         return loadStreaming(p);
     };
-    // TP4 O and Down stream a single eight-column tile per block.
     constexpr bool shard = !TwoCols && Rows == 8 && !Product;
     constexpr bool unroll2 =
         Gather || (shard && Fixed == Q) || wideDown || (Rows == 8 && Fixed == H && TwoCols);
-#pragma unroll(shard &&Fixed == F ? 4 : unroll2 ? 2 : 1)
-    for (int offset = warp * 128 + octet * 32; offset < Fixed; offset += Warps * 128) {
-        const int pos = striped ? (offset & ~63) * 8 + (offset & 63) : offset;
-        uint4 wb0 = readWeight(reinterpret_cast<const uint4 *>(wPtr0 + (pos >> 1)));
-        uint16_t sb0 = __ldg(reinterpret_cast<const uint16_t *>(sPtr0 + (pos >> 4)));
-        uint4 wb1{};
-        uint16_t sb1 = 0;
-        if constexpr (Parts == 2) {
-            wb1 = readWeight(reinterpret_cast<const uint4 *>(wPtr1 + (offset >> 1)));
-            sb1 = __ldg(reinterpret_cast<const uint16_t *>(sPtr1 + (offset >> 4)));
+    // TP4 uses the striped layout for QKVG and a single output tile with peer writes for O.
+    // Keep a compact loop for the 2..8 row verification kernels to limit instruction cache pressure.
+    constexpr bool projection = shard && (StripedQkv || (Fixed == Q && Push));
+    if constexpr (projection) {
+        constexpr int step = Warps * 128, weightStep = StripedQkv ? step * 8 : step;
+        const int first = warp * 128 + octet * 32;
+        const int pos = StripedQkv ? (first & ~63) * 8 + (first & 63) : first;
+        const B *row = x + row0 * Fixed;
+#pragma unroll 1
+        for (int it = 0; it < (Fixed + step - 1) / step; ++it) {
+            // For K = 6656 only four warps have a final 128-element stripe.
+            if constexpr (Fixed % step != 0) {
+                if (it == Fixed / step && warp >= (Fixed % step) / 128)
+                    break;
+            }
+            const int k = pos + it * weightStep;
+            uint4 wb = loadStreaming(wPtr0 + (k >> 1));
+            uint16_t sb = __ldg(reinterpret_cast<const uint16_t *>(sPtr0 + (k >> 4)));
+            nvfp4ProjectionStep(acc[0][0], wb, sb, row + first + it * step);
         }
-        const B *xp0 = x + row0 * Fixed + offset;
-        const B *xp1 = (Tiles == 2) ? (x + row1 * Fixed + offset) : nullptr;
-        auto doHalf = [&](unsigned w0a, unsigned w0b, uint8_t s0b, unsigned w1a, unsigned w1b, uint8_t s1b,
-                          int dOff) {
-            __half2 sc0 = nvfp4ScaleMul64(s0b);
-            __half2 sc1{};
-            if constexpr (Parts == 2)
-                sc1 = nvfp4ScaleMul64(s1b);
-            auto do8 = [&](unsigned u0, unsigned u1, int subOff) {
-                uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xp0 + dOff + subOff));
-                uint4 a1;
-                if constexpr (Tiles == 2)
-                    a1 = __ldg(reinterpret_cast<const uint4 *>(xp1 + dOff + subOff));
-                uint4 b;
-                nvfp4Dequant8Fast(u0, sc0, b);
-                mma8(acc[0][0], make_uint2(a0.x, a0.y), make_uint2(b.x, b.y));
-                mma8(acc[0][0], make_uint2(a0.z, a0.w), make_uint2(b.z, b.w));
-                if constexpr (Tiles == 2) {
-                    mma8(acc[1][0], make_uint2(a1.x, a1.y), make_uint2(b.x, b.y));
-                    mma8(acc[1][0], make_uint2(a1.z, a1.w), make_uint2(b.z, b.w));
-                }
-                if constexpr (Parts == 2) {
-                    nvfp4Dequant8Fast(u1, sc1, b);
-                    mma8(acc[0][1], make_uint2(a0.x, a0.y), make_uint2(b.x, b.y));
-                    mma8(acc[0][1], make_uint2(a0.z, a0.w), make_uint2(b.z, b.w));
+    } else {
+#pragma unroll(shard &&Fixed == F ? 4 : unroll2 ? 2 : 1)
+        for (int offset = warp * 128 + octet * 32; offset < Fixed; offset += Warps * 128) {
+            const int pos = striped ? (offset & ~63) * 8 + (offset & 63) : offset;
+            uint4 wb0 = readWeight(reinterpret_cast<const uint4 *>(wPtr0 + (pos >> 1)));
+            uint16_t sb0 = __ldg(reinterpret_cast<const uint16_t *>(sPtr0 + (pos >> 4)));
+            uint4 wb1{};
+            uint16_t sb1 = 0;
+            if constexpr (Parts == 2) {
+                wb1 = readWeight(reinterpret_cast<const uint4 *>(wPtr1 + (offset >> 1)));
+                sb1 = __ldg(reinterpret_cast<const uint16_t *>(sPtr1 + (offset >> 4)));
+            }
+            const B *xp0 = x + row0 * Fixed + offset;
+            const B *xp1 = (Tiles == 2) ? (x + row1 * Fixed + offset) : nullptr;
+            auto doHalf = [&](unsigned w0a, unsigned w0b, uint8_t s0b, unsigned w1a, unsigned w1b, uint8_t s1b,
+                              int dOff) {
+                __half2 sc0 = nvfp4ScaleMul64(s0b);
+                __half2 sc1{};
+                if constexpr (Parts == 2)
+                    sc1 = nvfp4ScaleMul64(s1b);
+                auto do8 = [&](unsigned u0, unsigned u1, int subOff) {
+                    uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xp0 + dOff + subOff));
+                    uint4 a1;
+                    if constexpr (Tiles == 2)
+                        a1 = __ldg(reinterpret_cast<const uint4 *>(xp1 + dOff + subOff));
+                    uint4 b;
+                    nvfp4Dequant8Fast(u0, sc0, b);
+                    mma8(acc[0][0], make_uint2(a0.x, a0.y), make_uint2(b.x, b.y));
+                    mma8(acc[0][0], make_uint2(a0.z, a0.w), make_uint2(b.z, b.w));
                     if constexpr (Tiles == 2) {
-                        mma8(acc[1][1], make_uint2(a1.x, a1.y), make_uint2(b.x, b.y));
-                        mma8(acc[1][1], make_uint2(a1.z, a1.w), make_uint2(b.z, b.w));
+                        mma8(acc[1][0], make_uint2(a1.x, a1.y), make_uint2(b.x, b.y));
+                        mma8(acc[1][0], make_uint2(a1.z, a1.w), make_uint2(b.z, b.w));
                     }
-                }
+                    if constexpr (Parts == 2) {
+                        nvfp4Dequant8Fast(u1, sc1, b);
+                        mma8(acc[0][1], make_uint2(a0.x, a0.y), make_uint2(b.x, b.y));
+                        mma8(acc[0][1], make_uint2(a0.z, a0.w), make_uint2(b.z, b.w));
+                        if constexpr (Tiles == 2) {
+                            mma8(acc[1][1], make_uint2(a1.x, a1.y), make_uint2(b.x, b.y));
+                            mma8(acc[1][1], make_uint2(a1.z, a1.w), make_uint2(b.z, b.w));
+                        }
+                    }
+                };
+                do8(w0a, w1a, 0);
+                do8(w0b, w1b, 8);
             };
-            do8(w0a, w1a, 0);
-            do8(w0b, w1b, 8);
-        };
-        doHalf(wb0.x, wb0.y, uint8_t(sb0 & 0xffu), wb1.x, wb1.y, uint8_t(sb1 & 0xffu), 0);
-        doHalf(wb0.z, wb0.w, uint8_t(sb0 >> 8), wb1.z, wb1.w, uint8_t(sb1 >> 8), 16);
+            doHalf(wb0.x, wb0.y, uint8_t(sb0 & 0xffu), wb1.x, wb1.y, uint8_t(sb1 & 0xffu), 0);
+            doHalf(wb0.z, wb0.w, uint8_t(sb0 >> 8), wb1.z, wb1.w, uint8_t(sb1 >> 8), 16);
+        }
     }
 
-    __shared__ float sums[Parts][Warps][Rows * 8];
+    // Store adjacent projection results as float2. Pad each warp row by one pair.
+    __shared__ __align__(8) float sums[Parts][Warps][Rows * 8 + (projection ? 2 : 0)];
+    if constexpr (projection) {
 #pragma unroll
-    for (int p = 0; p < Parts; ++p)
+        for (int i = 0; i < 8; i += 2) {
+            float a = acc[0][0][i], b = acc[0][0][i + 1];
+            a += __shfl_xor_sync(0xffffffffu, a, 4);
+            a += __shfl_xor_sync(0xffffffffu, a, 8);
+            b += __shfl_xor_sync(0xffffffffu, b, 4);
+            b += __shfl_xor_sync(0xffffffffu, b, 8);
+            int rr = (r & 5) + (i & 2), cc = (r & 2) + (i & 4);
+            if (octet == 0)
+                *reinterpret_cast<float2 *>(&sums[0][warp][rr * 8 + cc]) = make_float2(a, b);
+        }
+    } else {
 #pragma unroll
-        for (int t = 0; t < Tiles; ++t)
+        for (int p = 0; p < Parts; ++p)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float v = acc[t][p][i];
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                int rr = (r & 5) + (i & 2), cc = (r & 2) + (i & 5);
-                if (octet == 0)
-                    sums[p][warp][t * 64 + rr * 8 + cc] = v;
-            }
+            for (int t = 0; t < Tiles; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float v = acc[t][p][i];
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    int rr = (r & 5) + (i & 2), cc = (r & 2) + (i & 5);
+                    if (octet == 0)
+                        sums[p][warp][t * 64 + rr * 8 + cc] = v;
+                }
+    }
     __syncthreads();
     const float scFinal = scale2 * 256.f;
     int i = threadIdx.x, rr = blockIdx.y * Rows + (i >> 3);
