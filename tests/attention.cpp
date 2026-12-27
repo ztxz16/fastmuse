@@ -151,6 +151,86 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     }
     return true;
 }
+#if FASTMUSE_SM >= 80
+// The draft sees all proposed tokens, but the left edge of its window
+// advances with the query. Exercise both a wrapped history and empty splits.
+bool checkDraft(int batch, int width, bool shard) {
+    const int m = batch * width, heads = shard ? 16 : 32;
+    const int kv = heads / 4 * D, stride = heads * D + 2 * kv;
+    const int cap = batch == 2 ? Window + width + 3 : 48;
+    std::vector<Row> anchors(batch);
+    std::vector<B> packed(m * stride, B(0.f)), cache(size_t(batch) * cap * 2 * kv, B(0.f));
+    for (int b = 0; b < batch; ++b) {
+        const int pos = batch == 2 && b ? 2 * cap + 9 : b % 31;
+        anchors[b] = {1, batch - 1 - b, pos};
+        for (int i = 0; i < width; i++)
+            for (int h = 0; h < heads; h++)
+                packed[(b * width + i) * stride + h * D + (i * 11 + h * 7) % D] = B(float((h % 3) + 1));
+        for (int j = std::max(0, pos - Window + 1); j < pos + width; j++) {
+            auto *k = j < pos ? cache.data() + (size_t(anchors[b].slot) * cap + j % cap) * 2 * kv
+                              : packed.data() + (b * width + j - pos) * stride + heads * D;
+            for (int h = 0; h < heads / 4; h++) {
+                for (int d = 0; d < D; d++) {
+                    k[h * D + d] = B(float((j * 5 + h + d) % 7 - 3));
+                    k[kv + h * D + d] = B(float((j + 3 * h + 5 * d) % 13 - 6));
+                }
+                if (j == pos - Window + 1 || j == pos + width - 1)
+                    k[kv + h * D] = B(128.f);
+            }
+        }
+    }
+    Allocation mem;
+    Device dev{};
+    B *x, *past, *y, *mirror;
+    Row *rows;
+    auto plan = [&] {
+        x = mem.take<B>(packed.size());
+        past = mem.take<B>(cache.size());
+        rows = mem.take<Row>(batch);
+        y = mem.take<B>(m * Q);
+        mirror = shard ? mem.take<B>(m * Q) : nullptr;
+        dev.t.blasSpace = mem.take<char>(BlasBytes);
+    };
+    plan();
+    mem.reserve();
+    plan();
+    GPU(cudaMemcpy(x, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
+    GPU(cudaMemcpy(past, cache.data(), cache.size() * sizeof(B), cudaMemcpyHostToDevice));
+    GPU(cudaMemcpy(rows, anchors.data(), batch * sizeof(Row), cudaMemcpyHostToDevice));
+    draftAttention(dev, x, past, rows, cap, width, m, y, mirror);
+    std::vector<B> got(m * Q), other(m * Q);
+    GPU(cudaMemcpy(got.data(), y, got.size() * sizeof(B), cudaMemcpyDeviceToHost));
+    if (shard)
+        GPU(cudaMemcpy(other.data(), mirror, other.size() * sizeof(B), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < m; r++)
+        for (int h = 0; h < heads; h++) {
+            const auto &row = anchors[r / width];
+            const int i = r % width, col = (i * 11 + h * 7) % D;
+            double sum = 0, v[3]{};
+            const int dims[] = {0, 43, D - 1};
+            for (int j = std::max(0, row.pos + i - Window + 1); j < row.pos + width; j++) {
+                const auto *k = j < row.pos ? cache.data() + (size_t(row.slot) * cap + j % cap) * 2 * kv
+                                            : packed.data() + (r - i + j - row.pos) * stride + heads * D;
+                k += h / 4 * D;
+                double weight = std::exp(double(h % 3 + 1) * float(k[col]) / std::sqrt(double(D)));
+                sum += weight;
+                for (int t = 0; t < 3; t++)
+                    v[t] += weight * float(k[kv + dims[t]]);
+            }
+            for (int t = 0; t < 3; t++) {
+                int idx = r * Q + h * D + dims[t];
+                double ref = v[t] / sum;
+                if (!(std::abs(float(got[idx]) - ref) <= .004 * std::abs(ref) + .0001) ||
+                    (shard && float(got[idx]) != float(other[idx]))) {
+                    std::fprintf(stderr, "Draft mismatch at row %d head %d channel %d: %.7g vs %.7g\n", r, h,
+                                 dims[t], float(got[idx]), ref);
+                    return false;
+                }
+            }
+        }
+    return true;
+}
+#endif
 } // namespace
 
 int main() {
@@ -165,6 +245,10 @@ int main() {
     if (!checkMask<__nv_fp8_e4m3>(false))
         return 1;
 #if FASTMUSE_SM >= 80
+    for (bool shard : {false, true})
+        if (!checkDraft(2, 15, shard) || !checkDraft(4, 16, shard) || !checkDraft(16, 8, shard) ||
+            !checkDraft(32, 8, shard) || !checkDraft(64, 8, shard))
+            return 1;
     if (!checkMask<B, 128>(true) || !checkMask<__nv_fp8_e4m3, 128>(false))
         return 1;
 #endif

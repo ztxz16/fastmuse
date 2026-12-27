@@ -880,56 +880,7 @@ __global__ __launch_bounds__(64, 3) void draftGroupedMma(const B *__restrict__ q
 }
 #endif
 #else
-template <bool Half = false>
-__global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, int cap, int width, B *out,
-                               B *mirror = nullptr) {
-    constexpr int kv = Half ? DraftKV / 2 : DraftKV, stride = Half ? DraftQKV / 2 : DraftQKV;
-    const int r = blockIdx.y, h = blockIdx.x, slot = r / width, warp = threadIdx.x / 32,
-              lane = threadIdx.x % 32;
-    const Row anchor = rows[slot];
-    const int start = max(0, anchor.pos + r % width - Window + 1), end = anchor.pos + width;
-    float q[4], acc[4] = {}, mx = -INFINITY, den = 0;
-    for (int j = 0; j < 4; j++)
-        q[j] = float(qkv[r * stride + h * D + lane + j * 32]);
-    for (int tok = start + warp; tok < end; tok += 4) {
-        const B *k = tok < anchor.pos ? cache + (size_t(anchor.slot) * cap + tok % cap) * 2 * kv
-                                      : qkv + (slot * width + tok - anchor.pos) * stride + (Half ? Q / 2 : Q);
-        k += (h / 4) * D + lane;
-        float dot = 0;
-        for (int j = 0; j < 4; j++)
-            dot += q[j] * float(k[32 * j]);
-        float score = sumWarp(dot) * 0.0883883476483f;
-        float newMax = fmaxf(mx, score), a = __expf(mx - newMax), p = __expf(score - newMax);
-        den = den * a + p;
-        for (int j = 0; j < 4; j++)
-            acc[j] = acc[j] * a + p * float(k[kv + 32 * j]);
-        mx = newMax;
-    }
-    __shared__ float val[4][128], stats[4][2];
-    if (!lane) {
-        stats[warp][0] = mx;
-        stats[warp][1] = den;
-    }
-    for (int j = 0; j < 4; j++)
-        val[warp][lane + j * 32] = acc[j];
-    __syncthreads();
-    int d = threadIdx.x;
-    mx = -INFINITY;
-    for (int w = 0; w < 4; w++)
-        mx = fmaxf(mx, stats[w][0]);
-    float sum = 0;
-    den = 0;
-    for (int w = 0; w < 4; w++) {
-        float a = __expf(stats[w][0] - mx);
-        sum += val[w][d] * a;
-        den += stats[w][1] * a;
-    }
-    B value = B(sum / den);
-    out[r * Q + h * D + d] = value;
-    if (Half)
-        mirror[r * Q + h * D + d] = value;
-}
-
+#include "draft_swa.cuh"
 #include "draft_pair.cuh"
 #endif
 #ifndef FASTMUSE_SM75
@@ -1088,7 +1039,10 @@ namespace {
 // Apply the CPU's soft cap before ranking. It can turn different raw
 // logits into ties. Stable radix order then preserves the token-ID tie
 // break both within and across tiles. The host still does top-p and RNG.
-constexpr int SampleTile = 4096, SampleTiles = (Vocab + SampleTile - 1) / SampleTile;
+// Keep 16 values per thread and double the tile width for K=64. Both
+// ranks together still fit the merge block and the attention scratch.
+constexpr int SampleThreads = 512, SampleTile = 16 * SampleThreads;
+constexpr int SampleTiles = (Vocab + SampleTile - 1) / SampleTile;
 constexpr int HalfSampleTiles = (Vocab / 2 + SampleTile - 1) / SampleTile;
 constexpr int HalfTiles = (Vocab / 2 + Tile - 1) / Tile;
 static_assert(2 * HalfSampleTiles * SampleTop * sizeof(Result) <= 32 * 130 * sizeof(float));
@@ -1098,10 +1052,12 @@ template <int K, int Size, bool Capped>
 __global__ void rankTile(const B *__restrict__ scores, const uint16_t *__restrict__ rank,
                          const float *__restrict__ table, Result *__restrict__ tiles, int cols = Vocab,
                          int stride = Vocab, int tokenOffset = 0, int tileOffset = 0, int totalTiles = 0) {
-    constexpr int Items = Size / 256;
-    static_assert(Size % 256 == 0 && Items % 8 == 0 && Size <= 65536);
+    constexpr int Threads = Capped ? SampleThreads : 256;
+    constexpr int Items = Size / Threads;
+    static_assert(K <= Threads);
+    static_assert(Size % Threads == 0 && Items % 8 == 0 && Size <= 65536);
     constexpr int Vecs = Items / 8;
-    using Sort = cub::BlockRadixSort<unsigned, 256, Items>;
+    using Sort = cub::BlockRadixSort<unsigned, Threads, Items>;
     __shared__ typename Sort::TempStorage storage;
     unsigned keys[Items];
     int base = blockIdx.x * Size;
@@ -1141,25 +1097,34 @@ __global__ void rankTile(const B *__restrict__ scores, const uint16_t *__restric
     }
 }
 } // namespace
+#if FASTMUSE_SM >= 80
+void draftAttention(Device &d, const B *qkv, const B *cache, const Row *rows, int cap, int width, int m, B *out,
+                    B *mirror) {
+    if (mirror)
+        draftSwa<true>(d, qkv, cache, rows, cap, width, m, out, mirror);
+    else
+        draftSwa<false>(d, qkv, cache, rows, cap, width, m, out);
+}
+#endif
 void shortlist(Device &d, int count) {
     auto &t = d.t;
     auto *tmp = reinterpret_cast<Result *>(t.partial);
     if (d.sent) {
         auto &peer = *d.peer;
         forkPeer(d);
-        rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), 256, 0, peer.stream>>>(
+        rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), SampleThreads, 0, peer.stream>>>(
             peer.t.scores, peer.t.cappedOrder, peer.t.softcapTable, tmp, Vocab / 2, Vocab / 2, Vocab / 2,
             HalfSampleTiles, 2 * HalfSampleTiles);
         GPU(cudaSetDevice(d.device));
-        rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), 256, 0, d.stream>>>(
+        rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), SampleThreads, 0, d.stream>>>(
             t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, FASTMUSE_SM >= 80 ? Vocab / 2 : Vocab, 0,
             0, 2 * HalfSampleTiles);
         joinPeer(d);
         mergeTop<2 * HalfSampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
         return;
     }
-    rankTile<SampleTop, SampleTile, true>
-        <<<dim3(SampleTiles, count), 256, 0, d.stream>>>(t.scores, t.cappedOrder, t.softcapTable, tmp);
+    rankTile<SampleTop, SampleTile, true><<<dim3(SampleTiles, count), SampleThreads, 0, d.stream>>>(
+        t.scores, t.cappedOrder, t.softcapTable, tmp);
     mergeTop<SampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
 }
 void draftPlan(Device &d, Allocation &space, const Layout &layout) {
@@ -1703,8 +1668,7 @@ void propose(Device &d, int batch, int width) {
                             a.packed, l.cache, w.anchors, w.capacity, width, a.attention, nullptr);
                     }
 #else
-                    draftAttention<><<<dim3(32, m), 128, 0, stream>>>(a.packed, l.cache, w.anchors, w.capacity,
-                                                                      width, a.attention);
+                    draftAttention(d, a.packed, l.cache, w.anchors, w.capacity, width, m, a.attention);
 #endif
                     densePair(d, a.attention, l.o, l.otherO, a.proj, m, H, Q);
                 }

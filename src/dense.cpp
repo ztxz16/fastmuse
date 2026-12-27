@@ -17,7 +17,7 @@ struct Plan {
     cublasLtMatrixLayoutOpaque_t a{}, b{}, c{};
     cublasLtMatmulDescOpaque_t op{};
     cublasLtMatmulAlgo_t algo{};
-    bool init(cublasLtHandle_t h, int rows, int cols, int inner, int stride = 0) {
+    bool init(cublasLtHandle_t h, int rows, int cols, int inner, int stride = 0, bool nv = false) {
         m = rows;
         n = cols;
         k = inner;
@@ -26,10 +26,13 @@ struct Plan {
             GPU(cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, tokens, k));
             GPU(cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, n, tokens, stride ? stride : n));
         };
-        // The narrow down-projection panels benefit from wider tiles once
+        // Down and attention projections benefit from wider tiles once
         // there are enough token rows to fill the GPU. Only hint the search.
         // Validate with the actual shape below and keep split-K disabled.
-        const int panelHint = k == F && m > 512 ? 16384 : 4096;
+        const bool wide = ((k == F || k == Q) && m > 512) || (n == Packed / 2 && m >= 2048);
+        // Short NVFP4 panels need more thread blocks, especially Gate/Up.
+        const bool small = nv && m <= 512;
+        const int panelHint = small ? (k == H && n == F / 2 ? 128 : 256) : (wide ? 16384 : 4096);
         layout(stride ? panelHint : m);
         GPU(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t trans = CUBLAS_OP_T;
@@ -120,7 +123,7 @@ cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int str
         return nullptr;
     auto &graph = store.prefill[key];
     Plan p;
-    if (p.init(store.handle, m, n, k, stride))
+    if (p.init(store.handle, m, n, k, stride, d.nvTarget))
         p.launch(d, x, static_cast<B *>(d.t.blasSpace), y, &graph);
     return graph;
 }

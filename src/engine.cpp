@@ -18,6 +18,27 @@ void *allocateCpu(size_t bytes) {
 }
 void releaseCpu(void *ptr, size_t bytes) { flrt::host::release(ptr, bytes); }
 
+void buildSamplingTables(float *caps, uint16_t *order) {
+    for (unsigned i = 0; i < 65536; i++) {
+        uint32_t bits = i << 16;
+        float value;
+        memcpy(&value, &bits, sizeof(value));
+        caps[i] = softcap(value);
+    }
+    // Enumerate non-NaN BF16 values from -inf to +inf. Assign the
+    // same key to ties *after* the CPU's tanh. Key zero is padding.
+    float prev = -INFINITY;
+    unsigned key = 0;
+    for (int i = 0x7f; i <= 0xff80; ++i) {
+        unsigned bits = i < 0x8000 ? i ^ 0xffff : i ^ 0x8000;
+        require(caps[bits] >= prev, "Non-monotone softcap");
+        if (caps[bits] > prev)
+            ++key;
+        order[bits] = key;
+        prev = caps[bits];
+    }
+}
+
 int sample(Sampling &, Result *, int);
 using Clock = std::chrono::steady_clock;
 struct Engine::Impl {
@@ -493,25 +514,8 @@ struct Engine::Impl {
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
         GPU(cudaMallocHost((void **)&host.choices, sizeof(Result) * SampleTop * layout.outputs));
         std::vector<float> caps(65536);
-        for (unsigned i = 0; i < caps.size(); i++) {
-            uint32_t bits = i << 16;
-            float value;
-            memcpy(&value, &bits, sizeof(value));
-            caps[i] = softcap(value);
-        }
-        // Enumerate non-NaN BF16 values from -inf to +inf. Assign the
-        // same key to ties *after* the CPU's tanh. Key zero is padding.
         std::vector<uint16_t> order(65536);
-        float prev = -INFINITY;
-        unsigned key = 0;
-        for (int i = 0x7f; i <= 0xff80; ++i) {
-            unsigned bits = i < 0x8000 ? i ^ 0xffff : i ^ 0x8000;
-            require(caps[bits] >= prev, "Non-monotone softcap");
-            if (caps[bits] > prev)
-                ++key;
-            order[bits] = key;
-            prev = caps[bits];
-        }
+        buildSamplingTables(caps.data(), order.data());
         GPU(cudaMemcpyAsync(d.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
                             cudaMemcpyHostToDevice, d.stream));
         GPU(cudaMemcpyAsync(d.t.softcapTable, caps.data(), caps.size() * sizeof(float), cudaMemcpyHostToDevice,

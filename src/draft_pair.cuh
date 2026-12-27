@@ -59,9 +59,8 @@ static void draftBlock(Device &d, int index, int m, int width, bool ffn) {
             positions<false, true><<<dim3(m, 6), 128, 0, r.stream>>>(a.packed, l.qnorm, l.knorm, nullptr,
                                                                      w.anchors, w.capacity, width);
             int offset = right ? Q / 2 : 0;
-            draftAttention<true><<<dim3(16, m), 128, 0, r.stream>>>(
-                a.packed, r.draft.layers[index].cache, w.anchors, w.capacity, width, a.attention + offset,
-                other.t.attention + offset);
+            draftAttention(r, a.packed, r.draft.layers[index].cache, w.anchors, w.capacity, width, m,
+                           a.attention + offset, other.t.attention + offset);
         }
     };
     forkPeer(d);

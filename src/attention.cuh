@@ -283,12 +283,8 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     __shared__ union {
         __nv_bfloat16 vTile[4][16][136];
         struct {
-#ifdef FASTMUSE_SM75
             // Avoid bank conflicts in the inter-warp reduction.
             float o[2][16][136];
-#else
-            float o[2][16][128];
-#endif
             float m[4][16];
             float l[4][16];
         } red;
@@ -334,53 +330,35 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             qReg[idx + 3][2] = q0b.w;
             qReg[idx + 3][3] = q1b.w;
         }
-#ifdef FASTMUSE_SM75
-        int ringStart = kvStart % capacity;
+        // Resolve the wrap once per query. Masked tile lanes use the
+        // last valid address so that K and V loads remain unconditional.
+        const int ringStart = kvStart % capacity;
         auto getKvOffset = [&](int tok) -> size_t {
-            int rel = tok - kvStart + ringStart;
+            int rel = tree::location(rows[b], tok) - kvStart + ringStart;
             if (rel >= capacity)
                 rel -= capacity;
             return (slotOffset + rel) * tokElemStride + kvhOff;
         };
-#else
-        auto getKvOffset = [&](int tok) -> size_t {
-            return (slotOffset + tree::location(rows[b], tok) % capacity) * tokElemStride + kvhOff;
-        };
-#endif
         const int vRow = lane & 15;
         for (int tile = tileStart + warp; tile < tileEnd; tile += 4) {
             const int baseTok = kvStart + tile * 16;
             float sA[4] = {}, sB[4] = {};
             int tokA = baseTok + g, tokB = baseTok + 8 + g;
-#ifdef FASTMUSE_SM75
             size_t offA = getKvOffset(min(tokA, kvLen - 1));
             size_t offB = getKvOffset(min(tokB, kvLen - 1));
-#else
-            size_t offA = (tokA < kvLen) ? getKvOffset(tokA) : 0;
-            size_t offB = (tokB < kvLen) ? getKvOffset(tokB) : 0;
-#endif
+
 #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
                 int kOff = kh * 64 + t * 16;
-#ifdef FASTMUSE_SM75
                 uint4 k0a = loadKv<CacheKV>(pagedK + offA + kOff);
                 uint4 k0b = loadKv<CacheKV>(pagedK + offA + kOff + 8);
-#else
-                uint4 k0a = (tokA < kvLen) ? loadKv<false>(pagedK + offA + kOff) : make_uint4(0, 0, 0, 0);
-                uint4 k0b = (tokA < kvLen) ? loadKv<false>(pagedK + offA + kOff + 8) : make_uint4(0, 0, 0, 0);
-#endif
                 int idx = kh * 4;
                 MuseAttnMmaBf16F32(sA, qReg[idx + 0], k0a.x, k0a.y);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 1], k0a.z, k0a.w);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 2], k0b.x, k0b.y);
                 MuseAttnMmaBf16F32(sA, qReg[idx + 3], k0b.z, k0b.w);
-#ifdef FASTMUSE_SM75
                 uint4 k1a = loadKv<CacheKV>(pagedK + offB + kOff);
                 uint4 k1b = loadKv<CacheKV>(pagedK + offB + kOff + 8);
-#else
-                uint4 k1a = (tokB < kvLen) ? loadKv<false>(pagedK + offB + kOff) : make_uint4(0, 0, 0, 0);
-                uint4 k1b = (tokB < kvLen) ? loadKv<false>(pagedK + offB + kOff + 8) : make_uint4(0, 0, 0, 0);
-#endif
                 MuseAttnMmaBf16F32(sB, qReg[idx + 0], k1a.x, k1a.y);
                 MuseAttnMmaBf16F32(sB, qReg[idx + 1], k1a.z, k1a.w);
                 MuseAttnMmaBf16F32(sB, qReg[idx + 2], k1b.x, k1b.y);
@@ -420,7 +398,6 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             rMax1 = fmaxf(rMax1, __shfl_xor_sync(0xffffffffu, rMax1, 2));
             float newM0 = fmaxf(m0, rMax0 * scaleLog2);
             float newM1 = fmaxf(m1, rMax1 * scaleLog2);
-#ifdef FASTMUSE_SM75
             // Each participating warp has at least one valid score.
             // Masked lanes and the initial -inf exponentiate to zero.
             float alpha0 = exp2f(m0 - newM0);
@@ -433,18 +410,6 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
             float pA3 = exp2f(sA[3] * scaleLog2 - newM1);
             float pB2 = exp2f(sB[2] * scaleLog2 - newM1);
             float pB3 = exp2f(sB[3] * scaleLog2 - newM1);
-#else
-            float alpha0 = isinf(m0) ? 0.0f : exp2f(m0 - newM0);
-            float alpha1 = isinf(m1) ? 0.0f : exp2f(m1 - newM1);
-            float pA0 = isinf(sA[0]) ? 0.0f : exp2f(sA[0] * scaleLog2 - newM0);
-            float pA1 = isinf(sA[1]) ? 0.0f : exp2f(sA[1] * scaleLog2 - newM0);
-            float pB0 = isinf(sB[0]) ? 0.0f : exp2f(sB[0] * scaleLog2 - newM0);
-            float pB1 = isinf(sB[1]) ? 0.0f : exp2f(sB[1] * scaleLog2 - newM0);
-            float pA2 = isinf(sA[2]) ? 0.0f : exp2f(sA[2] * scaleLog2 - newM1);
-            float pA3 = isinf(sA[3]) ? 0.0f : exp2f(sA[3] * scaleLog2 - newM1);
-            float pB2 = isinf(sB[2]) ? 0.0f : exp2f(sB[2] * scaleLog2 - newM1);
-            float pB3 = isinf(sB[3]) ? 0.0f : exp2f(sB[3] * scaleLog2 - newM1);
-#endif
             float rowL0 = (pA0 + pA1) + (pB0 + pB1);
             float rowL1 = (pA2 + pA3) + (pB2 + pB3);
             rowL0 += __shfl_xor_sync(0xffffffffu, rowL0, 1);
@@ -471,16 +436,13 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int col = t * 32 + c * 8;
-                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g][col]) =
-                    (tokA < kvLen) ? loadKv<false>(pagedV + offA + col) : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g + 8][col]) =
-                    (tokB < kvLen) ? loadKv<false>(pagedV + offB + col) : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g][col]) = loadKv<false>(pagedV + offA + col);
+                *reinterpret_cast<uint4 *>(&smem.vTile[warp][g + 8][col]) = loadKv<false>(pagedV + offB + col);
             }
 #endif
             __syncwarp();
             uint32_t pFrag[4] = {MuseAttnPackBf16x2(pA0, pA1), MuseAttnPackBf16x2(pA2, pA3),
                                  MuseAttnPackBf16x2(pB0, pB1), MuseAttnPackBf16x2(pB2, pB3)};
-#ifdef FASTMUSE_SM75
 #pragma unroll
             for (int d = 0; d < 16; d += 2) {
                 uint32_t sAddr = static_cast<uint32_t>(
@@ -492,18 +454,6 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
                 MuseAttnMmaBf16F32(oAcc[d], pFrag, b0, b1);
                 MuseAttnMmaBf16F32(oAcc[d + 1], pFrag, b2, b3);
             }
-#else
-#pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                uint32_t sAddr =
-                    static_cast<uint32_t>(__cvta_generic_to_shared(&smem.vTile[warp][vRow][d * 8]));
-                uint32_t b0, b1;
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared::cta.b16 {%0, %1}, [%2];"
-                             : "=r"(b0), "=r"(b1)
-                             : "r"(sAddr));
-                MuseAttnMmaBf16F32(oAcc[d], pFrag, b0, b1);
-            }
-#endif
             __syncwarp();
         }
     }

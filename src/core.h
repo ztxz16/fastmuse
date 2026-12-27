@@ -129,7 +129,7 @@ struct Model {
 #endif
     float *norm = nullptr;
 };
-constexpr int SampleTop = 32;
+constexpr int SampleTop = 64;
 struct Workspace {
     B *hidden, *x, *packed, *q, *proj, *attention, *gateup, *mid, *selected, *scores;
     float *partial, *scales;
@@ -499,7 +499,12 @@ inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, boo
 }
 #endif
 void attend(Device &, Layer &, int rows, bool local, AttentionBatch batch);
+void buildSamplingTables(float *caps, uint16_t *order);
 void shortlist(Device &, int);
+#if FASTMUSE_SM >= 80
+void draftAttention(Device &, const B *qkv, const B *cache, const Row *, int cap, int width, int m, B *out,
+                    B *mirror = nullptr);
+#endif
 #if FASTMUSE_SM >= 80
 void pairedVocab(Device &, int, bool);
 // The primary stream owns the graph. Fork once per target pass, then

@@ -52,10 +52,11 @@ size_t run(Config config, float *logits, Step *steps) {
         // The score returned for a sampled token must belong to that token.
         auto *scores = logits + turn * Vocab * batch;
         bool sample = turn == turns - 1;
-        // A compact, distributed top-k must select the same token and score
-        // as gathering all logits, including in a mixed greedy/random batch.
-        if (config.peer >= 0 && turn == turns - 2) {
-            Sampling trial{1.f, .95f, 20, 103}, reference = trial;
+        // Compare the GPU shortlist and its fallback with the full-logit
+        // reference, including a greedy slot and the RNG state after sampling.
+        constexpr int limits[] = {20, 32, 33, 64, 65};
+        if (turn < int(std::size(limits))) {
+            Sampling trial{1.f, .95f, limits[turn], 103}, reference = trial;
             Sampling *active[] = {&trial, nullptr};
             auto compact = engine.forward(rows.data(), batch, batch, nullptr, active);
             Result saved[batch];
@@ -66,7 +67,7 @@ size_t run(Config config, float *logits, Step *steps) {
                 if (full[b].token != saved[b].token || full[b].score != saved[b].score ||
                     reference.state != trial.state) {
                     unseal();
-                    std::fprintf(stderr, "Sampling mismatch at slot %d\n", b);
+                    std::fprintf(stderr, "Sampling mismatch at slot %d, top-k %d\n", b, trial.topK);
                     return 0;
                 }
             }
