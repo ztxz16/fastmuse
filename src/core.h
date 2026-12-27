@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include "layout.h"
 #include "draft_logits.h"
 #include "gguf.h"
@@ -57,6 +58,12 @@ struct alignas(16) NvTile {
     uint8_t q[16][16], scale[16][2];
 };
 static_assert(sizeof(NvTile) == 288);
+// One 16-row group. Each warp reads both 8-row halves in MMA operand order.
+struct alignas(16) FqTile {
+    uint2 q[8][32];
+    uint32_t params[16]; // FP16 scale and fractional offset, without rounding
+};
+static_assert(sizeof(FqTile) == 16 * (128 + 4));
 struct Matrix {
     uint8_t *w = nullptr;
     float *s = nullptr;
@@ -182,8 +189,12 @@ struct Device {
 #ifdef FASTMUSE_SM75
     bool w8a8 = false;
 #endif
+    bool fqTarget = false, fqDraft = false;
     bool nvTarget = false, nvDraft = false;
     std::map<const void *, float> nvScales;
+#if FASTMUSE_SM >= 80
+    std::set<const void *> fqDraftWeights;
+#endif
     cudaStream_t stream = nullptr;
     struct DensePlans *plans = nullptr;
     Workspace t{};
@@ -309,7 +320,7 @@ constexpr size_t verifyAttentionBytes(size_t rows) {
     return rows * 8 * (Q / D) * (D + 2) * sizeof(float);
 }
 inline bool ampereFp8(const Device &d) {
-    return FASTMUSE_SM < 89 && d.gg.target == GGLayout::None && !d.nvTarget;
+    return FASTMUSE_SM < 89 && d.gg.target == GGLayout::None && !d.fqTarget && !d.nvTarget;
 }
 inline bool fp8Panel(const Device &d, int m) {
     return m >= LongPanelMin && ampereFp8(d);
@@ -318,11 +329,11 @@ inline bool fp8Panel(const Device &d, int m) {
 // its eight KV splits when a draft expands it into a single MMA tile.
 inline bool shortVerification(const Device &d, int m, AttentionBatch batch) {
     return FASTMUSE_SM >= 89 && batch.decode && batch.width > 1 && m <= 16 && m / batch.width < Fp8PackMin &&
-           !d.nvTarget && d.gg.target == GGLayout::None;
+           !d.fqTarget && !d.nvTarget && d.gg.target == GGLayout::None;
 }
 inline bool packActivation(const Device &d, int m, bool decode = false) {
     return m >= Fp8PackMin && (!d.peer || d.splitStart || d.sent) && d.gg.target == GGLayout::None &&
-           !d.nvTarget && !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
+           !d.fqTarget && !d.nvTarget && !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
 // Share one bounded expansion buffer and the same pre-recorded GEMMs
@@ -353,6 +364,12 @@ bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k,
 #if FASTMUSE_SM >= 80
 void loadGGMma(gguf::Type, const void *, void *, size_t bytes, int k, int rope, cudaStream_t);
 #endif
+void loadFqTiles(const void *src, void *dst, int groups, int rows, bool draft, cudaStream_t stream);
+#if FASTMUSE_SM >= 80
+void fqDraftLinear(Device &, const B *x, const void *weights, B *y, int m, int n, int k);
+#endif
+void fqEmbed(Device &rank, const Device &owner, const Row *rows, B *dst, int m, int width = 0);
+void fqLinear(Device &, const B *x, const void *weights, B *y, int m, int n, int k, int stride = 0);
 void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);
 void load(const Config &, const GGFiles &, Device &, Allocation &, Allocation &);
 void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);
@@ -411,7 +428,7 @@ void gatherScoresTuring(Device &, int rows);
 constexpr int TuringSmallRows = 16, Fp8Rows = 96, NvRows = 192;
 // The projection crossover is independent of the graph capture policy.
 inline bool blockFp8(const Device &d) {
-    return !d.nvTarget && !d.w8a8 && d.gg.target == GGLayout::None;
+    return !d.fqTarget && !d.nvTarget && !d.w8a8 && d.gg.target == GGLayout::None;
 }
 inline int directTileRows(const Device &d) {
     return d.nvTarget ? NvRows : blockFp8(d) ? Fp8Rows : TuringSmallRows;

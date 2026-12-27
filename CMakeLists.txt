@@ -51,7 +51,7 @@ fastllm_runtime_guard(firewall)
 add_library(fastmuse_core STATIC
     src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
     src/cpu.cpp ${linear}
-    src/attention.cu src/gglinear.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
+    src/attention.cu src/fractional.cu src/gglinear.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
 )
 target_include_directories(fastmuse_core PUBLIC include PRIVATE ${PCRE_INCLUDE})
 target_include_directories(fastmuse_core SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
@@ -100,6 +100,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_contracts PRIVATE fastllm::headers)
     target_include_directories(test_contracts SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
     add_test(NAME contracts COMMAND test_contracts)
+    add_executable(test_fractional tests/fractional.cpp)
+    target_include_directories(test_fractional PRIVATE src)
+    target_link_libraries(test_fractional PRIVATE FastMuse::runtime)
+    add_test(NAME fractional COMMAND test_fractional)
+    set_tests_properties(fractional PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_launch tests/launch.cpp src/model_config.cpp)
     target_include_directories(test_launch PRIVATE src include)
     target_link_libraries(test_launch PRIVATE fastllm::headers)

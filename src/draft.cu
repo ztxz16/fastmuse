@@ -639,7 +639,7 @@ static void runDraftAttentionVolta(Device &rank, const B *qkv, const B *cache, c
                                    int width, int m, B *out, float *partial, B *mirror, B *first, B *second,
                                    bool halfOut) {
     constexpr int QH = Half ? 16 : 32;
-    if (m == width && width >= 2 && width <= 16 && cap >= DraftWmmaMinCapacity) {
+    if (!rank.fqDraft && m == width && width >= 2 && width <= 16 && cap >= DraftWmmaMinCapacity) {
         if (width <= 8)
             runDraftWMMA<Half, 1>(rank, qkv, cache, anchors, cap, width, partial, out, mirror, first, second,
                                   halfOut);
@@ -1138,7 +1138,7 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
 #if FASTMUSE_SM == 70
     // A single-device fused FFN leaves the gate/up activation free.
     // planTuring will bind this capture buffer after tensor planning.
-    if (d.peer || d.gg.target != GGLayout::None || d.gg.draft != GGLayout::None)
+    if (d.peer || d.fqTarget || d.gg.target != GGLayout::None || d.gg.draft != GGLayout::None)
 #endif
         w.features = space.take<B>(size_t(m) * DraftLayers * H);
     if (w.selector) {
@@ -1327,7 +1327,9 @@ void propose(Device &d, int batch, int width) {
     auto &a = d.t;
     int m = batch * width;
     auto stream = d.stream;
-    if (d.gg.target == GGLayout::Native)
+    if (d.fqTarget)
+        fqEmbed(d, d, w.anchors, a.hidden, m, width);
+    else if (d.gg.target == GGLayout::Native)
         ggEmbed(d, w.anchors, a.hidden, m, width);
     else if (d.gg.target == GGLayout::Q8Tiles)
         embedQ8<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width);
@@ -1568,7 +1570,9 @@ void propose(Device &d, int batch, int width) {
     auto &a = d.t;
     int m = batch * width;
     auto stream = d.stream;
-    if (d.gg.target == GGLayout::Native)
+    if (d.fqTarget)
+        fqEmbed(d, d, w.anchors, a.hidden, m, width);
+    else if (d.gg.target == GGLayout::Native)
         ggEmbed(d, w.anchors, a.hidden, m, width);
     else if (d.nvTarget)
         nvEmbedding(d, d, w.anchors, a.hidden, m, width);
@@ -1728,7 +1732,7 @@ void propose(Device &d, int batch, int width) {
     }
 #endif
 #if FASTMUSE_SM == 70
-    const bool halfOut1 = n > 1 && d.gg.draft == GGLayout::None;
+    const bool halfOut1 = n > 1 && !d.fqTarget && d.gg.draft == GGLayout::None;
     if (halfOut1) {
         normalize832<true, true><<<n, 832, 0, stream>>>(a.hidden, w.norm, a.selected, width);
         if (w.selector)

@@ -99,6 +99,9 @@ struct Job {
     int outCols = 0;
     int scaleFd = -1;
     size_t scaleOffset = 0;
+    int offsetFd = -1;
+    size_t zeroOffset = 0;
+    bool draftFq = false;
 };
 struct Import {
     using Part = std::pair<std::string, int>;
@@ -169,8 +172,53 @@ struct Import {
         auto it = entries.find(name);
         if (it == entries.end() || it->second.dtype != type || it->second.size != size ||
             it->second.shape != std::vector<int>{n, k})
-            throw std::invalid_argument("Invalid NVFP4 tensor: " + name);
+            throw std::invalid_argument("Invalid packed tensor: " + name);
         return it->second;
+    }
+    Matrix fqMatrix(int k, const std::vector<Part> &parts, bool split, bool draft = false) {
+        int n = 0;
+        for (const auto &part : parts)
+            n += part.second;
+        const int ranks = peer && split ? 2 : 1;
+        Matrix result{nullptr, nullptr, n, k};
+        require(k > 0 && k % 256 == 0, "Invalid INT4 projection width");
+        const size_t groups = k / 256;
+        const size_t step = WindowBytes / (groups * sizeof(FqTile)) * 16;
+        require(step > 0, "INT4 tile exceeds upload window");
+        for (int rank = 0; rank < ranks; ++rank) {
+            auto &owner = rank ? *peer : arena;
+            const size_t pitch = draft && FASTMUSE_SM < 80 ? k * sizeof(B) : groups * sizeof(FqTile) / 16;
+            auto *dst = owner.take<uint8_t>(pitch * (n / ranks));
+            (rank ? result.other : result.w) = dst;
+#if FASTMUSE_SM >= 80
+            if (dst && draft)
+                (rank ? *other : primary).fqDraftWeights.insert(dst);
+#endif
+            int row = 0;
+            for (const auto &[name, rows] : parts) {
+                require(rows % (16 * ranks) == 0, "Invalid INT4 shard alignment");
+                const size_t elements = size_t(rows) * k;
+                auto &q = tensor(name + ".weight_packed", "U8", rows, k / 2, elements / 2);
+                auto &s = tensor(name + ".weight_scale", "F16", rows, k / 256, elements / 128);
+                auto &z = tensor(name + ".weight_offset", "F16", rows, k / 256, elements / 128);
+                const size_t local = rows / ranks;
+                if (dst) {
+                    for (size_t i = 0; i < local; i += step) {
+                        size_t start = (rank * local + i) * k;
+                        Job j{q.file->fd, q.offset + start / 2, std::min(step, local - i) * k / 2,
+                              reinterpret_cast<char *>(dst + (row + i) * pitch), false, false, rank, k};
+                        j.scaleFd = s.file->fd;
+                        j.scaleOffset = s.offset + start / 128;
+                        j.offsetFd = z.file->fd;
+                        j.zeroOffset = z.offset + start / 128;
+                        j.draftFq = draft;
+                        jobs.push_back(j);
+                    }
+                }
+                row += local;
+            }
+        }
+        return result;
     }
     Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = FASTMUSE_SM < 80,
                     [[maybe_unused]] bool remote = false) {
@@ -330,11 +378,11 @@ struct Import {
         int n = 0;
         for (auto &part : parts)
             n += part.second;
-        if (primary.nvTarget) {
+        if (primary.nvTarget || primary.fqTarget) {
             std::vector<Part> keys;
             for (const auto &[name, rows] : parts)
                 keys.emplace_back(prefix + name + "_proj", rows);
-            return nvMatrix(k, keys, true);
+            return primary.fqTarget ? fqMatrix(k, keys, true) : nvMatrix(k, keys, true);
         }
         // Column parallel output tiles are contiguous in checkpoint order.
         // A rank owns entire 128-row scale blocks, even when a fused matrix
@@ -373,7 +421,12 @@ struct Import {
     }
     void plan(Model &m, bool direct, [[maybe_unused]] bool hasDraft) {
         const std::string root = "model.language_model.";
-        if (primary.nvTarget) {
+        if (primary.fqTarget) {
+            m.embed = reinterpret_cast<B *>(fqMatrix(H, {{root + "embed_tokens", Vocab}}, false).w);
+            auto head = fqMatrix(H, {{"lm_head", Vocab}}, direct);
+            m.head = reinterpret_cast<B *>(head.w);
+            m.otherHead = reinterpret_cast<B *>(head.other);
+        } else if (primary.nvTarget) {
 #if FASTMUSE_SM == 70
             m.embed4 = nvMatrix(H, {{root + "embed_tokens", Vocab}}, false, direct && hasDraft).volta();
             m.head4 = nvMatrix(H, {{"lm_head", Vocab}}).volta();
@@ -475,7 +528,14 @@ struct Import {
         auto projection = [&](const std::string &key, int n, int k, B *&other) {
             return direct ? shard(key, n, k, other) : bf(key, n, k);
         };
-        if (primary.nvDraft) {
+        auto fq = [&](int k, const std::vector<Part> &parts, B *&left, B *&right) {
+            auto w = fqMatrix(k, parts, direct, true);
+            left = reinterpret_cast<B *>(w.w);
+            right = reinterpret_cast<B *>(w.other);
+        };
+        if (primary.fqDraft)
+            fq(DraftLayers * H, {{"fc", H}}, d.fc, d.otherFc);
+        else if (primary.nvDraft) {
             auto fc = nvMatrix(DraftLayers * H, {{"fc", H}}, direct);
 #if FASTMUSE_SM == 70
             d.fc4 = fc.volta();
@@ -508,6 +568,26 @@ struct Import {
             auto att = p + "self_attn.";
             l.qnorm = vec(att + "q_norm", D);
             l.knorm = vec(att + "k_norm", D);
+            if (primary.fqDraft) {
+                fq(H, {{att + "q_proj", Q}, {att + "k_proj", DraftKV}, {att + "v_proj", DraftKV}}, l.qkv,
+                   l.otherQkv);
+#if FASTMUSE_SM >= 80
+                if (l.qkv) {
+                    auto kv = [](Device &r, B *w, int n) {
+                        auto *ptr = reinterpret_cast<FqTile *>(w) + n / 16 * (H / 256);
+                        r.fqDraftWeights.insert(ptr);
+                        return reinterpret_cast<B *>(ptr);
+                    };
+                    l.packedKv = kv(primary, l.qkv, direct ? Q / 2 : Q);
+                    if (direct)
+                        l.packedPeerKv = kv(*other, l.otherQkv, Q / 2);
+                }
+#endif
+                fq(Q, {{att + "o_proj", H}}, l.o, l.otherO);
+                fq(H, {{p + "mlp.gate_proj", F}, {p + "mlp.up_proj", F}}, l.gateup, l.otherGate);
+                fq(F, {{p + "mlp.down_proj", H}}, l.down, l.otherDown);
+                continue;
+            }
             if (primary.nvDraft) {
                 nvDraftLayer(l, p);
                 continue;
@@ -820,7 +900,7 @@ struct Import {
 #if FASTMUSE_SM >= 80
             files.target || files.assistant ||
 #endif
-            primary.nvTarget || primary.nvDraft ||
+            primary.fqTarget || primary.nvTarget || primary.nvDraft ||
             gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
             gg.projector == GGLayout::Q8Tiles;
         const int threads = mapped || files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
@@ -834,6 +914,16 @@ struct Import {
         flrt::io::loadByDevice(
             jobs, threads, device,
             [&](const Job &j, flrt::io::UploadWindows *windows) {
+                if (j.offsetFd >= 0) {
+                    const size_t metaBytes = j.bytes / 64;
+                    auto win = windows->acquire(j.bytes + 2 * metaBytes);
+                    require(readExact(j.fd, win.data, j.bytes, j.offset) &&
+                                readExact(j.scaleFd, win.data + j.bytes, metaBytes, j.scaleOffset) &&
+                                readExact(j.offsetFd, win.data + j.bytes + metaBytes, metaBytes, j.zeroOffset),
+                            "INT4 weight read failed");
+                    loadFqTiles(win.data, j.dst, j.cols / 256, int(j.bytes * 2 / j.cols), j.draftFq, win.stream);
+                    return;
+                }
         // BF16 expansion runs backwards, including in the final CPU storage.
 #if FASTMUSE_SM >= 75
                 if (j.scaleFd >= 0) {

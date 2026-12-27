@@ -7,6 +7,26 @@
 #endif
 
 namespace fastmuse {
+// Match the trained fractional Q4 round trip on global K and V. Each
+// half warp contains one 32-element group, before the cache layout cast.
+__device__ __forceinline__ __nv_bfloat162 fqCachePair(__nv_bfloat162 x) {
+    float2 p = __bfloat1622float2(x);
+    float lo = fminf(p.x, p.y), hi = fmaxf(p.x, p.y);
+#pragma unroll
+    for (int n = 8; n; n >>= 1) {
+        lo = fminf(lo, __shfl_xor_sync(0xffffffff, lo, n));
+        hi = fmaxf(hi, __shfl_xor_sync(0xffffffff, hi, n));
+    }
+    float span = hi > lo ? hi - lo : fabsf(hi);
+    float scale = float(__float2half_rn(fmaxf(__fdiv_rn(span, 15.f), 0x1p-24f)));
+    float offset = float(__float2half_rn(__fdiv_rn(lo, scale)));
+    auto convert = [&](float a) {
+        float code = fminf(15.f, fmaxf(0.f, rintf(__fdiv_rn(a, scale) - offset)));
+        return (code + offset) * scale;
+    };
+    return __floats2bfloat162_rn(convert(p.x), convert(p.y));
+}
+
 #include "attention.cuh"
 
 #if FASTMUSE_SM == 70
@@ -25,7 +45,7 @@ __constant__ float kRopeInvFreq70[64] = {
     4.541670478e-06f, 3.699723038e-06f, 3.013858077e-06f, 2.455140702e-06f,
 };
 
-template <int Heads, bool Prefill = false, bool SkipV = false, bool Receive = false, bool RemoteQK = false>
+template <int Heads, bool Prefill = false, bool SkipV = false, bool Receive = false, bool RemoteQK = false, bool Fractional = false>
 __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool rotary,
                            const float *raw = nullptr, B *tail = nullptr, uint64_t *values = nullptr,
                            uint64_t *mail = nullptr) {
@@ -85,7 +105,8 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     }
     if (head >= 17 * Heads) {
         B *dst = v + tile + (token & 15) + lane * 32;
-        Pair a = operand(read(0)), b = operand(read(32));
+        Pair a = operand(Fractional ? fqCachePair(read(0)) : read(0));
+        Pair b = operand(Fractional ? fqCachePair(read(32)) : read(32));
         dst[0] = a.x;
         dst[16] = a.y;
         dst[64 * 16] = b.x;
@@ -123,8 +144,8 @@ __global__ void scatterQkv(B *packed, B *k, B *v, const Row *rows, int cap, bool
     }
     if (head >= 16 * Heads) {
         auto *dst = reinterpret_cast<Pair *>(k + tile + (lane / 8) * 256 + (token & 15) * 16) + (lane & 7);
-        dst[0] = operand(left);
-        dst[64 * 8] = operand(right);
+        dst[0] = operand(Fractional ? fqCachePair(left) : left);
+        dst[64 * 8] = operand(Fractional ? fqCachePair(right) : right);
         return;
     }
     Pair *dst = src;
@@ -275,7 +296,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     B *tail = nullptr;
     if (l.cap & 15)
         tail = voltaTail(d, l, Heads);
-    if (raw)
+    if (d.fqTarget && !local)
+        scatterQkv<Heads, false, false, false, false, true>
+            <<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, nullptr, tail);
+    else if (raw)
         scatterQkv<Heads, true><<<dim3(m, (34 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row,
                                                                                      l.cap, local, raw, tail);
     else if (m == 1)
@@ -455,7 +479,7 @@ static void contiguousPrefill(Device &d, Layer &l, Cache *k, Cache *v, int m, bo
 #endif
 
 template <int Heads, typename Cache>
-__global__ void scatterQkv(B *packed, Cache *k, Cache *v, const Row *rows, int cap, bool rotary) {
+__global__ void scatterQkv(B *packed, Cache *k, Cache *v, const Row *rows, int cap, bool rotary, bool fq) {
     int r = blockIdx.x, head = blockIdx.y * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (head >= 18 * Heads)
         return;
@@ -480,6 +504,10 @@ __global__ void scatterQkv(B *packed, Cache *k, Cache *v, const Row *rows, int c
             dst[0] = __nv_fp8x2_e4m3(__bfloat1622float2(left)).__x;
             dst[32] = __nv_fp8x2_e4m3(__bfloat1622float2(right)).__x;
         } else {
+            if (fq) {
+                left = fqCachePair(left);
+                right = fqCachePair(right);
+            }
             auto *dst = reinterpret_cast<Pair *>(cache + offset) + lane;
             dst[0] = operand(left);
             dst[32] = operand(right);
@@ -546,7 +574,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
                          AttentionBatch batch, int q8GroupOffset = -1) {
     auto &a = d.t;
     auto *k = reinterpret_cast<Cache *>(l.cache), *v = k + size_t(d.batch) * l.cap * (Heads * D);
-    scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local);
+    scatterQkv<Heads><<<dim3(m, (18 * Heads + 3) / 4), 128, 0, d.stream>>>(a.packed, k, v, a.row, l.cap, local, d.fqTarget && !local);
 #ifdef FASTMUSE_SM75
     constexpr bool fp8 = sizeof(Cache) == 1;
     // A short append to a long prefix would launch only ceil(m/4) blocks
@@ -621,7 +649,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     constexpr int verifyRows = 128;
     static_assert(verifyAttentionBytes(verifyRows) <= BlasBytes);
     const bool small = Heads == 1 && shortVerification(d, m, batch);
-    if (((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin || small) && m <= verifyRows) ||
+    if (((d.gg.target != GGLayout::None || d.fqTarget || d.nvTarget || m < Fp8PackMin || small) && m <= verifyRows) ||
         (batch.decode && ampereFp8(d))) {
         splits = 8;
         if (m * splits > 64)
@@ -643,8 +671,15 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
                         (pairs > 16 || (!local && pairs >= 12) || (longKv && pairs >= 8) || wideSplit);
     // The idle BLAS workspace covers 1024 (row, KV head, partition) triples.
     static_assert(1024 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
-    const bool splitTiles = verify || splitPrompt;
-    if (splitTiles) {
+    const bool fixedFq = d.fqTarget && m <= 64;
+    const bool splitTiles = !fixedFq && (verify || splitPrompt);
+    if (fixedFq) {
+        // Match the decode reduction order when verifying draft tokens.
+        static_assert(size_t(1024) * 32 * (D + 2) * sizeof(float) <= BlasBytes);
+        splits = 16;
+        if (m * splits > 64)
+            scratch = static_cast<float *>(a.blasSpace);
+    } else if (splitTiles) {
         if (wideSplit)
             splits = 128;
         else if ((splitPrompt && pairs <= 8) ||

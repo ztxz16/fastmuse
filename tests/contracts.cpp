@@ -96,6 +96,16 @@ bool testMetadata() {
         "input_activations":{"num_bits":8,"type":"int","symmetric":true,"dynamic":true,"strategy":"token"}}}})");
     if (isW8A8(fp8) || !isW8A8(i8))
         return false;
+    auto fq = parse(R"({"quant_method":"fractional_q4","group_size":256,"format":"packed","bits":4})");
+    if (modelFormat(fq, false) != Format::FractionalQ4 || modelFormat(fq, true) != Format::FractionalQ4)
+        return false;
+    fq["group_size"].SetInt(32);
+    if (!rejects([&] { modelFormat(fq, false); }) || !rejects([&] { modelFormat(fq, true); }))
+        return false;
+    fq["group_size"].SetInt(256);
+    fq["bits"].SetInt(8);
+    if (!rejects([&] { modelFormat(fq, false); }))
+        return false;
     auto nv = parse(R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{
         "lm_head":{"group_size":16,"quant_algo":"NVFP4"},
         "model.language_model.embed_tokens":{"group_size":16,"quant_algo":"W4A16_NVFP4"}}})");

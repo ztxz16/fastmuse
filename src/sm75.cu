@@ -2176,7 +2176,7 @@ void packTuring(Device &d) {
     // The model is loaded before the workspace exists. Reorder once after
     // planning, on each owning stream, before any warmup or graph capture.
     auto pack = [&](Device &rank, bool right) {
-        if (!d.nvTarget && d.gg.target == GGLayout::None) {
+        if (!d.fqTarget && !d.nvTarget && d.gg.target == GGLayout::None) {
             for (auto &l : d.model.layer)
                 for (auto w : {l.qkv, l.o, l.gateup, l.down})
                     if (rank.w8a8)
@@ -2730,6 +2730,8 @@ void gatherScoresTuring(Device &d, int rows) {
     joinPeer(d);
 }
 void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
+    if (d.fqTarget && n == Vocab)
+        return fqLinear(d, x, w, y, m, n, k);
     densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
 }
 void projectTuring(Device &d, Matrix w, B *x, B *y, int m) {

@@ -67,6 +67,13 @@ bool isW8A8(const Value &quant) {
 }
 
 Format modelFormat(const Value &quant, bool draft) {
+    if (quant.IsObject() && quant.HasMember("quant_method") &&
+        text(quant["quant_method"]) == "fractional_q4") {
+        if (integer(field(quant, "bits")) != 4 || integer(field(quant, "group_size")) != 256 ||
+            text(field(quant, "format")) != "packed")
+            throw std::invalid_argument("Expected packed Muse INT4 weights with 256-element groups");
+        return Format::FractionalQ4;
+    }
     if (quant.IsObject() && quant.HasMember("quant_method") && text(quant["quant_method"]) == "modelopt") {
         auto algo = text(field(quant, "quant_algo"));
         if (draft) {

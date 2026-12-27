@@ -79,7 +79,7 @@ inline Span tensorSpan(const Value &v, size_t available) {
     return {a[0].GetUint64(), a[1].GetUint64() - a[0].GetUint64()};
 }
 
-enum class Format { BF16, FP8, W8A8, NVFP4 };
+enum class Format { BF16, FP8, W8A8, NVFP4, FractionalQ4 };
 Format modelFormat(const Value &quant, bool draft);
 int contextLimit(double declared);
 std::map<std::string, std::string> shardIndex(const Value &manifest);

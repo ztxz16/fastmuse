@@ -18,15 +18,15 @@
     "120": "native"
   },
   "profiles": {
-    "volta": "SM70 FP16 Tensor Cores, FP8-block weights and BF16 DFlash2",
-    "turing": "FP8 input converted for SM75, W8A8 TP2, NVFP4 W4A16, Q8 and generic GGUF",
-    "portable": "FP8 block, NVFP4, head-sharded TP2, tiled and generic GGUF, BF16 prefill on Ampere",
-    "native": "FP8 block GEMM and decode, NVFP4, head-sharded TP2, tiled and generic GGUF"
+    "volta": "SM70 FP16 Tensor Cores, INT4 W4A8 DP4A, FP8-block weights and BF16 DFlash2",
+    "turing": "FP8 input converted for SM75, W8A8 TP2, INT4 W4A8, NVFP4 W4A16, Q8 and generic GGUF",
+    "portable": "FP8 block, INT4 W4A8, NVFP4, head-sharded TP2, tiled and generic GGUF, BF16 prefill on Ampere",
+    "native": "FP8 block GEMM and decode, INT4 W4A8, NVFP4, head-sharded TP2, tiled and generic GGUF"
   },
   "features": {
     "host": "cpu-only-fp8",
     "hybrid": "unsupported, separate CPU inference only",
-    "kv": "FP16 target KV on SM70 and SM75, BF16 on SM80+, optional FP8 E4M3 for global layers on SM75+, no tiered KV",
+    "kv": "FP16 target KV on SM70 and SM75, BF16 on SM80+, optional FP8 E4M3 for global layers on SM75+, INT4 global KV rounded through fractional Q4 groups of 32 in 16-bit storage, no tiered KV",
     "draft": "DFlash2 on CUDA, fixed or adaptive lookahead, single-GPU and TP2 tree verification on SM80+",
     "parallel": "CLI TP2 with sharded target, draft, KV and vocabulary on SM80+ with bidirectional P2P, column or host fallback, SM70 TP4 for FP8-block with P2P, single GPU Hub",
     "loading": "in-place CPU conversion, double-buffered CUDA DMA"

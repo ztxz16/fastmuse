@@ -43,6 +43,8 @@ __global__ void arrangeActivation(const B *x, B *dest, float *sums, int m, int k
         sums[idx] = s;
 }
 
+#endif
+#if FASTMUSE_SM >= 75
 // Each warp accumulates part of a 16-channel tile for R groups of
 // eight tokens. Sum in warp order and mask the last partial row group.
 template <int W, int R, class Store>

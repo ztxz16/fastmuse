@@ -5,6 +5,94 @@ __device__ __forceinline__ int voltaActiveSplits(int tiles, int splits, int per)
     return splits <= 64 ? active : min(active, max(64, (tiles + 7) / 8));
 }
 
+// The INT4 path keeps FP32 partials in row order. WMMA fragments are
+// opaque, so exchange scores and probabilities through shared memory.
+__global__ void fractionalGroup(const B *packed, const B *keys, const B *values, const B *tail,
+                                const Row *rows, int cap, bool local, int splits, float *out, float2 *stats) {
+    using namespace nvcuda::wmma;
+    using Left = fragment<matrix_a, 16, 16, 16, __half, row_major>;
+    using Right = fragment<matrix_b, 16, 16, 16, __half, col_major>;
+    using Acc = fragment<accumulator, 16, 16, 16, float>;
+    int g = blockIdx.x, kv = g % 2, l = threadIdx.x, h = l / 2, col = (l % 2) * 8;
+    Row row = rows[g / 2];
+    int len = row.pos + 1, start = local ? max(0, len - Window) : 0;
+    int count = (len + 15) / 16 - start / 16;
+    int active = voltaActiveSplits(count, splits, 2);
+    if (blockIdx.y >= active)
+        return;
+    int lo = start / 16 + count * blockIdx.y / active;
+    int hi = start / 16 + count * (blockIdx.y + 1) / active;
+    __shared__ __align__(32) float mat[256];
+    __shared__ __align__(32) __half probs[256];
+    float mx = -INFINITY, sum = 0, v[8][8]{};
+    Left q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        load_matrix_sync(q[j], reinterpret_cast<const __half *>(packed + g / 2 * Packed + kv * 16 * D) + j * 16, D);
+    for (int i = lo; i < hi; ++i) {
+        int t = (i * 16) % ((cap + 15) & ~15);
+        size_t offset = (size_t(row.slot) * cap + t) * KV + kv * 16 * D;
+        auto *kp = reinterpret_cast<const __half *>(keys) + offset;
+        auto *vp = reinterpret_cast<const __half *>(values) + offset;
+        if (t == (cap & ~15)) {
+            kp = reinterpret_cast<const __half *>(tail) + (row.slot * 4 + kv) * 16 * D;
+            vp = kp + 2 * 16 * D;
+        }
+        Acc score;
+        fill_fragment(score, 0.f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            Right k;
+            load_matrix_sync(k, kp + j * 256, 16);
+            mma_sync(score, q[j], k, score);
+        }
+        store_matrix_sync(mat, score, 16, mem_row_major);
+        __syncwarp();
+        float z[8], peak = mx;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int tok = i * 16 + col + j;
+            z[j] = tok >= start && tok < len ? mat[l * 8 + j] * (1.4426950408889634f * 0.08838834764831845f) : -INFINITY;
+            peak = fmaxf(peak, z[j]);
+        }
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+        float decay = exp2f(mx - peak), denom = 0;
+        mx = peak;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float p = exp2f(z[j] - peak);
+            probs[l * 8 + j] = __float2half(p);
+            denom += p;
+        }
+        sum = sum * decay + (denom + __shfl_xor_sync(0xffffffff, denom, 1));
+        __syncwarp();
+        Left p;
+        load_matrix_sync(p, probs, 16);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            Right value;
+            load_matrix_sync(value, vp + j * 256, 16);
+            fill_fragment(score, 0.f);
+            mma_sync(score, p, value, score);
+            __syncwarp();
+            store_matrix_sync(mat, score, 16, mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                v[j][k] = v[j][k] * decay + mat[l * 8 + k];
+        }
+        __syncwarp();
+    }
+    int part = (g * 16 + h) * splits + blockIdx.y;
+    if (!col)
+        stats[part] = make_float2(mx, sum);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            out[part * D + j * 16 + col + k] = v[j][k];
+}
+
 // Each warp processes 16 GQA query heads against one common 16-key block.
 // An SM70 FP32 accumulator lane owns two rows and two pairs of columns
 // in each row. Bits 1 and 3 of the lane select the four column groups.
@@ -1402,8 +1490,22 @@ void runVoltaGroup(Device &d, Layer &layer, B *tail, int m, bool local, B *out, 
         if (replica)
             copyCacheTiles<<<dim3((m + 30) / 16, 2), 256, 0, d.stream>>>(keys, replica, a.row, m, capacity);
     }
+    if constexpr (Heads == 2) {
+        if (d.fqTarget) {
+            // Partition KV identically for one token and a full 16-row draft.
+            static_assert(size_t(1024) * 32 * (D + 2) * sizeof(float) <= BlasBytes);
+            int splits = std::max(1, std::min(64, 1024 / m));
+            float *partial = m * splits > 64 && splits > 1 ? static_cast<float *>(a.blasSpace) : a.partial;
+            auto *stats = reinterpret_cast<float2 *>(partial + size_t(m) * Q * splits);
+            fractionalGroup<<<dim3(m * 2, splits), 32, 0, d.stream>>>(
+                a.packed, keys, values, tail, a.row, capacity, local, splits, partial, stats);
+            voltaMerge<2, 4><<<m * 32, 128, 0, d.stream>>>(
+                a.packed, out, nullptr, partial, stats, a.row, m, local, splits, 2, nullptr, nullptr, false);
+            return;
+        }
+    }
     int groups = Heads * m;
-    bool halfOut = m > 1 && (mirror || (!d.peer && d.gg.target == GGLayout::None));
+    bool halfOut = m > 1 && (mirror || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None));
     B *first, *second;
     int slots = std::max(64, voltaAttentionRows(d, first, second)) / m;
     if (remote0) {

@@ -1,6 +1,6 @@
 # FastMuse
 
-FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、NVFP4 和多种 GGUF 量化编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
+FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、官方 INT4 W4A8、NVFP4 和多种 GGUF 量化编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
 面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=70`、`75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
 
@@ -59,6 +59,20 @@ D15=/data/models/Muse-Glimmer-1.5-30B-assistant
 ```
 
 主模型和草稿分别校验长度，旧版 128K 草稿不能用于 1M 窗口。Hub 只启用能覆盖主模型完整窗口的草稿。保留默认局部窗口时，上例每路目标 KV 占用 13,702 MiB，五层草稿合计另需 200 MiB KV。请额外预留权重和工作区所需显存。可加 `--tp 1` 将模型分到两张卡。
+
+### Muse Glimmer 1.5 官方 INT4
+
+使用 [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) 和可选的 [INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant)。保留各自的配置、索引和全部 safetensors 文件。引擎按配置自动识别 fractional_q4，直接运行，无需 Torch 或离线转换。
+
+    M4=/data/models/Muse-Glimmer-1.5-30B-INT4
+    "$F" "$M4" --context 8192 --chunk 4096 --chat --prompt "介绍一下张量并行" --tokens 512 \
+        --draft "$M4-assistant" --lookahead 15
+
+去掉最后两个选项即可普通解码。CUDA 文本推理支持固定和自适应草稿。SM80 及以上有双向 P2P 时可加 --tp 1 使用双卡。SM70 和 SM75 走单卡。此配方不支持 CPU、图像输入、混用其他格式的草稿或另选 FP8 KV。
+
+主模型每 256 个权重使用一组原始 4 位编码、FP16 缩放和 FP16 小数偏移。所有投影输入按 token 动态量化到 INT8，包括词表投影。SM75 及以上使用 INT8 Tensor Core，SM70 使用 DP4A。草稿保留 BF16 激活。SM80 及以上直接读取打包的草稿权重，SM70 和 SM75 加载时将草稿展开为一份 BF16 权重。每个矩阵在每张卡上仅存放本卡负责的部分。
+
+13 层全局 KV 按官方配方每 32 个元素做一次 fractional Q4 量化和反量化，再写入现有的 16 位缓存。39 层滑窗 KV 不经过该量化。当前版本需要按 16 位 KV 估算显存。
 
 ### V100（SM70）
 

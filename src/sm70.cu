@@ -459,7 +459,7 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
     // Small single-GPU FP8 prefill uses fusedPrefill, bypassing the weight workspace.
     p.weightStripe = (!peer && !d.nvTarget && d.draft.loaded() && m <= 512) ? 128 : p.stripe;
     p.weight = arena.take<__half>(size_t(p.weightStripe) * F);
-    if (!peer && d.gg.target == GGLayout::None && d.gg.draft == GGLayout::None) {
+    if (!peer && !d.fqTarget && d.gg.target == GGLayout::None && d.gg.draft == GGLayout::None) {
         // Gate/up is fused. Split its unused 6H staging area into the 5H
         // draft feature capture and one H buffer for ordinary projections.
         // FC and Down may convert their inputs in place at the last use.
@@ -4271,6 +4271,8 @@ void gatherScoresTuring(Device &d, int rows) {
     joinPeer(d);
 }
 void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
+    if (d.fqTarget && n == Vocab)
+        return fqLinear(d, x, w, y, m, n, k);
     densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
 }
 void projectTuring(Device &d, Matrix w, B *x, B *y, int m) {

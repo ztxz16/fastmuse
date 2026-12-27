@@ -321,6 +321,11 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
     batch.decode = !prefill;
     auto stream = d.stream;
     auto embedding = [&](Device &rank, B *dst) {
+        if (d.fqTarget) {
+            fqEmbed(rank, d, rank.t.row, dst, m);
+            rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
+            return;
+        }
         if (d.gg.target == GGLayout::Native) {
             ggEmbed(d, rank.t.row, dst, m);
             rms<false><<<m, 1024, 0, rank.stream>>>(dst, dst, nullptr, nullptr, nullptr);
@@ -339,7 +344,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         rms<false><<<m, 1024, 0, rank.stream>>>(model.embed, dst, nullptr, nullptr, rank.t.row,
                                                 d.vision.features, d.vision.limit);
     };
-    bool localHalf = !d.peer && d.gg.target == GGLayout::None && m > 1;
+    bool localHalf = !d.peer && !d.fqTarget && d.gg.target == GGLayout::None && m > 1;
     if (d.sent && m > TuringSmallRows) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
@@ -457,7 +462,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
 #endif
 #if FASTMUSE_SM == 70
-        if ((d.sent || (!d.peer && d.gg.target == GGLayout::None)) && next)
+        if ((d.sent || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None)) && next)
             return parallelNorm(d, m, post, next, capture, peerCapture);
 #elif defined(FASTMUSE_SM75)
         if (d.sent && next) {
@@ -540,7 +545,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
         finish(l.post, l.ff);
 #if FASTMUSE_SM == 70
-        if (d.sent || (!d.peer && d.gg.target == GGLayout::None))
+        if (d.sent || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None))
             parallelFfn(d, l, m, prefill);
         else
 #elif defined(FASTMUSE_SM75)
@@ -555,7 +560,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             pairedBlock(d, i, m, true, batch, l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr);
         else
 #endif
-        {
+        if (FASTMUSE_SM >= 75 && d.fqTarget && m > 64) {
+            fqLinear(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F);
+            project(d, l.down, t.mid, t.proj, m, prefill);
+        } else {
             project(d, l.gateup, t.x, t.gateup, m, prefill);
             activate(d, m, packed);
             project(d, l.down, packed ? nullptr : t.mid, t.proj, m, prefill);
@@ -593,7 +601,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             greedyMerge<<<outputs, 1, 0, stream>>>(t.results, reinterpret_cast<Result *>(t.partial),
                                                    t.softcapTable);
         } else {
-            const bool halfHead = outputs > 1 && d.gg.target == GGLayout::None;
+            const bool halfHead = outputs > 1 && !d.fqTarget && d.gg.target == GGLayout::None;
             if (halfHead)
                 rms<true><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
             else

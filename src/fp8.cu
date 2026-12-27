@@ -154,6 +154,8 @@ __global__ void storeHalf(const uint4 *src, uint4 *dst, int width, int count) {
 }
 static void launchProjection(Device &rank, Matrix matrix, B *input, B *dst, int m, bool prefill,
                              int outputStride = 0, bool verify = false) {
+    if (rank.fqTarget)
+        return fqLinear(rank, input, matrix.w, dst, m, matrix.n, matrix.k, outputStride);
 #if FASTMUSE_SM >= 80
     if (rank.nvTarget)
         return nvLinear(rank, input, matrix.w, dst, m, matrix.n, matrix.k, prefill);

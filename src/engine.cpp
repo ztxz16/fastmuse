@@ -240,7 +240,7 @@ struct Engine::Impl {
         a.scores = space.take<B>(outputs * (paired ? Vocab / 2 : Vocab));
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
-        if (d.gg.target == GGLayout::None && !d.nvTarget) {
+        if (d.gg.target == GGLayout::None && !d.nvTarget && !d.fqTarget) {
             a.scales = space.take<float>(m * F / 128);
             a.quant = space.take<uint8_t>(m * F);
         }
@@ -303,6 +303,7 @@ struct Engine::Impl {
         createPlans(peer);
 #else
         const bool direct = canRead && canWrite;
+        require(!d.fqTarget || direct, "INT4 TP requires bidirectional GPU peer access");
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
         const bool panels = d.gg.prefill || fp8Panel(d, m) || (d.nvTarget && m >= MmaPrefillMin);
@@ -385,7 +386,7 @@ struct Engine::Impl {
                 for (int i = 0; i < L; ++i)
                     planCache(peerSpace, peer.model.layer[i], i, KV / 2);
             }
-            if (d.gg.target == GGLayout::None && !d.nvTarget) {
+            if (d.gg.target == GGLayout::None && !d.nvTarget && !d.fqTarget) {
                 peer.t.quant = peerSpace.take<uint8_t>(m * F);
                 peer.t.scales = peerSpace.take<float>(m * F / 128);
             }
@@ -463,6 +464,13 @@ struct Engine::Impl {
         if (!files.target)
             require(meta::validateConfig(c.model, false, &targetFormat) >= c.context,
                     "Context exceeds target limit");
+        peer.fqTarget = d.fqTarget = targetFormat == meta::Format::FractionalQ4;
+        peer.fqDraft = d.fqDraft = draftFormat == meta::Format::FractionalQ4;
+        require(!d.fqTarget || (!c.cpu && !c.media && !c.fp8Kv),
+                "Muse INT4 requires CUDA text inference with the trained global KV quantization");
+        require(!d.fqDraft || d.fqTarget, "Muse INT4 assistant requires the INT4 target");
+        require(!d.fqTarget || !c.draft || d.fqDraft, "Use the matching INT4 assistant with Muse INT4");
+        require(!d.fqTarget || c.peer < 0 || FASTMUSE_SM >= 80, "INT4 TP requires SM80 or newer");
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
         require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");
@@ -672,6 +680,8 @@ void Engine::warm() {
     };
     if (s.d.gg.target == GGLayout::Native)
         warmRows(33);
+    if (s.d.fqTarget)
+        warmRows(65);
 #ifdef FASTMUSE_SM75
     if (turingRowLimit(s.d) > TuringSmallRows) {
         // Touch the additional projection tile shapes before sealing.
@@ -687,7 +697,7 @@ void Engine::warm() {
 #ifdef FASTMUSE_PORTABLE
     // Short chunks can reach the 64-row portable FP8 tile without
     // reaching either of the larger prefill warmup shapes.
-    if (!s.d.nvTarget && s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+    if (!s.d.fqTarget && !s.d.nvTarget && s.d.gg.target == GGLayout::None && maxRows < prefillRows)
         warmRows(33);
 #endif
     if (s.d.gg.prefill && maxRows < AttentionPrefillMin)
