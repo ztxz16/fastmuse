@@ -637,7 +637,8 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         constexpr bool grouped =
             Heads == 1 && (FASTMUSE_SM == 80 || FASTMUSE_SM == 86) && sizeof(Cache) == sizeof(B);
         bool bounded = local || batch.prompt->pos + m <= 4096;
-        if (!grouped || !bounded || !batch.runs)
+        // Use the same prefill reduction on one and two GPUs for W4A8.
+        if (d.fqTarget || !grouped || !bounded || !batch.runs)
             return contiguousPrefill<Heads>(d, l, k, v, m, local, *batch.prompt, output, mirror);
     }
 #endif

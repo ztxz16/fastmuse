@@ -30,7 +30,7 @@ SM75 的原生预填充注意力直接读取环形 KV 并完成门控和写回�
 
 SM75 在部分推测验证场景下让同一请求的四行共享 KV 分块，借用预热时分配的矩阵乘工作区合并结果。普通解码和验证都能在图内根据实际 KV 长度减少分片。归约顺序的变化可能引起浮点差异。
 
-SM80 及以上默认编译 [FlashInfer 预填充后端](https://github.com/ztxz16/fastllm/tree/0f854f02ea3888b5c24273624b79415ddd8b5361/third_party/flashinfer)。单次前向只包含一个请求且连续输入至少 257 行时，默认启用该后端，滑窗回绕时借用 FFN 工作区整理可见的 KV。SM80 和 SM86 双卡按头分片时，BF16 缓存的滑窗层和历史总长不超过 4096 的全局层改用分组注意力，直接写回两卡的输出。更长的全局历史以及 FP8 缓存仍可使用 FlashInfer。仓库已包含所需头文件（基于 v0.6.16.post1，含补丁），无需 Python 包或运行时 JIT。用 `-DFASTMUSE_FLASHINFER_DIR=` 关闭，或用 `-UFASTMUSE_FLASHINFER_DIR` 清除旧构建目录中的设置并恢复默认值。
+SM80 及以上默认编译 [FlashInfer 预填充后端](https://github.com/ztxz16/fastllm/tree/0f854f02ea3888b5c24273624b79415ddd8b5361/third_party/flashinfer)。单次前向只包含一个请求且连续输入至少 257 行时，默认启用该后端，滑窗回绕时借用 FFN 工作区整理可见的 KV。官方 INT4 在单卡和双卡上使用相同的预填充注意力实现。其他格式在 SM80 和 SM86 双卡按头分片时，BF16 缓存的滑窗层和历史总长不超过 4096 的全局层改用分组注意力，直接写回两卡的输出。更长的全局历史以及 FP8 缓存仍可使用 FlashInfer。仓库已包含所需头文件（基于 v0.6.16.post1，含补丁），无需 Python 包或运行时 JIT。用 `-DFASTMUSE_FLASHINFER_DIR=` 关闭，或用 `-UFASTMUSE_FLASHINFER_DIR` 清除旧构建目录中的设置并恢复默认值。
 
 使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留全部 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
 
