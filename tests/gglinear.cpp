@@ -1,4 +1,5 @@
 #include "core.h"
+#include <algorithm>
 #include "tree.h"
 #include <array>
 #include <algorithm>
@@ -25,6 +26,7 @@ constexpr Fixture cases[] = {{F32, 0x5c3812c5u},
                              {Q5_0, 0x5f8ff8a5u},
                              {Q5_1, 0xd198ec97u},
                              {Q8_0, 0x28e0c499u},
+                             {Q2_0, 0x9b1b6f45u}, // 64 values per block, decoded as (code - 1) * d.
                              {Q2_K, 0x188179f1u},
                              {Q3_K, 0xdf7afe35u},
                              {Q4_K, 0x00d8b9dbu, 0x77da07d1u},
@@ -84,6 +86,98 @@ uint32_t checksum(const uint16_t *src, int stride) {
     return hash;
 }
 
+// Compare with the original no-workspace dot path, including a final odd
+// 256-column block, two-byte aligned rows and strided partial outputs.
+template <int k = 3 * K, size_t Count> bool checkShort(const Type (&types)[Count], bool a8) {
+    constexpr int cols = 19, stride = cols * Count + 8, rows = 9;
+    Device d{};
+    Allocation arena;
+    std::vector<uint8_t> src;
+    for (Type type : types) {
+        size_t pos = src.size();
+        size_t block = rowBytes(type, K);
+        src.resize(pos + cols * rowBytes(type, k));
+        std::array<uint8_t, K * sizeof(float)> sample{};
+        fill(sample.data(), type);
+        for (int j = 0; pos < src.size(); pos += block, ++j) {
+            memcpy(src.data() + pos, sample.data(), std::min(block, src.size() - pos));
+            if (type == IQ3_S || type == IQ3_XXS || type == IQ2_S) {
+                // Walk every codebook entry and exercise both bytes of each high-bit pair.
+                const int count = type == IQ2_S ? 4 : 8;
+                const int extra = type == IQ2_S ? 2 : (type == IQ3_S ? 1 : 0);
+                for (int g = 0; g < 8; ++g) {
+                    unsigned high = 0;
+                    for (int i = 0; i < count; ++i) {
+                        int code = (((j * 8 + g) * count + i) * 137) & ((256 << extra) - 1);
+                        src[pos + 2 + g * count + i] = uint8_t(code);
+                        high |= (code >> 8) << (extra * i);
+                    }
+                    if (extra)
+                        src[pos + 66 + g] = uint8_t(high);
+                }
+            } else {
+                src[pos + 4] ^= uint8_t(j * 37);
+            }
+        }
+    }
+    std::vector<B> input(rows * k), reference(rows * k);
+    for (int i = 0; i < rows * k; ++i) {
+        if (a8) {
+            // Use exactly representable scales and include empty blocks.
+            // Non-integer values make a silent BF16 fallback fail the test.
+            float d = (i / 32 % 7 == 0) ? 0.f : (i / 32 % 2 ? 1.f : .5f);
+            float v = i % 32 ? float(i * 37 % 127 - 63) + .25f : -127.f;
+            input[i] = B(d * v);
+            reference[i] = B(d * floorf(v + .5f));
+        } else {
+            reference[i] = input[i] = B(float((i * 71 + i / 17) % 313 - 156) / 257.f);
+        }
+    }
+    uint8_t *w;
+    B *x, *y, *tmp;
+    auto bind = [&] {
+        w = arena.take<uint8_t>(src.size());
+        x = arena.take<B>(input.size() + 4);
+        y = arena.take<B>(rows * stride);
+        tmp = arena.take<B>(input.size());
+    };
+    bind();
+    arena.reserve();
+    bind();
+    size_t offset = 0;
+    for (Type type : types) {
+        d.gg.parts.emplace(w + offset, GGPart{type, cols, k});
+        offset += cols * rowBytes(type, k);
+    }
+    GPU(cudaMemcpy(w, src.data(), src.size(), cudaMemcpyHostToDevice));
+    std::vector<uint16_t> ref(rows * stride), actual(ref.size());
+    for (int m = 1; m <= rows; ++m) {
+        auto run = [&](B *scratch, auto &out) {
+            d.t.blasSpace = scratch;
+            d.gg.a8 = a8 && scratch != nullptr;
+            // Nine rows must bypass both short paths.
+            const auto &values = (scratch || m > 8) ? input : reference;
+            // Compare aligned IQ GEMV against its 8-byte aligned BF16 fallback.
+            auto *in = x + (!a8 && scratch && m == 1 ? 4 : 0);
+            GPU(cudaMemcpy(in, values.data(), values.size() * sizeof(B), cudaMemcpyHostToDevice));
+            GPU(cudaMemset(y, 0, out.size() * sizeof(B)));
+            if (!ggLinear(d, w, in, y + 3, m, cols * std::size(types), k, {stride}))
+                return false;
+            GPU(cudaMemcpy(out.data(), y, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
+            return true;
+        };
+        if (!run(nullptr, ref) || !run(tmp, actual) || ref != actual) {
+            for (size_t i = 0; i < ref.size(); ++i)
+                if (ref[i] != actual[i]) {
+                    fprintf(stderr, "GGUF short projection a8=%d m=%d index=%zu got %x expected %x\n",
+                            int(a8), m, i, actual[i], ref[i]);
+                    break;
+                }
+            return false;
+        }
+    }
+    return true;
+}
 #if FASTMUSE_SM >= 80
 bool checkTree() {
     // Both branches predict token 9. The second branch matches the target,
@@ -205,7 +299,7 @@ bool checkEmbedding() {
 #ifndef FASTMUSE_SM75
 // Replay a ragged mixed projection into the second half of a TP destination.
 // Compare with the original WMMA kernel, including the untouched first half.
-bool checkPrefill(bool tiled = false) {
+bool checkPrefill(Type left, Type right, bool tiled = false) {
     constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = panelRows(rows);
     static_assert(padded <= bucket(rows));
     Device d{};
@@ -213,11 +307,11 @@ bool checkPrefill(bool tiled = false) {
     GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
     createPlans(d);
     Allocation a;
-    const size_t first = cols * rowBytes(Q4_K, K), second = cols * rowBytes(Q8_0, K);
+    const size_t first = cols * rowBytes(left, K), second = cols * rowBytes(right, K);
     std::vector<uint8_t> weights(first + second);
     for (int i = 0; i < cols; ++i) {
-        fill(weights.data() + i * rowBytes(Q4_K, K), Q4_K);
-        fill(weights.data() + first + i * rowBytes(Q8_0, K), Q8_0);
+        fill(weights.data() + i * rowBytes(left, K), left);
+        fill(weights.data() + first + i * rowBytes(right, K), right);
     }
     std::vector<B> input(padded * K, B(0.f));
     for (int i = 0; i < padded; ++i)
@@ -233,13 +327,13 @@ bool checkPrefill(bool tiled = false) {
     bind();
     a.reserve();
     bind();
-    d.gg.parts.emplace(w, GGPart{Q4_K, cols, K, tiled});
-    d.gg.parts.emplace(w + first, GGPart{Q8_0, cols, K, tiled});
+    d.gg.parts.emplace(w, GGPart{left, cols, K, tiled});
+    d.gg.parts.emplace(w + first, GGPart{right, cols, K, tiled});
 #if FASTMUSE_SM >= 80
     if (tiled) {
         GPU(cudaHostRegister(weights.data(), weights.size(), cudaHostRegisterMapped));
-        loadGGMma(Q4_K, weights.data(), w, first, K, 0, d.stream);
-        loadGGMma(Q8_0, weights.data() + first, w + first, second, K, 0, d.stream);
+        loadGGMma(left, weights.data(), w, first, K, 0, d.stream);
+        loadGGMma(right, weights.data() + first, w + first, second, K, 0, d.stream);
         GPU(cudaStreamSynchronize(d.stream));
         GPU(cudaHostUnregister(weights.data()));
     } else
@@ -268,6 +362,25 @@ bool checkPrefill(bool tiled = false) {
     ok &= run(GGPrefillMin, true);
     read(fallback);
     unseal();
+
+    if (!tiled) {
+        // The smallest tail that fits in a 128-row bucket reuses the graph.
+        // The adjacent 64-row case must not touch a single padded output.
+        constexpr int tail = GGPrefillMin / 2 + 1;
+        static_assert(panelRows(tail) == bucket(tail) && panelRows(tail - 1) > bucket(tail - 1));
+        std::vector<uint16_t> paddedTail(GGPrefillMin * stride);
+        ok &= run(GGPrefillMin, true);
+        seal();
+        ok &= run(tail, true);
+        read(paddedTail);
+        ok &= std::equal(paddedTail.begin(), paddedTail.end(), ref.begin());
+        ok &= run(tail - 1, true);
+        read(paddedTail);
+        auto end = paddedTail.begin() + (tail - 1) * stride;
+        ok &= std::equal(paddedTail.begin(), end, ref.begin());
+        ok &= std::all_of(end, paddedTail.end(), [](uint16_t x) { return x == 0; });
+        unseal();
+    }
     freePlans(d);
     GPU(cudaStreamDestroy(d.stream));
     if (!ok || ref != actual || !std::equal(fallback.begin(), fallback.end(), ref.begin())) {
@@ -287,13 +400,28 @@ int main(int argc, char **argv) {
         return 77;
     Device d{};
 #ifndef FASTMUSE_SM75
-    if (!projectionOnly && !checkPrefill())
+    if (!projectionOnly && (!checkPrefill(Q4_K, Q8_0) || !checkPrefill(Q2_0, IQ3_XXS) ||
+                            !checkPrefill(IQ2_S, IQ3_S)))
         return 1;
 #endif
-    if (!checkEmbedding())
+    constexpr Type stripes[] = {Q3_K, Q6_K, Q4_0};
+    constexpr Type a8[] = {Q3_K, Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q2_0,
+                           Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS};
+    // Five Q2_0 blocks exercise a K tail and unaligned row starts.
+    constexpr Type q2[] = {Q2_0};
+    // Exercise multiple iterations and a partial warp for both 16- and
+    // 32-value IQ dots. IQ4_NL also permits K not divisible by 256.
+    constexpr Type iq[] = {IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS};
+    // IQ2_S exchanges words between lanes, IQ3 consumes adjacent pairs.
+    // Exercise both in a single projection with a shared 8-row activation tile.
+    constexpr Type octets[] = {IQ3_S, IQ2_S, IQ3_XXS};
+    constexpr Type nl[] = {IQ4_NL};
+    if (!checkEmbedding() || !checkShort(stripes, false) || !checkShort(a8, true) ||
+        !checkShort<320>(q2, true) || !checkShort<9 * K>(iq, true) || !checkShort<288>(nl, true) ||
+        !checkShort<26 * K>(octets, true) || !checkShort(iq, false))
         return 1;
 #if FASTMUSE_SM >= 80
-    if (!checkTree() || !checkMma() || (!projectionOnly && !checkPrefill(true)))
+    if (!checkTree() || !checkMma() || (!projectionOnly && !checkPrefill(Q4_K, Q8_0, true)))
         return 1;
 #endif
     Allocation a;
@@ -326,7 +454,7 @@ int main(int argc, char **argv) {
         GPU(cudaMemcpy(out.data(), y, out.size() * 2, cudaMemcpyDeviceToHost));
         for (int i = 0; i < N; i++) {
             uint32_t hash = checksum(out.data() + i, N);
-            bool packed = cases[i].type == Q4_K || cases[i].type == Q8_0;
+            bool packed = cases[i].type == Q4_K || cases[i].type == Q8_0 || cases[i].type == IQ4_XS;
             bool halfTile = FASTMUSE_SM == 75 && (rows == K || (rows == 32 && !packed));
             uint32_t expected = halfTile ? cases[i].fp16Hash : cases[i].hash;
             if (hash != expected) {

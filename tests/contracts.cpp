@@ -228,7 +228,7 @@ bool testGGUF() {
     shard(1, 8, 32, 1);
     if (!bad())
         return false;
-    for (auto t : {gguf::Q4_K, gguf::Q6_K, gguf::IQ1_M, gguf::IQ3_S, gguf::F16, gguf::BF16, gguf::F32}) {
+    for (auto t : {gguf::Q2_0, gguf::Q4_K, gguf::Q6_K, gguf::IQ1_M, gguf::IQ3_S, gguf::F16, gguf::BF16, gguf::F32}) {
         shard(1, t, 256);
         {
             gguf::Reader mixed(files.a);

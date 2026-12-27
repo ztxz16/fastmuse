@@ -18,6 +18,10 @@ dense-model inspection and draft limits for Muse.
 GGUF quantization block layouts, IQ codebooks and scalar reconstruction
 adapted from FastLLM 78e1317, third_party/gguf (ggml / llama.cpp).
 The ggml authors' MIT license is included in third_party/ggml/LICENSE.
+The GGUF kernels adapt FastLLM's Q2_0 block decoding, Q3_K MMVQ dot,
+IQ sign expansion and split-K verification MMQ (61ecf52de, Apache 2.0).
+The original GGML IQ kernels credit the ggml authors and Iwan Kawrakow.
+See third_party/ggml/LICENSE.
 
 The prefill headers under third_party/flashinfer are a subset of the
 FastLLM 0f854f02 FlashInfer snapshot, based on FlashInfer v0.6.16.post1

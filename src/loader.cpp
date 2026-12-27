@@ -716,7 +716,7 @@ struct Import {
                     dst = alloc.take<uint8_t>(rows * stride);
                     if (!base)
                         base = dst;
-                    if (!vision && rows % 16 == 0 && GGPart::canTile(t.type, k))
+                    if (!vision && !gg.a8 && rows % 16 == 0 && GGPart::canTile(t.type, k))
                         storage = GGLayout::MmaTiles;
                     if (dst)
                         (rank ? other->gg : gg)

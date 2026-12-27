@@ -26,6 +26,7 @@ struct Output {
     }
 };
 
+#include "ggint8.cuh"
 #if FASTMUSE_SM >= 80
 #include "ggmma.cuh"
 #endif
@@ -45,10 +46,13 @@ __global__ void gather(const uint8_t *w, size_t pitch, const Row *rows, B *out, 
     }
 }
 
+template <Type T> constexpr bool hasPackedDot =
+    T == Q4_K || T == Q8_0 || T == Q2_0 || T == Q2_K || isIQ<T>;
+
 // Return the K offset of the first four values. Q4_K stores the
 // next four in the high nibbles, 32 columns after the first four.
 template <Type T> __device__ __forceinline__ int unpack8(const uint8_t *w, int lane, float (&values)[8]) {
-    static_assert(T == Q4_K || T == Q8_0);
+    static_assert(a8Supported<T>);
     int offset;
     if constexpr (T == Q8_0) {
         const uint8_t *p = w + lane / 4 * 34;
@@ -61,7 +65,7 @@ template <Type T> __device__ __forceinline__ int unpack8(const uint8_t *w, int l
             values[i * 2 + 1] = d * int8_t(v >> 8);
         }
         offset = lane * 8;
-    } else {
+    } else if constexpr (T == Q4_K) {
         const auto *sc = w + 4;
         unsigned q = reinterpret_cast<const unsigned *>(w + 16)[lane];
         int group = lane / 8 * 2;
@@ -76,6 +80,19 @@ template <Type T> __device__ __forceinline__ int unpack8(const uint8_t *w, int l
                 values[i * 4 + j] = d * ((q >> (8 * j + 4 * i)) & 15) - bias;
         }
         offset = group * 32 + lane % 8 * 4;
+    } else {
+        // Reuse packed codebook lookups and scales across eight BF16 values.
+        // Only Q4_K uses two non-contiguous groups.
+        constexpr auto f = format(T);
+        offset = lane * 8;
+        const auto *p = w + offset / f.block * f.bytes;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            auto v = a8Weights<T>(p, (offset % f.block) / 32, offset % 32 + i * 4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[i * 4 + j] = v.d * int8_t(unsigned(v.q) >> (8 * j)) + v.offset;
+        }
     }
     return offset;
 }
@@ -89,28 +106,35 @@ __global__ void packedDot(const uint8_t *w, size_t pitch, const B *x, Output out
     if (c >= n)
         return;
     int lane = threadIdx.x % 32;
-    int row = blockIdx.y * Rows;
+    int row = Rows == 1 ? 0 : blockIdx.y * Rows;
     float acc[Rows]{};
     w += c * pitch;
     constexpr int bytes = 256 / format(T).block * format(T).bytes;
+    // Overlap independent codebook reads without changing BF16 accumulation order.
+#pragma unroll (Rows == 1 && isIQ<T> ? 2 : 1)
     for (int first = 0; first < k; first += 256, w += bytes) {
         float values[8];
         int offset = unpack8<T>(w, lane, values);
 #pragma unroll
         for (int r = 0; r < Rows; r++) {
-            if (row + r >= m)
+            if (Rows > 1 && row + r >= m)
                 continue;
             const B *in = x + size_t(row + r) * k + first + offset;
             union {
-                uint2 packed;
-                B b[4];
-            } lo, hi;
-            lo.packed = *reinterpret_cast<const uint2 *>(in);
-            hi.packed = *reinterpret_cast<const uint2 *>(in + (T == Q8_0 ? 4 : 32));
+                uint4 packed;
+                uint2 halves[2];
+                B b[8];
+            } input;
+            if constexpr (Rows == 1 && isIQ<T>) {
+                input.packed = *reinterpret_cast<const uint4 *>(in);
+            } else {
+                input.halves[0] = *reinterpret_cast<const uint2 *>(in);
+                input.halves[1] = *reinterpret_cast<const uint2 *>(in + (T == Q4_K ? 32 : 4));
+            }
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                acc[r] += values[i] * float(lo.b[i]);
-                acc[r] += values[i + 4] * float(hi.b[i]);
+                acc[r] += values[i] * float(input.b[i]);
+                acc[r] += values[i + 4] * float(input.b[i + 4]);
             }
         }
     }
@@ -121,6 +145,93 @@ __global__ void packedDot(const uint8_t *w, size_t pitch, const B *x, Output out
             acc[r] += __shfl_down_sync(0xffffffffu, acc[r], step);
         if (!lane && row + r < m)
             out.put(row + r, c, acc[r]);
+    }
+}
+
+// Transpose each 8x32 activation group once. Each lane then gets the same
+// eight columns as dot(), in the same order, with a single vector load.
+__global__ void packStripes(const B *x, uint4 *dst, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    x += i / 32 * 256 + i % 32;
+    union {
+        uint4 data;
+        B v[8];
+    } packed;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        packed.v[j] = x[32 * j];
+    dst[i] = packed.data;
+}
+
+// Decode four columns 32 apart from one half of a K block. The upper bits
+// and scales are shared. Both block layouts have only two-byte alignment.
+template <Type T>
+__device__ __forceinline__ void unpackStripe(const uint8_t *w, int lane, int half, float *v) {
+    if constexpr (T == Q3_K) {
+        unsigned lo = w[32 + 32 * half + lane], hi = w[lane] >> (4 * half);
+        float d = fp16(w + 108);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int s = 2 * i + lane / 16;
+            int a = (w[96 + s] >> (4 * half)) & 15;
+            int b = (w[104 + s % 4] >> (4 * half + 2 * (s / 4))) & 3;
+            int q = ((lo >> (2 * i)) & 3) | (((hi >> i) & 1) << 2);
+            v[i] = d * (a + 16 * b - 32) * (q - 4);
+        }
+    } else if constexpr (T == Q6_K) {
+        unsigned hi = w[128 + 32 * half + lane];
+        float d = fp16(w + 208);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int lo = w[64 * half + 32 * (i % 2) + lane] >> (4 * (i / 2));
+            int q = (lo & 15) | (((hi >> (2 * i)) & 3) << 4);
+            v[i] = d * int8_t(w[192 + 8 * half + 2 * i + lane / 16]) * (q - 32);
+        }
+    } else {
+        static_assert(T == Q4_0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            v[i] = unpack<T>(w, 128 * half + 32 * i + lane);
+    }
+}
+
+template <Type T, int Rows>
+__global__ void stripedDot(const uint8_t *w, size_t pitch, const uint4 *x, Output out, int m, int n, int k) {
+    int c = blockIdx.x * 4 + threadIdx.x / 32;
+    if (c >= n)
+        return;
+    int lane = threadIdx.x % 32;
+    float acc[Rows]{};
+    w += c * pitch;
+    constexpr int bytes = 256 / format(T).block * format(T).bytes;
+#pragma unroll 2
+    for (int first = 0; first < k; first += 256, w += bytes) {
+        float values[8];
+        unpackStripe<T>(w, lane, 0, values);
+        unpackStripe<T>(w, lane, 1, values + 4);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (r >= m)
+                continue;
+            union {
+                uint4 data;
+                B v[8];
+            } in;
+            in.data = x[(size_t(r) * k + first) / 8 + lane];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[r] += values[i] * float(in.v[i]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int s = 16; s; s /= 2)
+            acc[r] += __shfl_down_sync(0xffffffffu, acc[r], s);
+        if (!lane && r < m)
+            out.put(r, c, acc[r]);
     }
 }
 
@@ -150,8 +261,7 @@ __global__ void dot(const uint8_t *w, size_t pitch, const B *x, Output out, int 
     }
 }
 
-// Stage only one K slice per CTA. No dequantized matrix is materialized
-// in global memory. Accumulation, bias and the optional vision epilogue are FP32.
+// Reuse the prefill scratch buffer one output-channel tile at a time.
 #ifndef FASTMUSE_SM75
 template <Type T> __global__ void unpackTile(const uint8_t *w, B *dst, int groups) {
     constexpr int bytes = 256 / format(T).block * format(T).bytes;
@@ -166,7 +276,7 @@ template <Type T> __global__ void unpackTile(const uint8_t *w, B *dst, int group
 #pragma unroll
     for (int j = 0; j < 8; ++j)
         v[j] = B(values[j]);
-    if constexpr (T == Q8_0) {
+    if constexpr (T != Q4_K) {
         *reinterpret_cast<uint4 *>(out) = *reinterpret_cast<uint4 *>(v);
     } else {
         *reinterpret_cast<uint2 *>(out) = *reinterpret_cast<uint2 *>(v);
@@ -178,15 +288,19 @@ template <Type T>
 bool prefillGemm(Device &d, const uint8_t *w, size_t pitch, B *x, Output out, int m, int n, int k, bool mma) {
     return panelProject(d, x, out.data, m, n, k, out.stride, [&](int r, int rows, B *buf) {
         int groups = rows * k / 256;
-        if (mma)
-            ggmma::expand<T><<<groups / 16, 256, 0, d.stream>>>(reinterpret_cast<const uint4 *>(w + r * pitch),
-                                                                buf, k / 256);
-        else
-            unpackTile<T><<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch, buf, groups);
+        if constexpr (T == Q4_K || T == Q8_0 || T == Q4_0) {
+            if (mma) {
+                ggmma::expand<T><<<groups / 16, 256, 0, d.stream>>>(reinterpret_cast<const uint4 *>(w + r * pitch),
+                                                                    buf, k / 256);
+                return;
+            }
+        }
+        unpackTile<T><<<(groups + 7) / 8, 256, 0, d.stream>>>(w + r * pitch, buf, groups);
     });
 }
 #endif
 
+// Shared-memory fallback for unseen graph bindings and shorter sequences.
 template <Type T>
 __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int m, int n, int k) {
 #if __CUDA_ARCH__ >= 800
@@ -202,8 +316,9 @@ __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int
 #endif
         return Operand(v);
     };
-    constexpr bool packed = T == Q4_K || T == Q8_0;
-    constexpr int depth = packed ? 128 : 32;
+    constexpr bool packed = hasPackedDot<T>;
+    constexpr bool striped = T == Q3_K || T == Q6_K;
+    constexpr int depth = packed || striped ? 128 : 32;
     constexpr int ld = depth + 8;
     __shared__ __align__(32) Operand a[64 * ld], b[64 * ld];
     __shared__ __align__(32) float tmp[4][256];
@@ -240,10 +355,23 @@ __global__ void tile(const uint8_t *w, size_t pitch, const B *x, Output out, int
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         outTile[t] = coefficient(values[t]);
-                        outTile[t + (T == Q8_0 ? 4 : 32)] = coefficient(values[t + 4]);
+                        outTile[t + (T == Q4_K ? 32 : 4)] = coefficient(values[t + 4]);
                     }
                 } else {
                     *reinterpret_cast<uint4 *>(b + i * ld + j) = {};
+                }
+            }
+        } else if constexpr (striped) {
+            for (int i = warp; i < 64; i += 4) {
+                float values[4]{};
+                if (col + i < n)
+                    unpackStripe<T>(w + (col + i) * pitch + (z / 256) * format(T).bytes, lane,
+                                    (z / 128) % 2, values);
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    int j = lane + 32 * t;
+                    a[i * ld + j] = Operand(row + i < m ? float(x[size_t(row + i) * k + z + j]) : 0.f);
+                    b[i * ld + j] = coefficient(values[t]);
                 }
             }
         } else {
@@ -296,6 +424,7 @@ template <class Fn> void dispatch(Type type, Fn fn) {
         HANDLE(Q5_0);
         HANDLE(Q5_1);
         HANDLE(Q8_0);
+        HANDLE(Q2_0);
         HANDLE(Q2_K);
         HANDLE(Q3_K);
         HANDLE(Q4_K);
@@ -353,6 +482,12 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
     auto part = d.gg.parts.find(weights);
     if (part == d.gg.parts.end())
         return false;
+    InputLayout prepared = InputLayout::None;
+#ifndef FASTMUSE_SM75
+    // A 65..127 row tail already has a 128-row allocation. Reuse that
+    // prewarmed binding, without enabling extra workspace for small contexts.
+    const bool tiledPrefill = opts.prefill && d.gg.prefill && panelRows(m) <= bucket(m);
+#endif
     for (int offset = 0; offset < n; ++part) {
         require(part != d.gg.parts.end() && part->second.cols == k && part->second.rows <= n - offset,
                 "Invalid GGUF projection span");
@@ -378,12 +513,20 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
 #endif
         dispatch(part->second.type, [&](auto tag) {
             constexpr Type t = decltype(tag)::value;
-            if constexpr (t == Q4_K || t == Q8_0) {
+            const bool shortRows = m <= 8 && d.t.blasSpace && !part->second.mma;
+            if constexpr (a8Supported<t>) {
+                if (shortRows && d.gg.a8 && k % format(t).block == 0 &&
+                    size_t(m) * (k / 32) * sizeof(A8Block) <= BlasBytes) {
+                    flrt::paths::hit(flrt::paths::PackedDot);
+                    linearA8<t>(w, pitch, x, out, m, cols, k, stream, d.t.blasSpace, prepared);
+                    return;
+                }
 #ifndef FASTMUSE_SM75
                 // For short prompts MMA can reuse the original tiles without
                 // writing and rereading an expanded BF16 panel.
-                const int threshold = part->second.mma ? MmaPrefillMin : GGPrefillMin;
-                if (opts.prefill && d.gg.prefill && m >= threshold && k % 256 == 0 && !out.bias && !out.gelu &&
+                const bool panel = part->second.mma ? opts.prefill && d.gg.prefill && m >= MmaPrefillMin
+                                                    : tiledPrefill;
+                if (panel && k % 256 == 0 && !out.bias && !out.gelu &&
                     !out.add && prefillGemm<t>(d, w, pitch, x, out, m, cols, k, part->second.mma)) {
                     flrt::paths::hit(flrt::paths::Gemm);
                     return;
@@ -399,10 +542,30 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
                 }
             }
 #endif
-            if constexpr (t == Q4_K || t == Q8_0) {
+            if constexpr (t == Q3_K || t == Q6_K || t == Q4_0) {
+                if (shortRows && k % 256 == 0 && size_t(m) * k * sizeof(B) <= BlasBytes) {
+                    auto *packed = static_cast<uint4 *>(d.t.blasSpace);
+                    if (prepared != InputLayout::Stripes) {
+                        int count = m * k / 8;
+                        packStripes<<<(count + 127) / 128, 128, 0, stream>>>(x, packed, count);
+                        prepared = InputLayout::Stripes;
+                    }
+                    flrt::paths::hit(flrt::paths::PackedDot);
+                    int blocks = (cols + 3) / 4;
+                    if (m == 1)
+                        stripedDot<t, 1><<<blocks, 128, 0, stream>>>(w, pitch, packed, out, m, cols, k);
+                    else if (m <= 4)
+                        stripedDot<t, 4><<<blocks, 128, 0, stream>>>(w, pitch, packed, out, m, cols, k);
+                    else
+                        stripedDot<t, 8><<<blocks, 128, 0, stream>>>(w, pitch, packed, out, m, cols, k);
+                    return;
+                }
+            }
+            if constexpr (hasPackedDot<t>) {
                 if (m <= 32 && k % 256 == 0) {
                     flrt::paths::hit(flrt::paths::PackedDot);
-                    if (m == 1)
+                    // The single-row IQ vector load needs a 16-byte aligned input.
+                    if (m == 1 && (!isIQ<t> || reinterpret_cast<uintptr_t>(x) % 16 == 0))
                         packedDot<t, 1><<<(cols + 3) / 4, 128, 0, stream>>>(w, pitch, x, out, m, cols, k);
                     else if (m <= 4)
                         packedDot<t, 4><<<dim3((cols + 3) / 4, (m + 3) / 4), 128, 0, stream>>>(w, pitch, x, out,
@@ -413,7 +576,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
                     return;
                 }
             }
-            const bool scalar = m <= 8 || t == F32 || k % 32 || (t == Q8_0 && k % 128);
+            const bool scalar = m <= 8 || t == F32 || k % 32 || (hasPackedDot<t> && k % 128);
             flrt::paths::hit(scalar ? flrt::paths::GenericDot : flrt::paths::Tile);
             if (scalar)
                 dot<t><<<dim3((cols + 3) / 4, (m + 3) / 4), 128, 0, stream>>>(w, pitch, x, out, m, cols, k);

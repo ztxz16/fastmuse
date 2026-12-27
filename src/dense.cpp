@@ -17,7 +17,7 @@ struct Plan {
     cublasLtMatrixLayoutOpaque_t a{}, b{}, c{};
     cublasLtMatmulDescOpaque_t op{};
     cublasLtMatmulAlgo_t algo{};
-    bool init(cublasLtHandle_t h, int rows, int cols, int inner, int stride = 0, bool nv = false) {
+    bool init(cublasLtHandle_t h, int rows, int cols, int inner, int stride = 0, bool nv = false, bool gguf = false) {
         m = rows;
         n = cols;
         k = inner;
@@ -33,7 +33,8 @@ struct Plan {
         // Short NVFP4 panels need more thread blocks, especially Gate/Up.
         const bool small = nv && m <= 512;
         const int panelHint = small ? (k == H && n == F / 2 ? 128 : 256) : (wide ? 16384 : 4096);
-        layout(stride ? panelHint : m);
+        // Keep enough CTAs for short native GGUF panels.
+        layout(stride ? (gguf && m <= 256 ? 256 : panelHint) : m);
         GPU(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t trans = CUBLAS_OP_T;
         GPU(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
@@ -123,7 +124,7 @@ cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int str
         return nullptr;
     auto &graph = store.prefill[key];
     Plan p;
-    if (p.init(store.handle, m, n, k, stride, d.nvTarget))
+    if (p.init(store.handle, m, n, k, stride, d.nvTarget, d.gg.prefill))
         p.launch(d, x, static_cast<B *>(d.t.blasSpace), y, &graph);
     return graph;
 }

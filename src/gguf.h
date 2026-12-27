@@ -31,7 +31,8 @@ enum Type : uint32_t {
     IQ2_S = 22,
     IQ4_XS = 23,
     IQ1_M = 29,
-    BF16 = 30
+    BF16 = 30,
+    Q2_0 = 42
 };
 struct Format {
     int block, bytes;
@@ -54,6 +55,8 @@ constexpr Format format(Type t) {
         return {32, 24};
     case Q8_0:
         return {32, 34};
+    case Q2_0:
+        return {64, 18};
     case Q2_K:
         return {256, 84};
     case Q3_K:

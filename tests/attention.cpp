@@ -29,7 +29,7 @@ bool checkMask(bool local) {
         if constexpr (decode)
             a.blasSpace = mem.take<char>(verifyAttentionBytes(n));
 #endif
-        if constexpr (!decode && n < AttentionPrefillMin)
+        if constexpr (!decode)
             a.blasSpace = mem.take<char>(BlasBytes);
         a.mid = mem.take<B>(n * F);
     };
@@ -57,23 +57,59 @@ bool checkMask(bool local) {
     GPU(cudaMemcpy(a.packed, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
     attend(d, l, n, local, {decode ? nullptr : rows.data(), nullptr, 0, 1, decode});
     GPU(cudaMemcpy(output.data(), a.attention, output.size() * sizeof(B), cudaMemcpyDeviceToHost));
-    for (int i = 0; i < n; ++i) {
-        int end = start + i + 1, begin = local ? end - Window : 0;
-        int count = 0;
-        for (int t : pulses)
-            count += t >= begin && t < end;
-        for (int j = 0; j < Q; ++j) {
-            // A zero gate gives sigmoid(0) = 0.5.
-            float ref = count * (j < Q / 2 ? 128.f : -64.f) / (end - begin);
-            float got = float(output[i * Q + j]);
-            if (!std::isfinite(got) || std::fabs(got - ref) > .005f * std::fabs(ref)) {
-                std::fprintf(stderr, "attention local=%d row=%d col=%d got=%g expected=%g\n",
-                             local, i, j, got, ref);
-                return false;
+    auto check = [&](int countRows) {
+        for (int i = 0; i < countRows; ++i) {
+            int end = start + i + 1, begin = local ? end - Window : 0;
+            int count = 0;
+            for (int t : pulses)
+                count += t >= begin && t < end;
+            for (int j = 0; j < Q; ++j) {
+                // A zero gate gives sigmoid(0) = 0.5.
+                float ref = count * (j < Q / 2 ? 128.f : -64.f) / (end - begin);
+                float got = float(output[i * Q + j]);
+                if (!std::isfinite(got) || std::fabs(got - ref) > .005f * std::fabs(ref)) {
+                    std::fprintf(stderr, "attention local=%d row=%d col=%d got=%g expected=%g\n",
+                                 local, i, j, got, ref);
+                    return false;
+                }
             }
         }
+        return true;
+    };
+    if (!check(n))
+        return false;
+#ifndef FASTMUSE_SM75
+    // The replay cases exercise native GGUF. Larger eight-way splits
+    // spill from partial into the shared BLAS workspace.
+    if constexpr (decode)
+        return true;
+    GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    bool ok = true;
+    for (int m : {1, 4, 8, 17, 32, 33}) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        GPU(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal));
+        attend(d, l, m, local, {});
+        GPU(cudaStreamEndCapture(d.stream, &graph));
+        GPU(cudaGraphInstantiate(&exec, graph, 0));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            GPU(cudaMemsetAsync(a.partial, 0x7f, n * (32 * 130 + 2) * sizeof(float), d.stream));
+            if (m > 8)
+                GPU(cudaMemsetAsync(a.blasSpace, 0x7f, verifyAttentionBytes(m), d.stream));
+            GPU(cudaMemsetAsync(a.attention, 0xff, m * Q * sizeof(B), d.stream));
+            GPU(cudaGraphLaunch(exec, d.stream));
+            GPU(cudaStreamSynchronize(d.stream));
+            GPU(cudaMemcpy(output.data(), a.attention, m * Q * sizeof(B), cudaMemcpyDeviceToHost));
+            ok &= check(m);
+        }
+        GPU(cudaGraphExecDestroy(exec));
+        GPU(cudaGraphDestroy(graph));
     }
+    GPU(cudaStreamDestroy(d.stream));
+    return ok;
+#else
     return true;
+#endif
 }
 
 // Distinct impulses make slot aliasing visible. Exercise short and long

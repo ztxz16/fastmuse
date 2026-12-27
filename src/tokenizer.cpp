@@ -94,9 +94,11 @@ struct Tokenizer::Impl {
         };
         if (gguf::modelFile(dir)) {
             gguf::Reader reader(gguf::resolve(dir), true);
+            // Meta's Glimmer 1.5 GGUF calls the same BPE split pattern inkling2.
+            const auto &pre = reader.strings.at("tokenizer.ggml.pre");
             if (reader.strings.at("general.architecture") != "muse-glimmer" ||
                 reader.strings.at("tokenizer.ggml.model") != "gpt2" ||
-                reader.strings.at("tokenizer.ggml.pre") != "llama4" || reader.tokens.size() != Vocab ||
+                (pre != "llama4" && pre != "inkling2") || reader.tokens.size() != Vocab ||
                 reader.merges.empty())
                 throw std::runtime_error("Expected Muse Glimmer GGUF BPE vocabulary");
             for (int i = 0; i < Vocab; i++)

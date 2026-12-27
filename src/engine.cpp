@@ -290,6 +290,7 @@ struct Engine::Impl {
         GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
         peer.device = config.peer;
         peer.batch = config.batch;
+        peer.gg.a8 = d.gg.a8;
         int canWrite = 0;
         GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
         int canRead = 0;
@@ -435,6 +436,8 @@ struct Engine::Impl {
         require(!c.fp8Kv, "FP8 KV requires SM75 or newer");
 #endif
         const GGFiles files(c);
+        require(!c.ggufA8 || (!c.cpu && (files.target || files.assistant)), "--gguf-a8 requires CUDA and GGUF");
+        d.gg.a8 = c.ggufA8;
         if (files.target)
             d.gg.target = GGLayout::Native;
         if (files.assistant)
@@ -467,7 +470,7 @@ struct Engine::Impl {
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
         if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
             for (const auto &[name, t] : files.target->tensors) {
-                if (name.starts_with("blk.") && (t.type == gguf::Q4_K || t.type == gguf::Q8_0)) {
+                if (name.starts_with("blk.") && gguf::format(t.type).block > 1) {
                     d.gg.prefill = true;
                     break;
                 }

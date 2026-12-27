@@ -173,6 +173,7 @@ enum class GGLayout { None, Native, Q8Tiles, MmaTiles };
 struct GGWeights {
     GGLayout target = GGLayout::None, draft = GGLayout::None, projector = GGLayout::None;
     gguf::Type embedding = gguf::BF16;
+    bool a8 = false;
     std::map<const void *, GGPart> parts;
 #ifndef FASTMUSE_SM75
     bool prefill = false;
