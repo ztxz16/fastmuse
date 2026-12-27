@@ -6,6 +6,7 @@ namespace fastmuse {
 #ifdef FASTMUSE_PORTABLE
 #include "portable.cuh"
 #if FASTMUSE_SM < 89
+#include "verify_fp8.cuh"
 // Ampere has BF16 tensor cores but lacks native FP8 MMA. Expand one
 // panel into the existing workspace, keeping the activation in BF16.
 __global__ void expandFp8(const uint8_t *w, const float *scale, B *out, int k) {
@@ -41,17 +42,18 @@ static bool blockGemm(void *x, void *w, float *sx, float *sw, void *y, int m, in
 }
 #endif
 #endif
-__device__ __forceinline__ B swiglu(const B *input, int i) {
-    int src = i + i / F * F;
+__device__ __forceinline__ B swiglu(const B *input, int i, int width = F) {
+    int src = i + i / width * width;
     float g = float(input[src]);
-    return B((g / (1.f + expf(-g))) * float(input[src + F]));
+    return B((g / (1.f + expf(-g))) * float(input[src + width]));
 }
 __global__ void gateProduct(const B *input, B *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     out[i] = swiglu(input, i);
 }
 
-template <bool SwiGLU> __global__ void groupQuant(B *x, uint8_t *out, float *scales, int m, int k) {
+template <bool SwiGLU, bool Paired = false>
+__global__ void groupQuant(B *x, uint8_t *out, float *scales, int m, int k) {
     const int lane = threadIdx.x % 32, group = blockIdx.x * 4 + threadIdx.x / 32;
     const int idx = group * 128 + 4 * lane;
     if (idx >= m * k)
@@ -59,7 +61,7 @@ template <bool SwiGLU> __global__ void groupQuant(B *x, uint8_t *out, float *sca
     float v[4], a = 0;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-        v[j] = float(SwiGLU ? swiglu(x, idx + j) : x[idx + j]);
+        v[j] = float(SwiGLU ? swiglu(x, idx + j, Paired ? F / 2 : F) : x[idx + j]);
         a = fmaxf(a, fabsf(v[j]));
     }
     for (int i = 16; i; i >>= 1)
@@ -69,7 +71,8 @@ template <bool SwiGLU> __global__ void groupQuant(B *x, uint8_t *out, float *sca
         scales[(group % (k / 128)) * m + idx / k] = scale;
     float inv = 1.f / scale;
     auto val = __nv_fp8x4_e4m3(make_float4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv));
-    *reinterpret_cast<unsigned *>(out + idx) = val.__x;
+    int dst = Paired ? idx + idx / (F / 2) * (F / 2) : idx;
+    *reinterpret_cast<unsigned *>(out + dst) = val.__x;
 }
 void activate(Device &d, int m, bool pack) {
     static_assert(F % 512 == 0);
@@ -79,12 +82,12 @@ void activate(Device &d, int m, bool pack) {
     else
         gateProduct<<<m * F / 256, 256, 0, d.stream>>>(a.gateup, a.mid);
 }
-static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
+static void localProject(Device &d, Matrix w, B *x, B *y, int m, bool verify = false) {
 #ifdef FASTMUSE_SM75
     projectTuring(d, w, x, y, m);
 #else
     auto &a = d.t;
-    if (m < Fp8PackMin && (FASTMUSE_SM < 89 || (FASTMUSE_SM == 120 && m > 4))) {
+    if (verify || (m < Fp8PackMin && (FASTMUSE_SM < 89 || (FASTMUSE_SM == 120 && m > 4)))) {
         auto *input = reinterpret_cast<const uint8_t *>(x);
         if (m > 8)
             Fp8DecodeNoSmemPrefetchKernel<2, 4, true>
@@ -134,31 +137,55 @@ static void localProject(Device &d, Matrix w, B *x, B *y, int m) {
 }
 
 // Keep remote reads coalesced and load each activation only once from rank 0.
-__global__ void copyInput(const uint4 *src, uint4 *dst, int count) {
+__global__ void copyInput(const uint4 *src, uint4 *dst, int count, const float *scales, float *otherScales) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count)
         dst[i] = src[i];
+    // The scale plane is stored in group-major order. Copy it verbatim.
+    if (scales && i < count / 8)
+        otherScales[i] = scales[i];
 }
 
-// Split every output projection on 128-row boundaries. With PCIe-only
-// devices a single pinned bounce buffer also handles systems without P2P.
-void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
+// Scatter compact projections into disjoint column ranges of the output.
+__global__ void storeHalf(const uint4 *src, uint4 *dst, int width, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        dst[i + i / width * width] = src[i];
+}
+static void launchProjection(Device &rank, Matrix matrix, B *input, B *dst, int m, bool prefill,
+                             int outputStride = 0, bool verify = false) {
 #if FASTMUSE_SM >= 80
-    if (d.nvTarget)
-        return nvLinear(d, x, w.w, y, m, w.n, w.k, prefill);
+    if (rank.nvTarget)
+        return nvLinear(rank, input, matrix.w, dst, m, matrix.n, matrix.k, prefill);
 #endif
-    auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {
-        if (d.gg.target == GGLayout::Native) {
-            int stride = d.gg.start ? w.n : matrix.n;
-            require(ggLinear(rank, matrix.w, input, dst, m, matrix.n, matrix.k, {stride, prefill}),
-                    "Missing GGUF projection");
-        } else {
+    if (rank.gg.target == GGLayout::Native) {
+        int stride = outputStride ? outputStride : matrix.n;
+        require(ggLinear(rank, matrix.w, input, dst, m, matrix.n, matrix.k, {stride, prefill}),
+                "Missing GGUF projection");
+    } else {
 #if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
-            if (prefill && input && fp8Panel(d, m) && fp8Prefill(rank, matrix, input, dst, m))
-                return;
-#endif
-            localProject(rank, matrix, input, dst, m);
+        if (!prefill && m > 16) {
+            if (m <= 32)
+                verifyFp8<4><<<dim3(matrix.n / 64, 1), 128, 0, rank.stream>>>(input, matrix.w, matrix.s, dst, m,
+                                                                              matrix.k, matrix.n);
+            else
+                verifyFp8<8><<<dim3(matrix.n / 64, (m + 63) / 64), 128, 0, rank.stream>>>(
+                    input, matrix.w, matrix.s, dst, m, matrix.k, matrix.n);
+            return;
         }
+        if (prefill && input && fp8Panel(rank, m) && fp8Prefill(rank, matrix, input, dst, m))
+            return;
+#endif
+        localProject(rank, matrix, input, dst, m, verify);
+    }
+}
+#if FASTMUSE_SM >= 80
+#include "paired.cuh"
+#endif
+
+void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
+    auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {
+        launchProjection(rank, matrix, input, dst, m, prefill, d.splitStart ? w.n : 0);
     };
     if (!d.peer) {
         run(d, w, x, y);
@@ -166,20 +193,46 @@ void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
     }
     auto &peer = *d.peer;
     Matrix left{w.w, w.s, w.n / 2, w.k}, right{w.other, w.otherScales, w.n / 2, w.k};
-    if (d.gg.start) {
+    if (d.splitStart) {
+        auto shard = [&](Device &rank, Matrix mat, B *src, B *tmp, B *dst) {
+            // Native GGUF accepts the full output stride and writes in place.
+            if (d.gg.target == GGLayout::Native || m == 1)
+                return run(rank, mat, src, dst);
+            run(rank, mat, src, tmp);
+            int count = m * mat.n / 8;
+            storeHalf<<<(count + 255) / 256, 256, 0, rank.stream>>>(
+                reinterpret_cast<const uint4 *>(tmp), reinterpret_cast<uint4 *>(dst), mat.n / 8, count);
+        };
+        // Send the same FP8 groups and FP32 scales to both GEMMs. When the
+        // previous operation already packed its output there is no BF16 x.
+        B *otherInput = peer.t.x;
+        auto *src = reinterpret_cast<const uint4 *>(x);
+        auto *dst = reinterpret_cast<uint4 *>(otherInput);
+        int count = m * w.k / 8;
+        const float *scales = nullptr;
+#ifndef FASTMUSE_SM75
+        if (packActivation(d, m, !prefill)) {
+            if (x)
+                groupQuant<false>
+                    <<<(m * w.k + 511) / 512, 128, 0, d.stream>>>(x, d.t.quant, d.t.scales, m, w.k);
+            count /= 2;
+            src = reinterpret_cast<const uint4 *>(d.t.quant);
+            dst = reinterpret_cast<uint4 *>(peer.t.quant);
+            scales = d.t.scales;
+            x = otherInput = nullptr;
+        }
+#endif
         // Both streams write disjoint column ranges of the same output.
         // Cross-device events let this fork/join be replayed in CUDA Graphs.
-        GPU(cudaEventRecord(d.gg.start, d.stream));
+        GPU(cudaEventRecord(d.splitStart, d.stream));
         GPU(cudaSetDevice(peer.device));
-        GPU(cudaStreamWaitEvent(peer.stream, d.gg.start, 0));
-        int count = m * w.k / 8;
-        copyInput<<<(count + 255) / 256, 256, 0, peer.stream>>>(reinterpret_cast<const uint4 *>(x),
-                                                                reinterpret_cast<uint4 *>(peer.t.x), count);
-        run(peer, right, peer.t.x, y + w.n / 2);
-        GPU(cudaEventRecord(d.gg.done, peer.stream));
+        GPU(cudaStreamWaitEvent(peer.stream, d.splitStart, 0));
+        copyInput<<<(count + 255) / 256, 256, 0, peer.stream>>>(src, dst, count, scales, peer.t.scales);
+        shard(peer, right, otherInput, peer.t.proj, y + w.n / 2);
+        GPU(cudaEventRecord(d.splitDone, peer.stream));
         GPU(cudaSetDevice(d.device));
-        run(d, left, x, y);
-        GPU(cudaStreamWaitEvent(d.stream, d.gg.done, 0));
+        shard(d, left, x, d.t.q, y);
+        GPU(cudaStreamWaitEvent(d.stream, d.splitDone, 0));
         return;
     }
     size_t inBytes = size_t(m) * w.k * sizeof(B);

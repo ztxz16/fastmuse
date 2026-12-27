@@ -172,7 +172,7 @@ struct Import {
             throw std::invalid_argument("Invalid NVFP4 tensor: " + name);
         return it->second;
     }
-    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = true,
+    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = FASTMUSE_SM < 80,
                     [[maybe_unused]] bool remote = false) {
         int n = 0;
         for (auto &[name, rows] : parts)
@@ -196,7 +196,7 @@ struct Import {
             auto *dst = (right ? *peer : arena).take<NvTile>(tiles);
             (rank ? result.other : result.w) = reinterpret_cast<uint8_t *>(dst);
 #endif
-            int row = 0;
+            int row = 0, offset = 0;
             for (auto &[name, rows] : parts) {
                 require(rows % (16 * ranks) == 0 && k % 32 == 0, "Invalid NVFP4 shard alignment");
                 auto key = name + ".weight";
@@ -213,7 +213,13 @@ struct Import {
                             std::isfinite(factor) && (!scale || factor == scale),
                         "Invalid or inconsistent fused NVFP4 weight_scale_2");
                 scale = factor;
-                int local = rows / ranks;
+                // Direct TP keeps the matching halves of each fused projection together.
+                auto begin = [&](int r) {
+                    return (FASTMUSE_SM < 80 || primary.sent) ? r * (rows / ranks)
+                                                              : std::clamp(r * (n / ranks) - offset, 0, rows);
+                };
+                int first = begin(rank), local = begin(rank + 1) - first;
+                offset += rows;
                 if (dst) {
 #if FASTMUSE_SM == 70
                     auto plane = [&](const Tensor &t, uint8_t *base, int stride) {
@@ -230,7 +236,7 @@ struct Import {
                     int step = int(WindowBytes / (groups * sizeof(NvTile))) * 16;
                     require(step > 0, "NVFP4 tile exceeds upload window");
                     for (int i = 0; i < local; i += step) {
-                        size_t start = size_t(rank * local + i) * k;
+                        size_t start = size_t(first + i) * k;
                         size_t bytes = size_t(std::min(step, local - i)) * k / 2;
                         Job j{codes.file->fd, codes.offset + start / 2,
                               bytes,          reinterpret_cast<char *>(dst + ((row + i) / 16) * groups),
@@ -266,21 +272,23 @@ struct Import {
             right = reinterpret_cast<B *>(w.other);
         };
         auto a = prefix + "self_attn.", f = prefix + "mlp.";
-        assign(nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}), l.qkv,
-               l.otherQkv);
+        assign(nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}},
+                        primary.sent != nullptr),
+               l.qkv, l.otherQkv);
         auto kv = [](Device &rank, B *p, int q) {
             auto *v = reinterpret_cast<NvTile *>(p) + size_t(q / 16) * (H / 32);
             rank.nvScales.emplace(v, rank.nvScales.at(p));
             return reinterpret_cast<B *>(v);
         };
         if (l.qkv) {
-            l.packedKv = kv(primary, l.qkv, peer ? Q / 2 : Q);
-            if (peer)
+            l.packedKv = kv(primary, l.qkv, l.otherQkv ? Q / 2 : Q);
+            if (l.otherQkv)
                 l.packedPeerKv = kv(*other, l.otherQkv, Q / 2);
         }
-        assign(nvMatrix(Q, {{a + "o_proj", H}}), l.o, l.otherO);
-        assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}), l.gateup, l.otherGate);
-        assign(nvMatrix(F, {{f + "down_proj", H}}), l.down, l.otherDown);
+        assign(nvMatrix(Q, {{a + "o_proj", H}}, primary.sent != nullptr), l.o, l.otherO);
+        assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}, primary.sent != nullptr), l.gateup,
+               l.otherGate);
+        assign(nvMatrix(F, {{f + "down_proj", H}}, primary.sent != nullptr), l.down, l.otherDown);
 #endif
     }
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
@@ -326,7 +334,7 @@ struct Import {
             std::vector<Part> keys;
             for (const auto &[name, rows] : parts)
                 keys.emplace_back(prefix + name + "_proj", rows);
-            return nvMatrix(k, keys);
+            return nvMatrix(k, keys, true);
         }
         // Column parallel output tiles are contiguous in checkpoint order.
         // A rank owns entire 128-row scale blocks, even when a fused matrix
@@ -356,7 +364,6 @@ struct Import {
         }
         return {w, s, n, k, right, scale};
     }
-#ifdef FASTMUSE_SM75
     B *shard(const std::string &name, int n, int k, B *&other) {
         size_t half = size_t(n / 2) * k;
         auto *left = arena.take<B>(half);
@@ -364,7 +371,6 @@ struct Import {
         add(name, {n, k}, left, false, false, false, other, half * sizeof(B));
         return left;
     }
-#endif
     void plan(Model &m, bool direct, [[maybe_unused]] bool hasDraft) {
         const std::string root = "model.language_model.";
         if (primary.nvTarget) {
@@ -373,7 +379,7 @@ struct Import {
             m.head4 = nvMatrix(H, {{"lm_head", Vocab}}).volta();
 #else
             m.embed = reinterpret_cast<B *>(nvMatrix(H, {{root + "embed_tokens", Vocab}}, false).w);
-            auto head = nvMatrix(H, {{"lm_head", Vocab}});
+            auto head = nvMatrix(H, {{"lm_head", Vocab}}, direct);
             m.head = reinterpret_cast<B *>(head.w);
             m.otherHead = reinterpret_cast<B *>(head.other);
 #endif
@@ -398,13 +404,11 @@ struct Import {
 #endif
             {
                 m.embed = bf(root + "embed_tokens.weight", Vocab, H);
-                m.head = bf("lm_head.weight", Vocab, H);
+                m.head =
+                    direct ? shard("lm_head.weight", Vocab, H, m.otherHead) : bf("lm_head.weight", Vocab, H);
             }
         }
-        bool paired = false;
-#ifdef FASTMUSE_SM75
-        paired = direct;
-#endif
+        const bool paired = direct;
         m.norm = norm(root + "norm", false);
         for (int i = 0; i < L; i++) {
             auto p = root + "layers." + std::to_string(i) + ".";
@@ -469,14 +473,10 @@ struct Import {
             return v;
         };
         auto projection = [&](const std::string &key, int n, int k, B *&other) {
-#ifdef FASTMUSE_SM75
-            if (direct)
-                return shard(key, n, k, other);
-#endif
-            return bf(key, n, k);
+            return direct ? shard(key, n, k, other) : bf(key, n, k);
         };
         if (primary.nvDraft) {
-            auto fc = nvMatrix(DraftLayers * H, {{"fc", H}});
+            auto fc = nvMatrix(DraftLayers * H, {{"fc", H}}, direct);
 #if FASTMUSE_SM == 70
             d.fc4 = fc.volta();
 #else
@@ -497,7 +497,11 @@ struct Import {
             l.post = vec(p + "post_attention_layernorm");
             for (int j = 0; j < 2; j++) {
                 auto key = p + (j ? "mlp_conv." : "attention_conv.");
+#ifdef FASTMUSE_SM75
                 l.kernel[j] = projection(key + "kernel_projection.weight", Dynamic, H, l.otherKernel[j]);
+#else
+                l.kernel[j] = bf(key + "kernel_projection.weight", Dynamic, H);
+#endif
                 l.base[j] = arena.take<B>(4 * H);
                 add(key + "base_kernel", {2, 2, H}, l.base[j]);
             }
@@ -508,7 +512,6 @@ struct Import {
                 nvDraftLayer(l, p);
                 continue;
             }
-#ifdef FASTMUSE_SM75
             if (direct) {
                 l.qkv = arena.take<B>(size_t(DraftQKV / 2) * H);
                 l.otherQkv = peer->take<B>(size_t(DraftQKV / 2) * H);
@@ -519,16 +522,13 @@ struct Import {
                 add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.kv() + size_t(DraftKV / 2) * H : nullptr,
                     false, false, false, l.otherQkv ? l.otherKv() + size_t(DraftKV / 2) * H : nullptr,
                     size_t(DraftKV / 2) * H * sizeof(B));
-            } else
-#endif
-            {
+            } else {
                 l.qkv = arena.take<B>(size_t(DraftQKV) * H);
                 add(att + "q_proj.weight", {Q, H}, l.qkv);
                 add(att + "k_proj.weight", {DraftKV, H}, l.qkv ? l.kv() : nullptr);
                 add(att + "v_proj.weight", {DraftKV, H}, l.qkv ? l.kv() + size_t(DraftKV) * H : nullptr);
             }
             l.o = projection(att + "o_proj.weight", H, Q, l.otherO);
-#ifdef FASTMUSE_SM75
             if (direct) {
                 l.gateup = arena.take<B>(size_t(F) * H);
                 l.otherGate = peer->take<B>(size_t(F) * H);
@@ -540,7 +540,6 @@ struct Import {
                 l.down = shard(p + "mlp.down_proj.weight", H, F, l.otherDown);
                 continue;
             }
-#endif
             l.gateup = arena.take<B>(2 * F * H);
             add(p + "mlp.gate_proj.weight", {F, H}, l.gateup);
             add(p + "mlp.up_proj.weight", {F, H}, l.gateup ? l.gateup + F * H : nullptr);
@@ -595,9 +594,9 @@ struct Import {
         const auto layout = target ? gg.target : vision ? gg.projector : gg.draft;
         require(layout != GGLayout::None, "Missing GGUF matrix layout");
         const bool tiled = layout == GGLayout::Q8Tiles;
-        // Native TP divides the concatenated output. Head-sharded tiles
-        // divide each constituent (Q/K/V, gate/up) independently.
-        split = split && peer && (target || tiled);
+        // Direct TP splits Q/K/V and gate/up individually. The fallback
+        // partitions the concatenation and keeps the assistant on rank zero.
+        split = split && peer && (target || tiled || (primary.sent && !vision));
         int n = 0;
         for (auto &part : parts)
             n += part.second;
@@ -621,8 +620,13 @@ struct Import {
                     dst = base ? base + offset * stride : nullptr;
                     offset += rows;
                 } else {
-                    first = std::max(0, rank * local - offset);
-                    rows = std::min(width, (rank + 1) * local - offset) - first;
+                    if (split && primary.sent) {
+                        rows = width / 2;
+                        first = rank * rows;
+                    } else {
+                        first = std::max(0, rank * local - offset);
+                        rows = std::min(width, (rank + 1) * local - offset) - first;
+                    }
                     offset += width;
                     if (rows <= 0)
                         continue;
@@ -651,7 +655,7 @@ struct Import {
         auto &where = remote ? *peer : arena;
         m.embed = reinterpret_cast<B *>(where.take<uint8_t>(e.bytes));
         importRows(e, 0, Vocab, H, m.embed, remote, 0, GGLayout::Native);
-        auto head = ggMatrix(*files.target, H, {{"output", Vocab}}, gg.target == GGLayout::Q8Tiles);
+        auto head = ggMatrix(*files.target, H, {{"output", Vocab}}, primary.sent != nullptr);
         m.head = reinterpret_cast<B *>(head.w);
         m.otherHead = reinterpret_cast<B *>(head.other);
         m.norm = ggNorm("output_norm");
@@ -707,7 +711,8 @@ struct Import {
             if (dflash2) {
                 for (int j = 0; j < 2; ++j) {
                     auto key = p + (j ? "ffn_conv_" : "attn_conv_");
-                    assign(ggMatrix(r, H, {{key + "proj", Dynamic}}), l.kernel[j], l.otherKernel[j]);
+                    assign(ggMatrix(r, H, {{key + "proj", Dynamic}}, FASTMUSE_SM < 80), l.kernel[j],
+                           l.otherKernel[j]);
                     const auto &base = r.tensor(key + "base", {2, 2, H});
                     require(gguf::format(base.type).block == 1, "Expected floating convolution kernel");
                     l.base[j] = arena.take<B>(4 * H);
@@ -718,8 +723,10 @@ struct Import {
             assign(qkv, l.qkv, l.otherQkv);
             if (qkv.w && gg.draft == GGLayout::Native) {
                 auto type = r.tensor(p + "attn_q.weight", {Q, H}).type;
-                size_t bytes = gguf::rowBytes(type, H) * Q;
-                l.packedKv = reinterpret_cast<B *>(qkv.w + Allocation::aligned(bytes));
+                size_t bytes = Allocation::aligned(gguf::rowBytes(type, H) * (qkv.other ? Q / 2 : Q));
+                l.packedKv = reinterpret_cast<B *>(qkv.w + bytes);
+                if (qkv.other)
+                    l.packedPeerKv = reinterpret_cast<B *>(qkv.other + bytes);
             } else if (qkv.w) {
                 size_t bytes = size_t(Q / 2) * gguf::rowBytes(gguf::Q8_0, H);
                 l.packedKv = reinterpret_cast<B *>(qkv.w + bytes);

@@ -30,7 +30,7 @@ SM75 的原生预填充注意力直接读取环形 KV 并完成门控和写回�
 
 SM75 在部分推测验证场景下让同一请求的四行共享 KV 分块，借用预热时分配的矩阵乘工作区合并结果。普通解码和验证都能在图内根据实际 KV 长度减少分片。归约顺序的变化可能引起浮点差异。
 
-SM80 及以上默认编译 [FlashInfer 预填充后端](https://github.com/ztxz16/fastllm/tree/0f854f02ea3888b5c24273624b79415ddd8b5361/third_party/flashinfer)。单次前向只包含一个请求且连续输入至少 257 行时启用，滑窗回绕时借用 FFN 工作区整理可见的 KV。仓库已包含所需头文件（基于 v0.6.16.post1，含补丁），无需 Python 包或运行时 JIT。用 `-DFASTMUSE_FLASHINFER_DIR=` 关闭，或用 `-UFASTMUSE_FLASHINFER_DIR` 清除旧构建目录中的设置并恢复默认值。
+SM80 及以上默认编译 [FlashInfer 预填充后端](https://github.com/ztxz16/fastllm/tree/0f854f02ea3888b5c24273624b79415ddd8b5361/third_party/flashinfer)。单次前向只包含一个请求且连续输入至少 257 行时，默认启用该后端，滑窗回绕时借用 FFN 工作区整理可见的 KV。SM80 和 SM86 双卡按头分片时，BF16 缓存的滑窗层和历史总长不超过 4096 的全局层改用分组注意力，直接写回两卡的输出。更长的全局历史以及 FP8 缓存仍可使用 FlashInfer。仓库已包含所需头文件（基于 v0.6.16.post1，含补丁），无需 Python 包或运行时 JIT。用 `-DFASTMUSE_FLASHINFER_DIR=` 关闭，或用 `-UFASTMUSE_FLASHINFER_DIR` 清除旧构建目录中的设置并恢复默认值。
 
 使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的本地目录。保留全部 safetensors 分片、索引、`config.json` 和 `tokenizer.json`。可选的 [z-lab/Muse-Glimmer-30B-DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 单独存放，需要 `config.json` 和 `model.safetensors`。权重、分词器及其授权由使用者提供。
 
@@ -96,18 +96,18 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 ### Muse Glimmer 1.5 NVFP4
 
-SM75 和 SM80 及以上后端均可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。SM80 及以上支持单卡文本推理，SM75 还支持双向 P2P 双卡文本推理。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
+SM75 和 SM80 及以上后端均可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。支持单卡和双卡文本推理。SM75 双卡要求双向 P2P。SM80 及以上使用 `--tp 1` 时根据两张可见卡之间的 P2P 能力自动选择并行方式。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
 
 ```bash
 V="$HOME/models/Muse-Glimmer-1.5-30B-NVFP4"
 cmake -S . -B build86 -G Ninja -DFASTMUSE_ARCH=86
 cmake --build build86 -j16
 CUDA_VISIBLE_DEVICES=0 ./build86/fastmuse "$V" --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead auto --tokens 128
-# 仅用于已编译的 SM75 双卡后端
-CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$V" --tp 1 --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead 7 --tokens 128
+# SM86 双卡示例，SM75 使用对应的 build75 构建
+CUDA_VISIBLE_DEVICES=0,1 ./build86/fastmuse "$V" --tp 1 --context 8192 --chunk 4096 --draft "$V-assistant" --lookahead 7 --tokens 128
 ```
 
-加载时将 E2M1 权重和每 16 个值的 E4M3 缩放系数直接写入同一份分块存储。SM80 及以上的解码和验证内核以 BF16 乘法、FP32 累加，在写回前应用张量级缩放。目标模型预填充从 192 行起优先分块展开到共用的 128 MiB 工作区，保留 BF16 激活。SM75 使用 FP16 乘法和 FP32 累加。两条路径均无常驻展开权重。运行 `./build75/test_nvfp4 --bench` 可校验标量参考结果并测量单张卡上的双卡分片。使用源码版 Runtime 和 Nsight Systems 时，可执行 `cmake --build build75 --target nvfp4_trace` 检查解码、验证和预填充的融合算子启动次数。
+加载时将 E2M1 权重和每 16 个值的 E4M3 缩放系数直接写入同一份分块存储。SM80 及以上的解码和验证内核以 BF16 乘法、FP32 累加，在写回前应用张量级缩放。9 行起复用现有工作区重排激活。各批次使用相同的 8 个 warp 归约顺序。目标模型预填充从 192 行起优先分块展开到共用的 128 MiB 工作区，保留 BF16 激活。SM75 使用 FP16 乘法和 FP32 累加。两条路径均无常驻展开权重。运行 `./build75/test_nvfp4 --bench` 可校验标量参考结果并测量单张卡上的双卡分片。使用源码版 Runtime 和 Nsight Systems 时，可执行 `cmake --build build75 --target nvfp4_trace` 检查解码、验证和预填充的融合算子启动次数。
 
 ### GGUF 直接加载
 
@@ -175,14 +175,14 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 | `--chunk` | 1024 | 每次预填充最多 8192 行，跨请求合并计算 |
 | `--threads` | 16 | 读权重的工作线程数，CPU 模式也用于 OpenMP |
 | `--device` | 0 | CUDA 可见设备序号，`--tp 1` 指第二张卡的序号 |
-| `--draft` | 关闭 | 外部 BF16 DFlash2 或 GGUF DFlash。GGUF 和 FP8-block 主模型均支持单卡、双卡草稿 |
+| `--draft` | 关闭 | 外部 BF16 DFlash2、NVFP4 assistant 或 GGUF DFlash。NVFP4 assistant 要求 CUDA 和 safetensors 主模型 |
 | `--lookahead` | 7 | 数字 1 至 15 使用固定长度。`auto` 自动选择最多 15 个候选，`auto:N` 指定自动模式的上限。超过 8 路时最多 7 个 |
 | `--full-kv` | 关闭 | 保留全部目标 KV 作为对照，局部层注意力仍遵守模型窗口 |
 | `--no-graph` | 关闭 | 禁用整步 CUDA Graph，保留预先录制的 cuBLASLt 单算子图 |
 
-加载器先校验模型结构、权重形状与类型，再按最终布局分配空间。多个线程用 pread 和双缓冲直接写入最终位置，每个线程的临时窗口共 16 MiB。Q/K/V/Gate 与 gate/up 在加载时合并。FP8-block 模型的量化矩阵保持原始 FP8 E4M3，每 128×128 块的比例与归一化系数展开为 FP32。词表、视觉和草稿权重保留 BF16。双卡按输出维度分片。FP8-block 在无双向 P2P 时，主卡保留词表和 KV，通过固定的主机缓冲传输。
+加载器先校验模型结构、权重形状与类型，再按最终布局分配空间。多个线程用 pread 和双缓冲直接写入最终位置，每个线程的临时窗口共 16 MiB。Q/K/V/Gate 与 gate/up 在加载时合并。FP8-block 模型的量化矩阵保持原始 FP8 E4M3，每 128×128 块的比例与归一化系数展开为 FP32。词表、视觉和草稿权重保留 BF16。双卡按输出维度分片。SM80 及以上的 FP8-block 和 NVFP4 主模型按列切分投影，第二张卡可以访问主卡时通过跨卡事件并行执行，否则通过锁页主机缓冲传输。原本需要动态量化的 FP8 投影在 P2P 路径上只量化一次，两卡共享同一组激活值与缩放系数。
 
-SM80 及以上的 FP8-block 后端上，残差和常规中间结果使用 BF16，KV 默认也使用 BF16。输入不超过 16 行时，SM80 和 SM86 直接读取 BF16 激活。其他设备在输入小于 8 行时直接读取 BF16 激活。其他批次通常按检查点的配置对每 128 个输入动态量化至 FP8。SM80 和 SM86 单卡在 896 行及以上的预填充中优先保留 BF16 激活，将 FP8 权重逐块展开到共用的 128 MiB 工作区，使用 cuBLASLt 和 FP32 累加。工作区比原来多 96 MiB，不保留第二份模型权重。激活量化和累加顺序的变化可能影响分数接近的候选。
+SM80 及以上的 FP8-block 后端上，残差和常规中间结果使用 BF16，KV 默认也使用 BF16。SM80 和 SM86 解码及推测验证均直接读取 BF16 激活。超过 16 行的验证按小批次的顺序累加投影结果，注意力使用相同的 8 个 KV 分区。预填充不超过 16 行时也直接读取 BF16 激活。其他设备在输入小于 8 行时直接读取 BF16 激活。按头分片的双卡模式下，少于 8 个请求且总验证行数不超过 16 时，推测验证也保留 BF16 激活和 8 个 KV 分区。其他批次通常按检查点的配置对每 128 个输入动态量化至 FP8。SM80 和 SM86 单卡及双卡在 896 行及以上的预填充中优先保留 BF16 激活，将 FP8 权重逐块展开到共用的 128 MiB 工作区，使用 cuBLASLt 和 FP32 累加。每卡只保留一份所属分片。常规工作区为 32 MiB，SM80 和 SM86 大批次验证按输出行数扩展各计算卡的工作区，最多 65 MiB，与长预填充共用。激活量化和累加顺序的变化可能影响分数接近的候选。
 
 通用 GGUF 路径在加载时按行完成 Q/K 置换、分卡和张量拼接。每个权重块连同比例系数只存一份，保留原始编码。词嵌入按 token 解包。解码直接从压缩块计算点积，Q4_K、Q8_0 对短批次复用解包结果。
 
@@ -192,7 +192,15 @@ SM80 及以上设备可在加载时将 Q4_K、Q4_0、Q8_0 投影直接重排成 
 
 对未命中预热计划或其他编码的矩阵，通用内核直接按块计算。Tensor Core 操作数在 SM75 使用 FP16，在 SM80 及以上使用 BF16，均以 FP32 累加。F32 矩阵直接执行浮点点积。不同设备和批形状的计算舍入可能不同。
 
-通用双卡路径按输出维度切分目标层投影，主卡保留词嵌入、词表头、KV 和草稿。第二张卡能访问主卡时使用跨卡事件与并行写回，支持 CUDA Graph 回放。否则通过固定的主机缓冲区传输激活。
+### 双卡张量并行
+
+在 SM80、86、89、90 和 120a 上，使用 `CUDA_VISIBLE_DEVICES=0,1` 并指定 `--device 0 --tp 1`。引擎在分配权重前检测双向 P2P。两张卡可互访时，FP8-block、NVFP4 和 GGUF 文本模型自动按头分片。每个权重块只在所属设备常驻一份。
+
+- 主模型和 DFlash2 的注意力、KV 缓存、前馈投影以及共享的词表头在两卡间分配。词嵌入、草稿的动态卷积和候选选择由主卡负责。每轮推测完成后，两卡各自整理被接受路径的 KV。
+- Gate 和 Up 的对应通道在同一张卡上计算，激活后再交换结果。O 与 Down 在各卡保留完整的输入维度，按输出列切分。两条流使用跨卡事件同步，可一起捕获和回放 CUDA Graph。
+- 贪心解码合并两张卡各自的最佳候选。指定 1 到 32 的 top-k 时，GPU 使用与 CPU 相同的分数软截断和 token ID 排序规则，CPU 完成分布截断和采样。请求完整 logits 或超出该范围时按词表顺序取回全部分数。
+
+只有副卡能访问主卡时，按主模型各投影的输出列分片，KV、草稿和词表头保留在主卡。副卡无法访问主卡时，激活经预先分配的固定主机缓冲区中转。这些路径无需额外的环境变量。Hub 受管启动仍使用单卡。
 
 所有 CUDA 架构使用相同的 GGUF 文件校验和加载流程。SM75 双卡有双向 P2P 时，如果主模型和草稿中来自 GGUF 的文本矩阵均为 Q8_0，会自动启用按注意力头切分的专用后端。单卡、混合量化和缺少双向 P2P 时自动使用通用布局。专用后端可以独立选择视觉投影的布局，搭配 BF16 视觉投影也能保留文本加速。
 
@@ -208,7 +216,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 使用 `--draft` 时可加 `--lookahead auto`，或在 C++ 中设置 `Config::adaptiveDraft = true` 并用 `lookahead` 指定上限。每轮开始前，根据已完成轮次的接受率和耗时估算吞吐。默认自动档包括 0、3、7、15 个候选，指定上限时保留比上限小的档位和上限本身。0 表示普通解码，连续 6 轮后短暂重试草稿。各并发数独立统计，贪心和采样分开计时。同一批共用宽度，剩余上下文不足时逐档缩短。
 
-SM80 及以上单卡使用带候选选择器的 DFlash2 时，3 至 15 个候选可以分布在多个分支上。每个位置只看本分支的历史，目标模型逐步决定输出。引擎只将选中路径的 KV 移回连续位置，草稿和目标共用相同的逻辑位置。此时 `--lookahead` 指每轮候选总数的上限，一轮实际接受的 token 数还取决于路径深度。这些设备的 GGUF 和 NVFP4 自动模式在至少 8 路时还可以选择 1 个候选。
+SM80 及以上单卡和双卡使用带候选选择器的 DFlash2 时，3 至 15 个候选可以分布在多个分支上。每个位置只看本分支的历史，目标模型逐步决定输出。引擎只将选中路径的 KV 移回连续位置，草稿和目标共用相同的逻辑位置。此时 `--lookahead` 指每轮候选总数的上限，一轮实际接受的 token 数还取决于路径深度。这些设备的 GGUF 和 NVFP4 自动模式在至少 8 路时还可以选择 1 个候选。
 
 满足整图条件的档位在预热时捕获，共享最大宽度的工作区和 KV。切换宽度无需重新捕获。CLI 加 `--path-stats` 可查看 `adaptive_draft` 行，其中 `replays` 包含普通解码，`candidates` 按候选数列出轮次。Runtime 的验证图计数只包含实际执行草稿的轮次。
 

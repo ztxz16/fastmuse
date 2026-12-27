@@ -7,13 +7,13 @@ using namespace fastmuse;
 namespace {
 // Zero Q and K give an exact uniform distribution. Put impulses on both
 // sides of each mask boundary so even a one-token error changes the result.
-template <typename Cache, int n = AttentionPrefillMin>
+template <typename Cache, int n = AttentionPrefillMin, bool decode = false>
 bool checkMask(bool local) {
     constexpr int start = 2 * Window + 17;
     constexpr int pulses[] = {start - Window, start - Window + 1, start - 1, start + 1, start + n - 1};
     Device d{};
     d.batch = 2;
-    d.gg.target = GGLayout::Native;
+    d.gg.target = decode ? GGLayout::None : GGLayout::Native;
     Layer l{};
     l.fp8 = sizeof(Cache) == 1;
     l.cap = local ? Window + bucket(n) : start + n;
@@ -25,7 +25,11 @@ bool checkMask(bool local) {
         a.packed = mem.take<B>(n * Packed);
         a.attention = mem.take<B>(n * Q);
         a.partial = mem.take<float>(n * (32 * 130 + 2));
-        if constexpr (n < AttentionPrefillMin)
+#if FASTMUSE_SM >= 80
+        if constexpr (decode)
+            a.blasSpace = mem.take<char>(verifyAttentionBytes(n));
+#endif
+        if constexpr (!decode && n < AttentionPrefillMin)
             a.blasSpace = mem.take<char>(BlasBytes);
         a.mid = mem.take<B>(n * F);
     };
@@ -51,7 +55,7 @@ bool checkMask(bool local) {
     GPU(cudaMemcpy(slot, history.data(), history.size() * sizeof(Cache), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(a.row, rows.data(), n * sizeof(Row), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(a.packed, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
-    attend(d, l, n, local, {rows.data()});
+    attend(d, l, n, local, {decode ? nullptr : rows.data(), nullptr, 0, 1, decode});
     GPU(cudaMemcpy(output.data(), a.attention, output.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < n; ++i) {
         int end = start + i + 1, begin = local ? end - Window : 0;
@@ -72,7 +76,6 @@ bool checkMask(bool local) {
     return true;
 }
 
-#ifdef FASTMUSE_SM75
 // Distinct impulses make slot aliasing visible. Exercise short and long
 // sequences together, including empty KV splits and a wrapped sliding window.
 bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true, bool fp8 = false,
@@ -104,6 +107,7 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
         a.row = mem.take<Row>(n);
         a.packed = mem.take<B>(n * stride);
         a.attention = mem.take<B>(n * Q);
+        a.mid = mem.take<B>(size_t(n) * F);
         a.partial = mem.take<float>(std::max(n, 64) * (32 * 130 + 2));
         a.blasSpace = mem.take<char>(BlasBytes);
     };
@@ -127,8 +131,12 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
         attendShard(d, l, n, local, a.attention, nullptr, batch);
     else
         attend(d, l, n, local, batch);
+#ifdef FASTMUSE_SM75
     std::vector<__half> out(n * Q);
-    GPU(cudaMemcpy(out.data(), a.attention, out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+#else
+    std::vector<B> out(n * Q);
+#endif
+    GPU(cudaMemcpy(out.data(), a.attention, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < n; ++i) {
         int length = rows[i].pos + 1;
         float ref = .5f * amplitude * (rows[i].slot + 1) / (local ? std::min(Window, length) : length);
@@ -143,7 +151,6 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     }
     return true;
 }
-#endif
 } // namespace
 
 int main() {
@@ -159,6 +166,10 @@ int main() {
         return 1;
 #if FASTMUSE_SM >= 80
     if (!checkMask<B, 128>(true) || !checkMask<__nv_fp8_e4m3, 128>(false))
+        return 1;
+#endif
+#if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
+    if (!checkMask<B, 512, true>(true) || !checkMask<__nv_fp8_e4m3, 257, true>(false))
         return 1;
 #endif
     for (bool local : {false, true}) {
@@ -188,6 +199,14 @@ int main() {
                 if (!checkBatch(local, shard, width) ||
                     (!local && !checkBatch(false, shard, width, 4, true, true)))
                     return 1;
+#else
+        // Head-sharded decode and verification use a full-width destination.
+        // Also exercise the compact KV stride on a contiguous long append.
+        for (int width : {1, 4, 8, 16})
+            if (!checkBatch(local, true, width) || (!local && !checkBatch(false, true, width, 4, true, true)))
+                return 1;
+        if (!checkBatch(local, true, 257, 1, true, false, true))
+            return 1;
 #endif
     }
     return 0;

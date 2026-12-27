@@ -157,28 +157,6 @@ template <Type T> __global__ void expand(const uint4 *weights, B *out, int group
     }
 }
 
-// Q4_K minima multiply the sum of the original activations in each group.
-// Computing each sum once avoids duplicating the correction across channels.
-template <bool Pack, bool WithSum> __global__ void arrange(const B *x, B *dest, float *sums, int m, int k) {
-    int row = blockIdx.y * 8 + threadIdx.x / 32;
-    int g = blockIdx.x * 8 + (threadIdx.x % 32) / 4;
-    alignas(16) B v[8];
-    int base = min(row, m - 1) * k + g * 32 + threadIdx.x % 4 * 8;
-    *reinterpret_cast<uint4 *>(v) = *reinterpret_cast<const uint4 *>(x + base);
-    int idx = (blockIdx.y * (k / 32) + g) * 8 + threadIdx.x / 32;
-    if constexpr (Pack)
-        reinterpret_cast<uint4 *>(dest)[idx * 4 + threadIdx.x % 4] = *reinterpret_cast<uint4 *>(v);
-    if constexpr (!WithSum)
-        return;
-    float s = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-        s += float(v[i]);
-    s += __shfl_xor_sync(0xffffffff, s, 1);
-    s += __shfl_xor_sync(0xffffffff, s, 2);
-    if (threadIdx.x % 4 == 0)
-        sums[idx] = s;
-}
 // The model is much larger than L1. Keep space there for activation fragments.
 __device__ __forceinline__ uint4 weight(const uint4 *p) {
     uint4 v;
@@ -245,7 +223,7 @@ template <Type T> void launch(Device &d, const uint8_t *w, B *x, Output out, int
             auto *packed = static_cast<B *>(d.t.blasSpace);
             auto *sums = reinterpret_cast<float *>(packed + (R > 1 ? blocks * 8 * R * k : 0));
             if constexpr (R > 1 || T == Q4_K)
-                arrange<R != 1, T == Q4_K>
+                arrangeActivation<R != 1, T == Q4_K>
                     <<<dim3(k / 256, blocks * R), 256, 0, d.stream>>>(x, packed, sums, count, k);
             auto dot = [&](auto warps) {
                 constexpr int W = decltype(warps)::value;

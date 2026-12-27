@@ -18,8 +18,33 @@ __device__ __forceinline__ void mmaBF16(float4 &d, unsigned a, unsigned b, unsig
         : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
 }
 
+// Pack 8x32 activation tiles for GGUF and NVFP4 projections.
+// Q4_K minima multiply the sum of the original activations in each group.
+// Computing each sum once avoids duplicating the correction across channels.
+template <bool Pack, bool WithSum>
+__global__ void arrangeActivation(const B *x, B *dest, float *sums, int m, int k) {
+    int row = blockIdx.y * 8 + threadIdx.x / 32;
+    int g = blockIdx.x * 8 + (threadIdx.x % 32) / 4;
+    alignas(16) B v[8];
+    int base = min(row, m - 1) * k + g * 32 + threadIdx.x % 4 * 8;
+    *reinterpret_cast<uint4 *>(v) = *reinterpret_cast<const uint4 *>(x + base);
+    int idx = (blockIdx.y * (k / 32) + g) * 8 + threadIdx.x / 32;
+    if constexpr (Pack)
+        reinterpret_cast<uint4 *>(dest)[idx * 4 + threadIdx.x % 4] = *reinterpret_cast<uint4 *>(v);
+    if constexpr (!WithSum)
+        return;
+    float s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        s += float(v[i]);
+    s += __shfl_xor_sync(0xffffffff, s, 1);
+    s += __shfl_xor_sync(0xffffffff, s, 2);
+    if (threadIdx.x % 4 == 0)
+        sums[idx] = s;
+}
+
 // Each warp accumulates part of a 16-channel tile for R groups of
-// eight tokens. Preserve the order across row counts and handle tails.
+// eight tokens. Sum in warp order and mask the last partial row group.
 template <int W, int R, class Store>
 __device__ __forceinline__ void finishMma(float4 (&acc)[R], int rows, Store put) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -56,7 +81,6 @@ __device__ __forceinline__ const B *embeddingRow(const B *table, const B *other,
         return other + size_t(id - Vocab / 2) * H;
     return table + size_t(id) * H;
 }
-#ifdef FASTMUSE_SM75
 // Round-to-nearest-even IEEE-754 BF16 <-> FP32 bit conversions.
 __device__ __forceinline__ float bf16ToFloatFast(uint16_t u) {
     return __uint_as_float(uint32_t(u) << 16);
@@ -64,6 +88,7 @@ __device__ __forceinline__ float bf16ToFloatFast(uint16_t u) {
 __device__ __forceinline__ float2 bf162ToFloat2Fast(unsigned pair) {
     return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
 }
+#ifdef FASTMUSE_SM75
 __device__ __forceinline__ float2 bf162ToFloat2Fast(__nv_bfloat162 p) {
     return bf162ToFloat2Fast(*reinterpret_cast<const unsigned *>(&p));
 }

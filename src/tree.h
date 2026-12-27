@@ -25,7 +25,7 @@ __device__ inline int location(const Row &row, int token) {
 #endif
 
 inline bool enabled(const Device &d, int width) {
-    return FASTMUSE_SM >= 80 && !d.peer && d.draft.pred && width >= 4 && width <= Width;
+    return FASTMUSE_SM >= 80 && d.draft.pred && width >= 4 && width <= Width;
 }
 
 // A deterministic proposal consumes exactly one target draw. On a mismatch

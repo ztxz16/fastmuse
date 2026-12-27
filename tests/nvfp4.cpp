@@ -71,7 +71,7 @@ bool verify() {
     createPlans(d);
     GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
     bool ok = true;
-    for (int m : {1, 7, 8, 9, 16, 17, 33, 129, 191, 192, 321}) {
+    for (int m : {1, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 192, 321}) {
         nvLinear(d, x, w, y, m, n, H, true);
         GPU(cudaStreamSynchronize(d.stream));
         GPU(cudaMemcpy(out.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
@@ -84,6 +84,26 @@ bool verify() {
                 }
         if (!ok)
             break;
+    }
+    // Single-token and speculative batches must agree even when large and
+    // small products cancel. The one-hot test cannot detect reordering.
+    if (ok) {
+        constexpr int batch = 129;
+        for (int i = 0; i < batch * H; ++i)
+            input[i] = B(std::ldexp(float((i * 17 + i / 11) % 87 - 43), i % 13 - 10));
+        GPU(cudaMemcpy(x, input.data(), batch * H * sizeof(B), cudaMemcpyHostToDevice));
+        for (int i = 0; i < batch; i += 8)
+            nvLinear(d, x + i * H, w, y + i * n, std::min(8, batch - i), n, H, false);
+        GPU(cudaStreamSynchronize(d.stream));
+        std::vector<B> ref(batch * n);
+        GPU(cudaMemcpy(ref.data(), y, ref.size() * sizeof(B), cudaMemcpyDeviceToHost));
+        nvLinear(d, x, w, y, batch, n, H, false);
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaMemcpy(out.data(), y, ref.size() * sizeof(B), cudaMemcpyDeviceToHost));
+        if (std::memcmp(ref.data(), out.data(), ref.size() * sizeof(B))) {
+            std::fprintf(stderr, "NVFP4 verification changed the BF16 projection\n");
+            ok = false;
+        }
     }
     freePlans(d);
     GPU(cudaStreamDestroy(d.stream));

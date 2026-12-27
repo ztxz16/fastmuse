@@ -22,14 +22,17 @@ __global__ void mul(const NvTile *__restrict__ weights, const uint4 *__restrict_
     float4 total[R]{};
     const int groups = k / 32;
     weights += blockIdx.x * groups;
-#pragma unroll 4
+    // Wider tiles already have four independent rows of MMA work. Avoid
+    // keeping several iterations of unpacked fragments live at once.
+#pragma unroll(R == 4 ? 1 : 4)
     for (int j = warp; j < groups; j += W) {
         uint4 a = fragment(weights[j], g, l);
         uint4 b = fragment(weights[j], g + 8, l);
 #pragma unroll
         for (int r = 0; r < R; r++) {
             int row = min(start + 8 * r + g, m - 1);
-            uint4 v = x[(row * groups + j) * 4 + l];
+            uint4 v =
+                R == 1 ? x[(row * groups + j) * 4 + l] : x[((blockIdx.y * R + r) * groups + j) * 32 + lane];
             auto &d = total[r];
             mmaBF16(d, a.x, b.x, a.y, b.y, v.x, v.y);
             mmaBF16(d, a.z, b.z, a.w, b.w, v.z, v.w);
@@ -40,6 +43,8 @@ __global__ void mul(const NvTile *__restrict__ weights, const uint4 *__restrict_
 } // namespace nv
 
 void nvLinear(Device &d, B *x, const void *weights, B *y, int m, int n, int k, bool prefill) {
+    // All Muse target, draft and vocabulary projections use full 256-column tiles.
+    require(k > 0 && k % 256 == 0 && size_t(k) * 32 * sizeof(B) <= BlasBytes, "Invalid NVFP4 input width");
     const auto *w = static_cast<const NvTile *>(weights);
     float factor = d.nvScales.at(weights);
     if (prefill && m >= MmaPrefillMin && panelProject(d, x, y, m, n, k, n, [&](int r, int rows, B *buf) {
@@ -49,9 +54,25 @@ void nvLinear(Device &d, B *x, const void *weights, B *y, int m, int n, int k, b
         return;
     auto run = [&](auto size) {
         constexpr int R = decltype(size)::value;
+        // Match the eight partial sums of single-token decoding.
         constexpr int W = 8;
-        nv::mul<R, W><<<dim3(n / 16, (m + 8 * R - 1) / (8 * R)), W * 32, 0, d.stream>>>(
-            w, reinterpret_cast<const uint4 *>(x), y, m, n, k, factor);
+        constexpr int rows = 8 * R;
+        // A fallback projection may span the entire prompt. Reuse the existing
+        // BLAS scratch in bounded tiles, including the last padded block.
+        const int limit = int(BlasBytes / (sizeof(B) * k * rows)) * rows;
+        for (int first = 0; first < m; first += limit) {
+            int count = std::min(m - first, limit);
+            int blocks = (count + rows - 1) / rows;
+            B *input = x + first * k;
+            if constexpr (R > 1) {
+                auto *packed = static_cast<B *>(d.t.blasSpace);
+                arrangeActivation<true, false>
+                    <<<dim3(k / 256, blocks * R), 256, 0, d.stream>>>(input, packed, nullptr, count, k);
+                input = packed;
+            }
+            nv::mul<R, W><<<dim3(n / 16, blocks), W * 32, 0, d.stream>>>(
+                w, reinterpret_cast<const uint4 *>(input), y + first * n, count, n, k, factor);
+        }
     };
     if (m <= 8)
         run(std::integral_constant<int, 1>{});

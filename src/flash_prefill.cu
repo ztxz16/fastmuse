@@ -5,12 +5,14 @@
 
 namespace fastmuse {
 template <typename Cache>
-void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, bool local, cudaStream_t stream) {
+void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, int heads, bool local,
+                  cudaStream_t stream) {
     using Params = flashinfer::SinglePrefillParams<B, Cache, B>;
     // scatterQkv already applied Q/K normalization and local RoPE. Q remains
     // interleaved with K/V and the gate, while cache rows are contiguous NHD.
-    Params p(packed, k, v, nullptr, reinterpret_cast<B *>(tmp), nullptr, nullptr, Q / D, KV / D, rows, keys,
-             Packed, D, KV, D, D, local ? Window - 1 : -1, 0.f, 1.f / sqrtf(float(D)), 1.f, 1.f);
+    Params p(packed, k, v, nullptr, reinterpret_cast<B *>(tmp), nullptr, nullptr, 16 * heads, heads, rows, keys,
+             heads * (Packed / 2), D, heads * D, D, D, local ? Window - 1 : -1, 0.f, 1.f / sqrtf(float(D)), 1.f,
+             1.f);
     auto launch = [&](auto window) {
         using Variant = flashinfer::DefaultAttention<false, decltype(window)::value, false, false>;
         GPU((flashinfer::SinglePrefillWithKVCacheDispatched<D, D, flashinfer::PosEncodingMode::kNone,
@@ -21,6 +23,6 @@ void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys,
     else
         launch(std::false_type{});
 }
-template void flashPrefill(B *, B *, B *, float *, int, int, bool, cudaStream_t);
-template void flashPrefill(B *, __nv_fp8_e4m3 *, __nv_fp8_e4m3 *, float *, int, int, bool, cudaStream_t);
+template void flashPrefill(B *, B *, B *, float *, int, int, int, bool, cudaStream_t);
+template void flashPrefill(B *, __nv_fp8_e4m3 *, __nv_fp8_e4m3 *, float *, int, int, int, bool, cudaStream_t);
 } // namespace fastmuse

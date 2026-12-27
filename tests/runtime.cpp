@@ -154,5 +154,22 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+#if FASTMUSE_SM >= 80
+    if (tp) {
+        // Keep the window and prompts fixed. Compare the uncaptured peer
+        // stream path, including mixed sampling and draft verification.
+        c.window = true;
+        c.graphs = false;
+        if (!run(c, full.data(), b) || std::memcmp(ring.data(), full.data(), ring.size() * sizeof(float))) {
+            std::fprintf(stderr, "Eager and graph logits differ\n");
+            return 1;
+        }
+        for (int i = 0; i < batch; ++i)
+            if (a[i].count != b[i].count || !std::equal(a[i].ids, a[i].ids + a[i].count, b[i].ids)) {
+                std::fprintf(stderr, "Eager and graph draft verification differ at slot %d\n", i);
+                return 1;
+            }
+    }
+#endif
     std::printf("%zu logits identical, %zu bytes saved\n", ring.size(), large - small);
 }

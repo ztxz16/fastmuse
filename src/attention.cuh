@@ -176,6 +176,8 @@ storeHead(const B *qkv, B *outBf16, B *mirror, uint8_t *outFp8, float *outScales
         __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
         packed.x = *reinterpret_cast<const uint32_t *>(&p0);
         packed.y = *reinterpret_cast<const uint32_t *>(&p1);
+        if (mirror)
+            *reinterpret_cast<uint2 *>(mirror + pos) = packed;
 #endif
         *reinterpret_cast<uint2 *>(outBf16 + pos) = packed;
     }
@@ -237,7 +239,8 @@ __global__ __launch_bounds__(128, 2) void groupedAttention(
     const int b = pairIdx / kvHeads;
     const int kvh = pairIdx % kvHeads;
     const int qHeadBase = kvh * 16;
-    const int qHeads = kvHeads * 16;
+    // Packed heads occupy disjoint halves of a full-width O input.
+    constexpr int qHeads = Q / D;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;

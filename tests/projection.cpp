@@ -12,9 +12,13 @@ template <class T> T *upload(Allocation &arena, const std::vector<T> &host) {
         GPU(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
     return device;
 }
-bool checkProjection(int m, bool panel = false) {
+enum class Path { Default, Panel, Decode, SplitPacked, SplitDecode };
+bool checkProjection(int m, Path path = Path::Default) {
+    const bool panel = path == Path::Panel;
+    const bool decode = path == Path::Decode || path == Path::SplitDecode;
+    const bool split = path == Path::SplitPacked || path == Path::SplitDecode;
     constexpr int k = 512, groups = k / 128;
-    const int n = m == 7 ? F : 384;
+    const int n = split ? 512 : m == 7 ? F : 384;
     std::mt19937 rng(m);
     std::vector<uint8_t> x(m * k), w(n * k);
     std::vector<float> sx(groups * m), sw(groups * (n / 128));
@@ -30,7 +34,7 @@ bool checkProjection(int m, bool panel = false) {
     for (auto &v : sw)
         v = float(1 << (rng() % 2));
     Allocation arena;
-    Device d;
+    Device d, peer;
     Matrix mat;
     B *result, *input = nullptr;
     // Supply exactly the same values as the scaled FP8 fixture when the
@@ -39,7 +43,7 @@ bool checkProjection(int m, bool panel = false) {
 #ifdef FASTMUSE_SM75
     const bool bf16 = m < 8;
 #else
-    const bool bf16 = m < Fp8PackMin || panel;
+    const bool bf16 = m < Fp8PackMin || panel || decode;
 #endif
     if (bf16) {
         activations.resize(m * k);
@@ -56,21 +60,58 @@ bool checkProjection(int m, bool panel = false) {
         d.t.quant = upload(arena, x);
         d.t.scales = upload(arena, sx);
         mat = {upload(arena, w), upload(arena, sw), n, k};
+        if (split) {
+            d.t.q = arena.take<B>(m * n / 2);
+            peer.t.x = arena.take<B>(m * k);
+            peer.t.quant = arena.take<uint8_t>(m * k);
+            peer.t.scales = arena.take<float>(m * groups);
+            peer.t.proj = arena.take<B>(m * n / 2);
+        }
         result = arena.take<B>(m * n);
     };
     plan();
     arena.reserve();
     plan();
-    if (panel) {
+    if (panel)
         createPlans(d);
+    if (panel || split)
         GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    if (split) {
+        // Exercise the production fork/join, packed scale copy and scatter
+        // on two streams even when the test runner has just one GPU.
+        GPU(cudaGetDevice(&d.device));
+        peer.device = d.device;
+        d.peer = &peer;
+        mat.other = mat.w + n * k / 2;
+        mat.otherScales = mat.s + sw.size() / 2;
+        GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+        GPU(cudaEventCreateWithFlags(&d.splitStart, cudaEventDisableTiming));
+        GPU(cudaEventCreateWithFlags(&d.splitDone, cudaEventDisableTiming));
+        project(d, mat, input, result, m, !decode);
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaMemsetAsync(result, 0, m * n * sizeof(B), d.stream));
+        GPU(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal));
     }
-    project(d, mat, input, result, m);
+    project(d, mat, input, result, m, !decode);
+    if (split) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        GPU(cudaStreamEndCapture(d.stream, &graph));
+        GPU(cudaGraphInstantiate(&exec, graph, 0));
+        GPU(cudaGraphLaunch(exec, d.stream));
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaGraphExecDestroy(exec));
+        GPU(cudaGraphDestroy(graph));
+        GPU(cudaEventDestroy(d.splitStart));
+        GPU(cudaEventDestroy(d.splitDone));
+        GPU(cudaStreamDestroy(peer.stream));
+    }
     if (panel) {
         GPU(cudaStreamSynchronize(d.stream));
         freePlans(d);
-        GPU(cudaStreamDestroy(d.stream));
     }
+    if (panel || split)
+        GPU(cudaStreamDestroy(d.stream));
     GPU(cudaMemcpy(y.data(), result, y.size() * sizeof(B), cudaMemcpyDeviceToHost));
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < n; ++j) {
@@ -137,7 +178,16 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
 #if FASTMUSE_SM == 80 || FASTMUSE_SM == 86
-    if (!checkProjection(1) || !checkProjection(7) || !checkProjection(LongPanelMin, true))
+    if (!checkProjection(1) || !checkProjection(7) || !checkProjection(LongPanelMin, Path::Panel))
+        return 1;
+    for (int m : {17, 32, 33, 64, 65, 127, 128, 257, 512})
+        if (!checkProjection(m, Path::Decode))
+            return 1;
+    if (!checkProjection(65, Path::SplitDecode))
+        return 1;
+#endif
+#if FASTMUSE_SM >= 80
+    if (!checkProjection(FASTMUSE_SM < 89 ? 17 : 9, Path::SplitPacked))
         return 1;
 #endif
 #if FASTMUSE_SM == 120

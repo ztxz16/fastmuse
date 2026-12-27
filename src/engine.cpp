@@ -29,9 +29,7 @@ struct Engine::Impl {
     struct Host {
         Row *rows = nullptr;
         Result *results = nullptr;
-#ifdef FASTMUSE_SM75
         Result *choices = nullptr;
-#endif
         int *indices = nullptr;
         B *logits = nullptr;
     } host;
@@ -61,11 +59,9 @@ struct Engine::Impl {
                     return true;
         return false;
     }
-    // Keep the general full-vocabulary path for untruncated sampling,
-    // explicit logits requests and unsupported backends.
+    // Explicit logits and sampling outside the GPU shortlist need both halves.
     bool fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
         bool random = stochastic(batch, sampling);
-#ifdef FASTMUSE_SM75
         bool compact = random && !logits;
         if (compact) {
             for (int i = 0; i < batch; ++i) {
@@ -80,11 +76,22 @@ struct Engine::Impl {
                 return true;
             }
         }
-#endif
         if (random || logits) {
 #ifdef FASTMUSE_SM75
             if (d.sent)
                 gatherScoresTuring(d, rows);
+#else
+            if (d.sent) {
+                const size_t half = Vocab / 2 * sizeof(B);
+                forkPeer(d);
+                GPU(cudaMemcpy2DAsync(host.logits + Vocab / 2, 2 * half, peer.t.scores, half, half, rows,
+                                      cudaMemcpyDeviceToHost, peer.stream));
+                GPU(cudaSetDevice(d.device));
+                GPU(cudaMemcpy2DAsync(host.logits, 2 * half, d.t.scores, half, half, rows,
+                                      cudaMemcpyDeviceToHost, d.stream));
+                joinPeer(d);
+                return false;
+            }
 #endif
             GPU(cudaMemcpyAsync(host.logits, d.t.scores, size_t(rows) * Vocab * sizeof(B),
                                 cudaMemcpyDeviceToHost, d.stream));
@@ -96,7 +103,6 @@ struct Engine::Impl {
             return host.results[index];
         require(s->state != 0 && s->topP > 0 && s->topP <= 1 && std::isfinite(s->temperature),
                 "Invalid sampler");
-#ifdef FASTMUSE_SM75
         if (compact) {
             auto *choices = host.choices + index * SampleTop;
             std::copy_n(choices, s->topK, work);
@@ -106,7 +112,6 @@ struct Engine::Impl {
                     return choices[j];
             require(false, "Invalid top-k result");
         }
-#endif
         for (int j = 0; j < Vocab; j++)
             work[j] = {j, softcap(float(host.logits[size_t(index) * Vocab + j]))};
         int id = sample(*s, work, Vocab);
@@ -184,18 +189,15 @@ struct Engine::Impl {
             auto &l = d.model.layer[i];
             // Keep enough tail space for a whole chunk. Later positions in a
             // batched append must not overwrite the first query's window.
-            int channels = KV;
-#ifdef FASTMUSE_SM75
-            if (d.sent)
-                channels /= 2;
-#endif
+            int channels = d.sent ? KV / 2 : KV;
             planCache(space, l, i, channels);
         }
-        if (c.peer >= 0 && !d.sent && !d.gg.start)
+        if (c.peer >= 0 && !d.sent && !(d.splitStart && d.gg.target == GGLayout::Native))
             a.q = space.take<B>(m * F);
         a.hidden = space.take<B>(m * H);
         a.x = space.take<B>(m * H);
-        int packed = Packed, temporaryRows = m;
+        const bool paired = FASTMUSE_SM >= 80 && d.sent;
+        int packed = paired ? Packed / 2 : Packed, temporaryRows = m;
 #ifdef FASTMUSE_SM75
         if (d.sent) {
             // Direct prefill writes the shared products directly into mid.
@@ -211,10 +213,10 @@ struct Engine::Impl {
         // Direct TP fuses both feed-forward products into GateUp.
         if (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft)))
 #endif
-            a.gateup = space.take<B>(temporaryRows * 2 * F);
+            a.gateup = space.take<B>(temporaryRows * (paired ? F : 2 * F));
         a.mid = space.take<B>(m * F);
         a.selected = space.take<B>(outputs * H);
-        a.scores = space.take<B>(outputs * Vocab);
+        a.scores = space.take<B>(outputs * (paired ? Vocab / 2 : Vocab));
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
         if (d.gg.target == GGLayout::None && !d.nvTarget) {
@@ -229,17 +231,20 @@ struct Engine::Impl {
 #ifndef FASTMUSE_SM75
         if (d.gg.prefill || fp8Panel(d, m) || (d.nvTarget && m >= MmaPrefillMin))
             blasBytes = PanelBytes;
+        // Eight KV partitions per head also cover verification above 16 slots.
+        if (ampereFp8(d))
+            blasBytes = std::max(blasBytes, verifyAttentionBytes(outputs));
 #endif
         a.blasSpace = space.take<char>(blasBytes);
-#ifdef FASTMUSE_SM75
         if (!c.cpu) {
             a.choices = space.take<Result>(outputs * SampleTop);
             a.softcapTable = space.take<float>(65536);
             a.cappedOrder = space.take<uint16_t>(65536);
+#ifdef FASTMUSE_SM75
             if (d.gg.target != GGLayout::Native || (c.draft && d.gg.draft == GGLayout::None))
                 planTuring(d, space, layout, d.peer != nullptr, d.sent != nullptr, false);
-        }
 #endif
+        }
     }
     void initCpu(const GGFiles &files) {
         weights.cpu = space.cpu = true;
@@ -265,9 +270,9 @@ struct Engine::Impl {
         peer.batch = config.batch;
         int canWrite = 0;
         GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
-#ifdef FASTMUSE_SM75
         int canRead = 0;
         GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
+#ifdef FASTMUSE_SM75
         const bool direct = canRead && canWrite && selectTuringTP(files, d.gg);
         require(!(d.nvTarget || d.nvDraft) || direct,
                 "NVFP4 TP requires bidirectional peer access and a compatible draft");
@@ -276,23 +281,28 @@ struct Engine::Impl {
         peer.gg.draft = d.gg.draft;
         createPlans(peer);
 #else
-        if (d.gg.prefill) {
-            peer.gg.prefill = true;
+        const bool direct = canRead && canWrite;
+        peer.gg.target = d.gg.target;
+        peer.gg.draft = d.gg.draft;
+        const bool panels = d.gg.prefill || fp8Panel(d, m) || (d.nvTarget && m >= MmaPrefillMin);
+        if (panels || direct) {
+            peer.gg.prefill = d.gg.prefill;
             createPlans(peer);
         }
 #endif
-        // Native GGUF needs only the second GPU to access the main GPU's activations.
-        const bool ggPeer = d.gg.target == GGLayout::Native && canWrite;
+        // An asymmetric link still supports the original column-only path.
+        const bool ggPeer = !direct && d.gg.target == GGLayout::Native && canWrite;
         auto allocate = [&] {
 #ifdef FASTMUSE_SM75
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #else
-            if (peer.gg.prefill)
-                peer.t.blasSpace = peerSpace.take<char>(PanelBytes);
-            else if (d.gg.target == GGLayout::Native)
+            if (panels || (direct && ampereFp8(d)))
+                peer.t.blasSpace = peerSpace.take<char>(
+                    std::max(panels ? PanelBytes : BlasBytes, verifyAttentionBytes(bucket(layout.outputs))));
+            else if (direct || d.gg.target == GGLayout::Native || d.nvTarget)
                 peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #endif
-            peer.t.x = peerSpace.take<B>(m * F);
+            peer.t.x = peerSpace.take<B>(m * (direct && FASTMUSE_SM >= 80 ? H : F));
             int projected = ggPeer ? 0 : m * F;
 #ifdef FASTMUSE_SM75
             if (direct)
@@ -302,7 +312,11 @@ struct Engine::Impl {
                 projected = m * H;
 #endif
 #endif
-            peer.t.proj = peerSpace.take<B>(projected);
+#if FASTMUSE_SM >= 80
+            if (direct)
+                projected = m * H;
+#endif
+            peer.t.proj = projected ? peerSpace.take<B>(projected) : nullptr;
 #ifdef FASTMUSE_SM75
             if (direct) {
                 peer.t.mid = peer.t.x;
@@ -327,7 +341,30 @@ struct Engine::Impl {
                 }
             }
 #else
-            if (d.gg.target == GGLayout::None) {
+            if (direct) {
+                auto &a = peer.t;
+                a.hidden = peerSpace.take<B>(m * H);
+                size_t outputs = bucket(layout.outputs);
+                a.selected = peerSpace.take<B>(outputs * H);
+                a.scores = peerSpace.take<B>(outputs * (Vocab / 2));
+                a.softcapTable = peerSpace.take<float>(65536);
+                a.cappedOrder = peerSpace.take<uint16_t>(65536);
+                a.packed = peerSpace.take<B>(m * (Packed / 2));
+                a.gateup = peerSpace.take<B>(m * F);
+                a.mid = peerSpace.take<B>(m * F);
+                a.attention = peerSpace.take<B>(m * Q);
+                a.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
+                a.row = peerSpace.take<Row>(m);
+                if (config.draft) {
+                    peer.draft.capacity = layout.draftKv;
+                    peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
+                    for (auto &l : peer.draft.layers)
+                        l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
+                }
+                for (int i = 0; i < L; ++i)
+                    planCache(peerSpace, peer.model.layer[i], i, KV / 2);
+            }
+            if (d.gg.target == GGLayout::None && !d.nvTarget) {
                 peer.t.quant = peerSpace.take<uint8_t>(m * F);
                 peer.t.scales = peerSpace.take<float>(m * F / 128);
             }
@@ -345,8 +382,10 @@ struct Engine::Impl {
         GPU(cudaMemsetAsync(peerSpace.ptr, 0, peerSpace.used, peer.stream));
 #else
         // The last GEMM may read extra activation rows up to the next bucket.
-        if (peer.gg.prefill)
-            GPU(cudaMemsetAsync(peer.t.x, 0, size_t(m) * F * sizeof(B), peer.stream));
+        if (direct || panels) {
+            GPU(cudaMemsetAsync(peerSpace.ptr, 0, peerSpace.used, peer.stream));
+            GPU(cudaStreamSynchronize(peer.stream));
+        }
 #endif
         GPU(cudaSetDevice(config.device));
         auto link = [](Device &src, int other, cudaEvent_t *event) {
@@ -358,15 +397,17 @@ struct Engine::Impl {
                 GPU(status);
             GPU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
         };
-        if (ggPeer) {
-            link(peer, d.device, &d.gg.done);
-            GPU(cudaSetDevice(d.device));
-            GPU(cudaEventCreateWithFlags(&d.gg.start, cudaEventDisableTiming));
 #ifdef FASTMUSE_SM75
+        if (ggPeer) {
+#else
+        if (!direct && canWrite) {
+#endif
+            link(peer, d.device, &d.splitDone);
+            GPU(cudaSetDevice(d.device));
+            GPU(cudaEventCreateWithFlags(&d.splitStart, cudaEventDisableTiming));
         } else if (direct) {
             link(peer, d.device, &d.received);
             link(d, peer.device, &d.sent);
-#endif
         } else {
             GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
         }
@@ -411,7 +452,6 @@ struct Engine::Impl {
         require(!w8a8 || c.peer >= 0, "W8A8 requires the SM75 TP2 backend");
         peer.w8a8 = d.w8a8 = w8a8;
 #else
-        require(c.peer < 0 || (!nvTarget && !nvDraft), "NVFP4 on SM80 and newer supports one GPU");
         require(!w8a8, "W8A8 requires the SM75 TP2 backend");
         if (files.target && std::min(c.chunk, c.batch * c.context) >= GGPrefillMin) {
             for (const auto &[name, t] : files.target->tensors) {
@@ -451,7 +491,6 @@ struct Engine::Impl {
         packTuring(d);
 #endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
-#ifdef FASTMUSE_SM75
         GPU(cudaMallocHost((void **)&host.choices, sizeof(Result) * SampleTop * layout.outputs));
         std::vector<float> caps(65536);
         for (unsigned i = 0; i < caps.size(); i++) {
@@ -487,7 +526,6 @@ struct Engine::Impl {
             GPU(cudaSetDevice(d.device));
         }
         GPU(cudaStreamSynchronize(d.stream));
-#endif
         GPU(cudaMallocHost((void **)&host.rows, sizeof(Row) * std::max(c.chunk, layout.outputs)));
         GPU(cudaMallocHost((void **)&host.indices, sizeof(int) * layout.outputs));
         GPU(cudaMallocHost((void **)&host.results, sizeof(Result) * layout.outputs));
@@ -498,8 +536,8 @@ struct Engine::Impl {
             return;
         if (peer.stream) {
             GPU(cudaSetDevice(peer.device));
-            if (d.gg.done)
-                cudaEventDestroy(d.gg.done);
+            if (d.splitDone)
+                cudaEventDestroy(d.splitDone);
             if (d.received)
                 cudaEventDestroy(d.received);
             freePlans(peer);
@@ -508,8 +546,8 @@ struct Engine::Impl {
         }
         if (d.sent)
             cudaEventDestroy(d.sent);
-        if (d.gg.start)
-            cudaEventDestroy(d.gg.start);
+        if (d.splitStart)
+            cudaEventDestroy(d.splitStart);
         if (d.stage)
             cudaFreeHost(d.stage);
         if (d.stream)
@@ -525,10 +563,8 @@ struct Engine::Impl {
             cudaFreeHost(host.rows);
         if (host.indices)
             cudaFreeHost(host.indices);
-#ifdef FASTMUSE_SM75
         if (host.choices)
             cudaFreeHost(host.choices);
-#endif
         if (host.results)
             cudaFreeHost(host.results);
         if (host.logits)
@@ -596,9 +632,9 @@ void Engine::warm() {
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
     // Only direct P2P links can fork and join both streams in a graph.
-    const bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.gg.start);
-#ifdef FASTMUSE_SM75
+    const bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.splitStart);
     shortlist(s.d, s.layout.outputs);
+#ifdef FASTMUSE_SM75
     if (s.d.sent)
         gatherScoresTuring(s.d, 1);
     const bool allShapes = capture && tiledGraphs(s.d);

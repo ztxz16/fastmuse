@@ -388,26 +388,29 @@ void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, c
 #else
 #ifdef FASTMUSE_FLASHINFER
 template <typename Cache>
-void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, bool local, cudaStream_t);
+void flashPrefill(B *packed, Cache *k, Cache *v, float *tmp, int rows, int keys, int heads, bool local,
+                  cudaStream_t);
 
 // Use the same gate, rounding and optional per-head FP8 packing as groupedAttention.
-template <bool Quant>
-__global__ void finishPrefill(const B *packed, const float *tmp, B *out, uint8_t *quant, float *scales,
-                              int rows) {
+template <int Heads, bool Quant>
+__global__ void finishPrefill(const B *packed, const float *tmp, B *out, B *mirror, uint8_t *quant,
+                              float *scales, int rows) {
     const int warp = blockIdx.x * 4 + threadIdx.x / 32;
     const int idx = warp * 32 + threadIdx.x % 32;
     const auto *src = reinterpret_cast<const __nv_bfloat162 *>(tmp);
     float2 a = __bfloat1622float2(src[2 * idx]), b = __bfloat1622float2(src[2 * idx + 1]);
     float4 val = make_float4(a.x, a.y, b.x, b.y);
-    storeHead<Quant>(packed, out, nullptr, quant, scales, Packed, Q + 2 * KV, 0, Q / D, rows,
-                     warp / (Q / D), warp % (Q / D), val, 1.f);
+    constexpr int qHeads = Heads * 16;
+    storeHead<Quant>(packed, out, mirror, quant, scales, Heads * (Packed / 2), Heads * (Q / 2 + KV), 0, Q / D,
+                     rows, warp / qHeads, warp % qHeads, val, 1.f);
 }
 
 // Both layouts must use the same attention reduction, even across a ring wrap.
 // Only gather the visible window. The FFN scratch is idle until after attention.
 static_assert((Window - 1 + AttentionPrefillMin) * 2 * KV <= AttentionPrefillMin * F);
+template <int Channels>
 __global__ void gatherWindow(const uint4 *k, const uint4 *v, uint4 *dst, int first, int count, int cap) {
-    constexpr int stride = KV * sizeof(B) / sizeof(uint4);
+    constexpr int stride = Channels * sizeof(B) / sizeof(uint4);
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count * stride) {
         int src = first * stride + i;
@@ -418,32 +421,36 @@ __global__ void gatherWindow(const uint4 *k, const uint4 *v, uint4 *dst, int fir
     }
 }
 
-template <typename Cache>
-static void contiguousPrefill(Device &d, Layer &l, Cache *k, Cache *v, int m, bool local, const Row &first) {
+template <int Heads, typename Cache>
+static void contiguousPrefill(Device &d, Layer &l, Cache *k, Cache *v, int m, bool local, const Row &first,
+                              B *output, B *mirror) {
+    constexpr int channels = Heads * D;
     int begin = local ? std::max(0, first.pos - Window + 1) : 0;
     int count = first.pos + m - begin, offset = begin % l.cap;
-    size_t base = size_t(first.slot) * l.cap * KV;
+    size_t base = size_t(first.slot) * l.cap * channels;
     auto &a = d.t;
     // The 257-row warmup starts at position zero, so explicitly exercise the
     // gather there before the runtime seals CUDA's lazy kernel initialization.
     if (sizeof(Cache) == sizeof(B) && local && (offset + count > l.cap || (m == AttentionPrefillMin && !sealed()))) {
-        int vectors = count * KV * sizeof(B) / sizeof(uint4);
-        gatherWindow<<<(vectors + 255) / 256, 256, 0, d.stream>>>(
+        int vectors = count * channels * sizeof(B) / sizeof(uint4);
+        gatherWindow<channels><<<(vectors + 255) / 256, 256, 0, d.stream>>>(
             reinterpret_cast<const uint4 *>(k + base), reinterpret_cast<const uint4 *>(v + base),
             reinterpret_cast<uint4 *>(a.mid), offset, count, l.cap);
         k = reinterpret_cast<Cache *>(a.mid);
-        v = k + count * KV;
+        v = k + count * channels;
     } else {
-        k += base + offset * KV;
-        v += base + offset * KV;
+        k += base + offset * channels;
+        v += base + offset * channels;
     }
     // No split-KV. The existing partial workspace holds at least Q floats per row.
-    flashPrefill(a.packed, k, v, a.partial, m, count, local, d.stream);
-    int blocks = m * (Q / D) / 4;
+    flashPrefill(a.packed, k, v, a.partial, m, count, Heads, local, d.stream);
+    int blocks = m * Heads * 4;
     if (packActivation(d, m))
-        finishPrefill<true><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, nullptr, a.quant, a.scales, m);
+        finishPrefill<Heads, true>
+            <<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, nullptr, nullptr, a.quant, a.scales, m);
     else
-        finishPrefill<false><<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, a.attention, nullptr, nullptr, m);
+        finishPrefill<Heads, false>
+            <<<blocks, 128, 0, d.stream>>>(a.packed, a.partial, output, mirror, nullptr, nullptr, m);
 }
 #endif
 
@@ -595,9 +602,15 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         }
     }
 #elif defined(FASTMUSE_FLASHINFER)
-    if constexpr (Heads == 2) {
-        if (batch.prompt && batch.runs <= 1 && m >= AttentionPrefillMin)
-            return contiguousPrefill(d, l, k, v, m, local, *batch.prompt);
+    if (batch.prompt && batch.runs <= 1 && m >= AttentionPrefillMin) {
+        // On Ampere one KV head per rank fits the grouped kernel well. It
+        // writes the gate and peer shard directly. Warmup has no runs,
+        // so it still primes both FlashInfer output formats for long KV.
+        constexpr bool grouped =
+            Heads == 1 && (FASTMUSE_SM == 80 || FASTMUSE_SM == 86) && sizeof(Cache) == sizeof(B);
+        bool bounded = local || batch.prompt->pos + m <= 4096;
+        if (!grouped || !bounded || !batch.runs)
+            return contiguousPrefill<Heads>(d, l, k, v, m, local, *batch.prompt, output, mirror);
     }
 #endif
     int splits = m <= 4 ? 8 : m <= 16 ? 4 : m <= 32 ? 2 : 1;
@@ -606,8 +619,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     // Use the same KV partitioning for a decode row and its verification
     // tree. At 16 slots the widest graph has 128 rows and fits in BLAS scratch.
     constexpr int verifyRows = 128;
-    static_assert(verifyRows * 8 * Heads * 16 * (D + 2) * sizeof(float) <= BlasBytes);
-    if ((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin) && m <= verifyRows) {
+    static_assert(verifyAttentionBytes(verifyRows) <= BlasBytes);
+    const bool small = Heads == 1 && shortVerification(d, m, batch);
+    if (((d.gg.target != GGLayout::None || d.nvTarget || m < Fp8PackMin || small) && m <= verifyRows) ||
+        (batch.decode && ampereFp8(d))) {
         splits = 8;
         if (m * splits > 64)
             scratch = static_cast<float *>(a.blasSpace);
@@ -742,7 +757,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         done = nullptr;
     if (splits > 1 && done)
         GPU(cudaMemsetAsync(done, 0, Heads * m * sizeof(int), d.stream));
-    if (packActivation(d, m))
+    if (!small && packActivation(d, m, batch.decode))
         groupedAttention<true><<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
             a.packed, k, v, a.row, l.cap, nullptr, a.quant, a.scales, scratch, ml, done, m, Heads,
             Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1, 1.f / sqrtf(128.f), splits);
@@ -801,6 +816,10 @@ void initAttentionTuring() {
 void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, AttentionBatch batch,
                  int q8GroupOffset) {
     dispatchAttention<1>(d, l, m, local, output, mirror, batch, q8GroupOffset);
+}
+#else
+void attendShard(Device &d, Layer &l, int m, bool local, B *output, B *mirror, AttentionBatch batch) {
+    dispatchAttention<1>(d, l, m, local, output, mirror, batch);
 }
 #endif
 #endif

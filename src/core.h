@@ -135,11 +135,9 @@ struct Workspace {
     float *partial, *scales;
     uint8_t *quant;
     Result *results;
-#ifdef FASTMUSE_SM75
     Result *choices;
     float *softcapTable;
     uint16_t *cappedOrder;
-#endif
     Row *row;
     int *indices;
     void *blasSpace;
@@ -165,7 +163,6 @@ enum class GGLayout { None, Native, Q8Tiles, MmaTiles };
 struct GGWeights {
     GGLayout target = GGLayout::None, draft = GGLayout::None, projector = GGLayout::None;
     gguf::Type embedding = gguf::BF16;
-    cudaEvent_t start = nullptr, done = nullptr;
     std::map<const void *, GGPart> parts;
 #ifndef FASTMUSE_SM75
     bool prefill = false;
@@ -178,6 +175,7 @@ struct AttentionBatch {
     const int *ends = nullptr;
     int runs = 0;
     int width = 1;
+    bool decode = false;
 };
 struct Device {
     GGWeights gg;
@@ -197,6 +195,7 @@ struct Device {
     Device *peer = nullptr;
     B *stage = nullptr;
     cudaEvent_t sent = nullptr, received = nullptr;
+    cudaEvent_t splitStart = nullptr, splitDone = nullptr;
 };
 void *allocateCpu(size_t bytes);
 void releaseCpu(void *ptr, size_t bytes);
@@ -306,11 +305,24 @@ constexpr int panelRows(int m) {
 constexpr size_t PanelBytes = 128u << 20;
 constexpr int LongPanelMin = 896;
 constexpr int Fp8PackMin = FASTMUSE_SM < 89 ? 17 : 8;
-inline bool fp8Panel(const Device &d, int m) {
-    return FASTMUSE_SM < 89 && m >= LongPanelMin && !d.peer && d.gg.target == GGLayout::None && !d.nvTarget;
+constexpr size_t verifyAttentionBytes(size_t rows) {
+    return rows * 8 * (Q / D) * (D + 2) * sizeof(float);
 }
-inline bool packActivation(const Device &d, int m) {
-    return m >= Fp8PackMin && !d.peer && d.gg.target == GGLayout::None && !d.nvTarget && !fp8Panel(d, m);
+inline bool ampereFp8(const Device &d) {
+    return FASTMUSE_SM < 89 && d.gg.target == GGLayout::None && !d.nvTarget;
+}
+inline bool fp8Panel(const Device &d, int m) {
+    return m >= LongPanelMin && ampereFp8(d);
+}
+// A small decode batch uses BF16 inputs. Preserve those inputs and
+// its eight KV splits when a draft expands it into a single MMA tile.
+inline bool shortVerification(const Device &d, int m, AttentionBatch batch) {
+    return FASTMUSE_SM >= 89 && batch.decode && batch.width > 1 && m <= 16 && m / batch.width < Fp8PackMin &&
+           !d.nvTarget && d.gg.target == GGLayout::None;
+}
+inline bool packActivation(const Device &d, int m, bool decode = false) {
+    return m >= Fp8PackMin && (!d.peer || d.splitStart || d.sent) && d.gg.target == GGLayout::None &&
+           !d.nvTarget && !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
 // Share one bounded expansion buffer and the same pre-recorded GEMMs
@@ -369,7 +381,6 @@ inline bool tiledGraphs(const Device &) { return false; }
 bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
-void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, int rows, bool peer, bool direct, bool secondary);
 inline void planTuring(Device &d, Allocation &a, const Layout &layout, bool peer, bool direct, bool secondary) {
     planTuring(d, a, layout.rows, peer, direct, secondary);
@@ -427,7 +438,6 @@ void packTuring(Device &);
 void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, int k, int stride,
                B *mirror = nullptr, bool product = false, bool halfInput = false);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
-void shortlist(Device &, int);
 void planTuring(Device &, Allocation &, const Layout &, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, AttentionBatch batch,
                  int q8GroupOffset = -1);
@@ -489,6 +499,36 @@ inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, boo
 }
 #endif
 void attend(Device &, Layer &, int rows, bool local, AttentionBatch batch);
+void shortlist(Device &, int);
+#if FASTMUSE_SM >= 80
+void pairedVocab(Device &, int, bool);
+// The primary stream owns the graph. Fork once per target pass, then
+// rendezvous after each pair of disjoint writes to the next activation.
+inline void forkPeer(Device &d) {
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(d.peer->device));
+    GPU(cudaStreamWaitEvent(d.peer->stream, d.sent, 0));
+}
+inline void joinPeer(Device &d) {
+    GPU(cudaSetDevice(d.peer->device));
+    GPU(cudaEventRecord(d.received, d.peer->stream));
+    GPU(cudaSetDevice(d.device));
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+inline void exchangeBarrier(Device &d) {
+    GPU(cudaEventRecord(d.sent, d.stream));
+    GPU(cudaSetDevice(d.peer->device));
+    GPU(cudaEventRecord(d.received, d.peer->stream));
+    GPU(cudaStreamWaitEvent(d.peer->stream, d.sent, 0));
+    GPU(cudaSetDevice(d.device));
+    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
+}
+void attendShard(Device &, Layer &, int, bool, B *, B *, AttentionBatch);
+void shareGate(Device &, Device &, int, bool);
+void beginPair(Device &, int);
+void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const float *);
+void warmPair(Device &, int, bool);
+#endif
 void encodeFrame(Device &, int, int, int, int);
 void appendDraft(Device &, int);
 void propose(Device &, int, int);

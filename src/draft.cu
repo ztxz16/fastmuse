@@ -880,17 +880,20 @@ __global__ __launch_bounds__(64, 3) void draftGroupedMma(const B *__restrict__ q
 }
 #endif
 #else
-__global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, int cap, int width, B *out) {
+template <bool Half = false>
+__global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, int cap, int width, B *out,
+                               B *mirror = nullptr) {
+    constexpr int kv = Half ? DraftKV / 2 : DraftKV, stride = Half ? DraftQKV / 2 : DraftQKV;
     const int r = blockIdx.y, h = blockIdx.x, slot = r / width, warp = threadIdx.x / 32,
               lane = threadIdx.x % 32;
     const Row anchor = rows[slot];
     const int start = max(0, anchor.pos + r % width - Window + 1), end = anchor.pos + width;
     float q[4], acc[4] = {}, mx = -INFINITY, den = 0;
     for (int j = 0; j < 4; j++)
-        q[j] = float(qkv[r * DraftQKV + h * D + lane + j * 32]);
+        q[j] = float(qkv[r * stride + h * D + lane + j * 32]);
     for (int tok = start + warp; tok < end; tok += 4) {
-        const B *k = tok < anchor.pos ? cache + (size_t(anchor.slot) * cap + tok % cap) * 2 * DraftKV
-                                      : qkv + (slot * width + tok - anchor.pos) * DraftQKV + Q;
+        const B *k = tok < anchor.pos ? cache + (size_t(anchor.slot) * cap + tok % cap) * 2 * kv
+                                      : qkv + (slot * width + tok - anchor.pos) * stride + (Half ? Q / 2 : Q);
         k += (h / 4) * D + lane;
         float dot = 0;
         for (int j = 0; j < 4; j++)
@@ -899,7 +902,7 @@ __global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, in
         float newMax = fmaxf(mx, score), a = __expf(mx - newMax), p = __expf(score - newMax);
         den = den * a + p;
         for (int j = 0; j < 4; j++)
-            acc[j] = acc[j] * a + p * float(k[DraftKV + 32 * j]);
+            acc[j] = acc[j] * a + p * float(k[kv + 32 * j]);
         mx = newMax;
     }
     __shared__ float val[4][128], stats[4][2];
@@ -921,9 +924,13 @@ __global__ void draftAttention(const B *qkv, const B *cache, const Row *rows, in
         sum += val[w][d] * a;
         den += stats[w][1] * a;
     }
-    out[r * Q + h * D + d] = B(sum / den);
+    B value = B(sum / den);
+    out[r * Q + h * D + d] = value;
+    if (Half)
+        mirror[r * Q + h * D + d] = value;
 }
 
+#include "draft_pair.cuh"
 #endif
 #ifndef FASTMUSE_SM75
 __global__ void top(const B *scores, Result *tmp) {
@@ -1077,7 +1084,6 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
     }
 }
 } // namespace
-#ifdef FASTMUSE_SM75
 namespace {
 // Apply the CPU's soft cap before ranking. It can turn different raw
 // logits into ties. Stable radix order then preserves the token-ID tie
@@ -1146,7 +1152,8 @@ void shortlist(Device &d, int count) {
             HalfSampleTiles, 2 * HalfSampleTiles);
         GPU(cudaSetDevice(d.device));
         rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), 256, 0, d.stream>>>(
-            t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, Vocab, 0, 0, 2 * HalfSampleTiles);
+            t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, FASTMUSE_SM >= 80 ? Vocab / 2 : Vocab, 0,
+            0, 2 * HalfSampleTiles);
         joinPeer(d);
         mergeTop<2 * HalfSampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
         return;
@@ -1155,18 +1162,12 @@ void shortlist(Device &d, int count) {
         <<<dim3(SampleTiles, count), 256, 0, d.stream>>>(t.scores, t.cappedOrder, t.softcapTable, tmp);
     mergeTop<SampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
 }
-#endif
 void draftPlan(Device &d, Allocation &space, const Layout &layout) {
     int m = layout.rows, outputs = bucket(layout.outputs);
     auto &w = d.draft;
     w.capacity = layout.draftKv;
-#ifdef FASTMUSE_SM75
     int kvWidth = d.sent ? DraftKV : 2 * DraftKV;
     int tileSlots = d.sent ? 2 * HalfTiles : Tiles;
-#else
-    int kvWidth = 2 * DraftKV;
-    int tileSlots = Tiles;
-#endif
     for (auto &l : w.layers)
         l.cache = space.take<B>(size_t(d.batch) * w.capacity * kvWidth);
 #if FASTMUSE_SM == 70
@@ -1556,6 +1557,9 @@ void appendDraft(Device &d, int m) {
         joinPeer(d);
         return;
     }
+#else
+    if (d.sent)
+        return appendPair(d, m, false);
 #endif
     densePair(d, w.features, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
     normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
@@ -1616,20 +1620,25 @@ void propose(Device &d, int batch, int width) {
             B *peerIn = d.sent ? peerNormBuffer(d) : nullptr;
             const bool packQ8 = d.sent && !l.kernel[j] && packSmallQ8(d.gg.draft, m);
 #else
-            B *peerIn = nullptr;
+            B *peerIn = d.sent ? d.peer->t.proj : nullptr;
             constexpr bool packQ8 = false;
 #endif
             if (packQ8)
                 normalize<false, true><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, a.proj, 0, peerIn);
             else
-                normalize<><<<m, 512, 0, stream>>>(
-                    a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0, peerIn);
+                normalize<><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0,
+                                                   (FASTMUSE_SM >= 80 && l.kernel[j]) ? nullptr : peerIn);
             if (l.kernel[j]) {
                 densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
                 convolve<<<dim3(H / ConvColumns, m), ConvThreads, 0, stream>>>(a.x, w.dynamic, l.base[j],
                                                                                a.proj, width, 0, peerIn);
             }
-            if (!j) {
+#if FASTMUSE_SM >= 80
+            if (d.sent)
+                draftBlock(d, li, m, width, j != 0);
+            else
+#endif
+                if (!j) {
 #ifdef FASTMUSE_SM75
                 if (d.sent) {
                     auto &peer = *d.peer;
@@ -1694,8 +1703,8 @@ void propose(Device &d, int batch, int width) {
                             a.packed, l.cache, w.anchors, w.capacity, width, a.attention, nullptr);
                     }
 #else
-                    draftAttention<<<dim3(32, m), 128, 0, stream>>>(a.packed, l.cache, w.anchors, w.capacity,
-                                                                    width, a.attention);
+                    draftAttention<><<<dim3(32, m), 128, 0, stream>>>(a.packed, l.cache, w.anchors, w.capacity,
+                                                                      width, a.attention);
 #endif
                     densePair(d, a.attention, l.o, l.otherO, a.proj, m, H, Q);
                 }
@@ -1777,14 +1786,31 @@ void propose(Device &d, int batch, int width) {
     normalize<true><<<n, 512, 0, stream>>>(a.hidden, w.norm, a.selected, width);
     if (w.selector)
         dense(d, a.selected, w.selector, w.projection, n, Rank, H);
-    dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
+#if FASTMUSE_SM >= 80
+    if (d.sent) {
+        auto &peer = *d.peer;
+        pairedVocab(d, n, true);
+        forkPeer(d);
+        rankTile<Top, Tile, false>
+            <<<dim3(HalfTiles, n), 256, 0, peer.stream>>>(peer.t.scores, nullptr, nullptr, w.tiles, Vocab / 2,
+                                                          Vocab / 2, Vocab / 2, HalfTiles, 2 * HalfTiles);
+        GPU(cudaSetDevice(d.device));
+        rankTile<Top, Tile, false><<<dim3(HalfTiles, n), 256, 0, d.stream>>>(
+            a.scores, nullptr, nullptr, w.tiles, Vocab / 2, Vocab / 2, 0, 0, 2 * HalfTiles);
+        joinPeer(d);
+        mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
+    } else
 #endif
+        dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
+#endif
+    if (!d.sent) {
 #ifdef FASTMUSE_SM75
-    rankTile<Top, Tile, false><<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, nullptr, nullptr, w.tiles);
+        rankTile<Top, Tile, false><<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, nullptr, nullptr, w.tiles);
 #else
-    top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
+        top<<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, w.tiles);
 #endif
-    mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
+        mergeTop<Tiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
+    }
 #if FASTMUSE_SM >= 80
     if (tree::enabled(d, width)) {
         selectDraft<true><<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors,
@@ -1833,12 +1859,22 @@ void compact(Device &d, const Moves &moves, int count) {
     Caches storage;
     for (int i = 0; i < L; ++i) {
         auto &l = d.model.layer[i];
-        storage.layers[i] = {reinterpret_cast<uint4 *>(l.cache), l.cap, KV / (l.fp8 ? 16 : 8)};
+        storage.layers[i] = {reinterpret_cast<uint4 *>(l.cache), l.cap,
+                             (d.sent ? KV / 2 : KV) / (l.fp8 ? 16 : 8)};
     }
     for (int i = 0; i < DraftLayers; ++i)
         storage.layers[L + i] = {reinterpret_cast<uint4 *>(d.draft.layers[i].cache), d.draft.capacity,
-                                 DraftKV / 8};
+                                 d.sent ? DraftKV / 16 : DraftKV / 8};
     gatherPath<<<dim3(L + DraftLayers, count), 64, 0, d.stream>>>(storage, moves, d.batch);
+    if (d.sent) {
+        for (int i = 0; i < L; ++i)
+            storage.layers[i].base = reinterpret_cast<uint4 *>(d.peer->model.layer[i].cache);
+        for (int i = 0; i < DraftLayers; ++i)
+            storage.layers[L + i].base = reinterpret_cast<uint4 *>(d.peer->draft.layers[i].cache);
+        forkPeer(d);
+        gatherPath<<<dim3(L + DraftLayers, count), 64, 0, d.peer->stream>>>(storage, moves, d.batch);
+        joinPeer(d);
+    }
 }
 } // namespace tree
 #endif
@@ -1887,12 +1923,26 @@ void warmDense(Device &d, int m, int outputs) {
     }
 #endif
 #ifndef FASTMUSE_SM75
+    // A ragged verification batch can select a different tile than any of
+    // the graph buckets. Touch both Ampere kernels before sealing.
+    if (ampereFp8(d))
+        for (int n : {17, 33})
+            if (n <= outputs) {
+                if (d.sent)
+                    warmPair(d, n, false);
+                else
+                    project(d, d.model.layer[0].qkv, t.x, t.packed, n, false);
+            }
     // Capture the activation bindings for tiled prefill once per row count.
     // All layers share the tile buffer and read their own compressed blocks.
     if (d.gg.prefill || d.nvTarget || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
         int first = d.nvTarget ? panelRows(MmaPrefillMin) : d.gg.prefill ? GGPrefillMin : LongPanelMin;
         for (int n = first; n <= m; n = panelRows(n + 1)) {
+            if (d.sent) {
+                warmPair(d, n, true);
+                continue;
+            }
             project(d, l.qkv, t.x, t.packed, n);
             project(d, l.o, t.attention, t.proj, n);
             project(d, l.gateup, t.x, t.gateup, n);
@@ -1907,6 +1957,10 @@ void warmDense(Device &d, int m, int outputs) {
                 vocabNVFP4Single(d, t.selected, t.scores, n, n > 1);
             else if (d.nvTarget)
                 vocabForkVolta(d, t.selected, peerNormBuffer(d), t.scores, d.peer->t.scores, n, Vocab, n > 1);
+            else
+#elif FASTMUSE_SM >= 80
+            if (d.sent)
+                pairedVocab(d, n, true);
             else
 #endif
                 dense(d, t.selected, d.model.head, t.scores, n, Vocab, H);
@@ -1949,6 +2003,10 @@ void warmDense(Device &d, int m, int outputs) {
             }
             joinPeer(d);
         } else
+#else
+        if (d.sent)
+            appendPair(d, n, true);
+        else
 #endif
         {
             densePair(d, w.features, w.fc, w.otherFc, t.proj, n, H, H * DraftLayers);
@@ -1962,6 +2020,13 @@ void warmDense(Device &d, int m, int outputs) {
                 densePair(d, t.x, l.kernel[0], l.otherKernel[0], w.dynamic, n, Dynamic, H);
                 densePair(d, t.x, l.kernel[1], l.otherKernel[1], w.dynamic, n, Dynamic, H);
             }
+#if FASTMUSE_SM >= 80
+            if (d.sent) {
+                draftBlock(d, int(&l - w.layers), n, 0, false);
+                draftBlock(d, int(&l - w.layers), n, 0, true);
+                continue;
+            }
+#endif
             densePair(d, t.proj, l.qkv, l.otherQkv, t.packed, n, DraftQKV, H);
             densePair(d, t.attention, l.o, l.otherO, t.proj, n, H, Q);
             draftFfn(d, l, n, true);
