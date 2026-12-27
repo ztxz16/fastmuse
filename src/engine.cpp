@@ -69,8 +69,10 @@ struct Engine::Impl {
         DraftWidths widths{1, false};
         StepGraph graphs[DraftWidths::capacity]{}; // Index zero is ordinary decode.
         DraftWidths::Timings warmMs{};
-        DraftHistory history[2]{}; // Greedy and sampled steps have different costs.
+        DraftHistory::Costs costs[2]{}; // Greedy and sampled steps have different costs.
     } plans[MaxBatch + 1]{};
+    DraftHistory history[MaxBatch]{};
+    const Result *forward(const Row *rows, int n, int count, float *logits, Sampling **sampling, bool prompt);
     bool ready = false, replayed = false;
     Result work[Vocab];
     static bool stochastic(int n, Sampling **s) {
@@ -702,7 +704,12 @@ void Engine::warm() {
     s.ready = true;
 }
 const Result *Engine::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling) {
-    auto &s = *p;
+    return p->forward(rows, n, count, logits, sampling, true);
+}
+
+const Result *Engine::Impl::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling,
+                                    bool prompt) {
+    auto &s = *this;
     require(s.ready && rows && n > 0 && n <= std::max(s.config.chunk, s.config.batch) && count >= 0 &&
                 count <= s.config.batch && count <= n,
             "Invalid inference shape");
@@ -725,6 +732,10 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
             s.host.indices[runs++] = i;
     }
     require(!count || count == runs, "One result is returned per slot");
+    // A prompt can be a single uncached token. Ordinary decode steps retain their history.
+    if (prompt && s.config.adaptiveDraft)
+        for (int i = 0; i < runs; ++i)
+            s.history[rows[s.host.indices[i]].slot].reset();
     if (s.config.cpu) {
         cpuTarget(s.d, rows, n, s.host.indices, count, s.host.results, s.host.logits, logits);
         if (sampling)
@@ -773,23 +784,26 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     auto &plan = s.plans[batch];
     const auto &widths = plan.widths;
     int index = widths.fitting(remaining);
-    DraftHistory *history = nullptr;
+    DraftHistory::Costs *costs = nullptr;
     Clock::time_point start;
     if (s.config.adaptiveDraft && index) {
-        history = &plan.history[Impl::stochastic(batch, sampling)];
+        costs = &plan.costs[Impl::stochastic(batch, sampling)];
         // A full first tree also measures which branches smaller trees lose.
-        if (batch != 1 || history->round || !tree::enabled(s.d, widths.rows[index]))
-            index = history->choose(widths, index, plan.warmMs);
+        if (batch != 1 || s.history[anchors[0].slot].round || !tree::enabled(s.d, widths.rows[index]))
+            index = DraftHistory::choose(widths, index, plan.warmMs, *costs, s.history, anchors, batch);
         start = Clock::now();
     }
     const int width = widths.rows[index];
     auto observe = [&] {
-        if (history)
-            history->observe(widths, index, output, batch,
-                             std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        if (!costs)
+            return;
+        costs->observe(widths, index, output, batch,
+                       std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        for (int i = 0; i < batch; ++i)
+            s.history[anchors[i].slot].observe(width, output[i]);
     };
     if (width == 1) {
-        auto *values = forward(anchors, batch, batch, nullptr, sampling);
+        auto *values = s.forward(anchors, batch, batch, nullptr, sampling, false);
         for (int i = 0; i < batch; i++)
             output[i] = {{values[i].token}, 1};
         observe();
@@ -822,8 +836,8 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         if (!branching)
             continue;
         unsigned path = tree::path(nodes[leaf]);
-        if (history && batch == 1)
-            history->observePath(widths, index, path);
+        if (costs && batch == 1)
+            s.history[anchors[i].slot].observePath(widths, index, path);
         if (leaf != o.count - 1)
             moves.seq[count++] = {nodes->slot, nodes->pos, o.count - 1, path};
     }

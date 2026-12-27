@@ -266,29 +266,40 @@ bool testDraftWidths() {
         return false;
     DraftHistory branch;
     branch.observePath(w, 3, (1u << 1) | (1u << 7) | (1u << 12));
-    if (branch.missed[1] != 0.2 || branch.missed[2] != 0.1 || branch.missed[3] != 0.)
+    if (branch.missed[3] != 0.2 || branch.missed[7] != 0.1 || branch.missed[15] != 0.)
         return false;
-    DraftHistory history;
+    DraftHistory slots[2]{};
+    auto &history = slots[0];
+    DraftHistory::Costs costs{};
+    Row anchors[2]{{1, 0, 12}, {1, 1, 23}};
     const DraftWidths::Timings ms{10, 13, 14, 15};
-    auto choose = [&] { return history.choose(w, 3, ms); };
+    auto choose = [&](int last = 3, int n = 1) {
+        return DraftHistory::choose(w, last, ms, costs, slots, anchors, n);
+    };
     auto simulate = [&](bool accept) {
         int i = choose();
         Step result{};
         result.count = accept ? w.rows[i] : 1;
-        history.observe(w, i, &result, 1, ms[i]);
+        costs.observe(w, i, &result, 1, ms[i]);
+        history.observe(w.rows[i], result);
     };
     if (choose() != 2)
         return false;
     simulate(true);
-    if (choose() != 3 || history.positions[7].trials != 0 || history.choose(w, 1, ms) > 1)
+    if (choose() != 3 || history.positions[7].trials != 0 || choose(1) > 1)
         return false;
     // Warm estimates must yield to the measured cost of the full block.
     Step full{};
     full.count = 16;
-    history.observe(w, 3, &full, 1, 80);
+    costs.observe(w, 3, &full, 1, 80);
+    history.observe(16, full);
     if (choose() != 2)
         return false;
-    history = DraftHistory{};
+    // Reusing a slot clears its acceptance estimates but keeps measured costs.
+    history.reset();
+    if (choose() != 2 || costs.time[3].value != 80 || history.pooled.trials)
+        return false;
+    costs = DraftHistory::Costs{};
     for (int i = 0; i < 12 && choose(); ++i)
         simulate(false);
     if (choose() || history.positions[1].trials)
@@ -299,7 +310,15 @@ bool testDraftWidths() {
         return false;
     for (int i = 0; i < 16 && choose() != 3; ++i)
         simulate(true);
-    return choose() == 3;
+    if (choose() != 3)
+        return false;
+    // Another slot can be reused without losing the live request's history.
+    slots[1] = history;
+    history.reset();
+    if (choose() != 2 || choose(3, 2) != 3)
+        return false;
+    std::swap(anchors[0], anchors[1]);
+    return choose() == 3 && choose(0) == 0 && choose(3, 2) == 3;
 }
 bool testLayout() {
     // The seven-row prefix must not turn into a separate split-K projection.
