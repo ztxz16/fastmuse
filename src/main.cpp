@@ -28,7 +28,7 @@ void usage() {
          "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
-         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--gguf-a8]\n"
+         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--host-embedding] [--host-draft] [--gguf-a8]\n"
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] "
 #endif
@@ -118,6 +118,10 @@ int main(int argc, char **argv) try {
             chat = true;
         else if (flag == "--no-eos")
             stop = false;
+        else if (flag == "--host-embedding")
+            c.hostEmbedding = true;
+        else if (flag == "--host-draft")
+            c.hostDraft = true;
         else if (flag == "--gguf-a8")
             c.ggufA8 = true;
         else if (flag == "--no-graph")

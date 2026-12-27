@@ -162,6 +162,7 @@ struct GGPart {
         return FASTMUSE_SM >= 80 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0) && k > 0 &&
                k <= H * DraftLayers && k % 256 == 0;
     }
+    const uint8_t *host = nullptr;
 };
 // Keep the validated readers alive only through weight transfer. The backend
 // chooses the physical layout using these same headers, never by reopening files.
@@ -259,8 +260,12 @@ struct Allocation {
     int device = 0;
     size_t used = 0, hostBytes = 0;
     static constexpr size_t aligned(size_t bytes) { return (bytes + 255) & ~size_t(255); }
+    void *mappedHost = nullptr, *mappedDevice = nullptr;
+    size_t mappedBytes = 0;
     Allocation() = default;
     ~Allocation() {
+        if (mappedHost)
+            cudaFreeHost(mappedHost);
         if (!ptr)
             return;
         if (cpu)
@@ -296,6 +301,11 @@ struct Allocation {
         return ptr ? reinterpret_cast<T *>(static_cast<char *>(ptr) + start) : nullptr;
     }
     void reserve() {
+        if (mappedBytes) {
+            GPU(cudaHostAlloc(&mappedHost, mappedBytes, cudaHostAllocMapped));
+            GPU(cudaHostGetDevicePointer(&mappedDevice, mappedHost, 0));
+            mappedBytes = 0;
+        }
         if (cpu) {
             hostBytes = used;
             ptr = allocateCpu(hostBytes);

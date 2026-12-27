@@ -112,7 +112,7 @@ struct Import {
     std::vector<Job> jobs;
     Allocation &arena;
     Allocation *peer;
-    bool w8a8 = false;
+    bool w8a8 = false, hostDraft = false;
     GGWeights &gg;
     Device &primary;
     Device *other;
@@ -672,6 +672,20 @@ struct Import {
             jobs.push_back({t.fd, t.offset, t.bytes, reinterpret_cast<char *>(v), false, false, 0});
         return v;
     }
+    // Keep an identical, contiguous layout in both passes, including concatenated projections.
+    uint8_t *mapTensor(const gguf::Tensor &t, const uint8_t **host = nullptr) {
+        const size_t pos = arena.mappedBytes;
+        arena.mappedBytes += Allocation::aligned(t.bytes);
+        if (!arena.ptr)
+            return nullptr;
+        auto *data = static_cast<uint8_t *>(arena.mappedHost) + pos;
+        for (size_t i = 0; i < t.bytes; i += WindowBytes)
+            require(readExact(t.fd, data + i, std::min(WindowBytes, t.bytes - i), t.offset + i),
+                    "Cannot read mapped GGUF tensor");
+        if (host)
+            *host = data;
+        return static_cast<uint8_t *>(arena.mappedDevice) + pos;
+    }
     Matrix ggMatrix(const gguf::Reader &reader, int k, std::initializer_list<Part> parts, bool split = true) {
         const bool target = &reader == files.target.get(), vision = &reader == files.projector.get();
         const auto layout = target ? gg.target : vision ? gg.projector : gg.draft;
@@ -684,6 +698,8 @@ struct Import {
         for (auto &part : parts)
             n += part.second;
         const int local = split ? n / 2 : n;
+        // Keep the draft's QKV and GateUp spans contiguous for projection lookup.
+        const bool mapped = hostDraft && &reader == files.assistant.get();
         Matrix m{nullptr, nullptr, n, k};
         for (int rank = 0; rank <= int(split); ++rank) {
             auto &alloc = rank ? *peer : arena;
@@ -713,14 +729,18 @@ struct Import {
                     offset += width;
                     if (rows <= 0)
                         continue;
-                    dst = alloc.take<uint8_t>(rows * stride);
+                    const uint8_t *host = nullptr;
+                    dst = mapped ? mapTensor(t, &host) : alloc.take<uint8_t>(rows * stride);
                     if (!base)
                         base = dst;
-                    if (!vision && !gg.a8 && rows % 16 == 0 && GGPart::canTile(t.type, k))
+                    // A8 and mapped reads both consume the original GGUF blocks.
+                    if (!vision && !mapped && !gg.a8 && rows % 16 == 0 && GGPart::canTile(t.type, k))
                         storage = GGLayout::MmaTiles;
                     if (dst)
                         (rank ? other->gg : gg)
-                            .parts.emplace(dst, GGPart{t.type, rows, k, storage == GGLayout::MmaTiles});
+                            .parts.emplace(dst, GGPart{t.type, rows, k, storage == GGLayout::MmaTiles, host});
+                    if (mapped)
+                        continue;
                 }
                 int rope = 0;
                 if (name.ends_with(".attn_q") || name.ends_with(".attn_k"))
@@ -730,14 +750,18 @@ struct Import {
         }
         return m;
     }
-    void planGG(Model &m, bool hasDraft) {
+    void planGG(Model &m, bool hasDraft, bool hostEmbedding) {
         auto &e = files.target->tensor("token_embd.weight", {Vocab, H});
         // Embeddings always use the original block order, even with tiled projections.
         gg.embedding = e.type;
-        const bool remote = hasDraft && gg.target == GGLayout::Q8Tiles;
-        auto &where = remote ? *peer : arena;
-        m.embed = reinterpret_cast<B *>(where.take<uint8_t>(e.bytes));
-        importRows(e, 0, Vocab, H, m.embed, remote, 0, GGLayout::Native);
+        if (!hostEmbedding) {
+            const bool remote = hasDraft && gg.target == GGLayout::Q8Tiles;
+            auto &where = remote ? *peer : arena;
+            m.embed = reinterpret_cast<B *>(where.take<uint8_t>(e.bytes));
+            importRows(e, 0, Vocab, H, m.embed, remote, 0, GGLayout::Native);
+        } else {
+            m.embed = reinterpret_cast<B *>(mapTensor(e));
+        }
         auto head = ggMatrix(*files.target, H, {{"output", Vocab}}, primary.sent != nullptr);
         m.head = reinterpret_cast<B *>(head.w);
         m.otherHead = reinterpret_cast<B *>(head.other);
@@ -1007,7 +1031,12 @@ GGFiles::GGFiles(const Config &c) {
     }
 }
 void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, Allocation &other) {
+    require(!c.hostEmbedding || (files.target && !c.cpu && c.peer < 0 && d.gg.target == GGLayout::Native),
+            "--host-embedding requires a single GPU with native GGUF weights");
+    require(!c.hostDraft || (files.assistant && !c.cpu && c.peer < 0 && d.gg.draft == GGLayout::Native),
+            "--host-draft requires a single GPU and a native GGUF draft");
     Import loader(arena, other, d, files);
+    loader.hostDraft = c.hostDraft;
 #ifdef FASTMUSE_SM75
     loader.w8a8 = d.w8a8;
 #endif
@@ -1024,7 +1053,7 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
         loader.openModel(c.draft);
     auto plan = [&] {
         if (files.target)
-            loader.planGG(d.model, c.draft != nullptr);
+            loader.planGG(d.model, c.draft != nullptr, c.hostEmbedding);
         else
             loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
         if (files.projector)

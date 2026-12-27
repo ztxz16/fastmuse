@@ -499,7 +499,11 @@ struct Engine::Impl {
         plan();
         size_t free = 0, total = 0;
         GPU(cudaMemGetInfo(&free, &total));
-        require(flrt::memory::DeviceBudget{free, 256u << 20}.available() > space.used, "Insufficient GPU memory. Reduce batch, context or chunk");
+        constexpr size_t reserve = 256u << 20;
+        if (flrt::memory::DeviceBudget{free, reserve}.available() <= space.used)
+            throw std::runtime_error("Insufficient GPU memory. Free " + std::to_string(free >> 20) +
+                                     " MiB, workspace " + std::to_string(space.used >> 20) +
+                                     " MiB plus 256 MiB reserve. Reduce batch, context or chunk");
         space.reserve();
         plan();
 #ifdef FASTMUSE_SM75

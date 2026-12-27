@@ -16,6 +16,8 @@ struct Config {
     const char *mmproj = nullptr;
     bool adaptiveDraft = false; // Treat lookahead as a cap. Requires a draft.
     bool fp8Kv = false; // E4M3 storage for the target's full-attention layers only.
+    bool hostEmbedding = false; // Keep single-GPU GGUF input embeddings in mapped host memory.
+    bool hostDraft = false; // Offload large GGUF draft projections to pinned memory.
     bool ggufA8 = false; // Quantize short native GGUF projection inputs to INT8 on CUDA.
 };
 struct Row {

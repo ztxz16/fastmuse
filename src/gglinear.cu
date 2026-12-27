@@ -496,6 +496,16 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
         Output out{y + offset, opts.bias ? opts.bias + offset : nullptr, opts.stride ? opts.stride : n,
                    opts.gelu, opts.add};
         size_t pitch = gguf::rowBytes(part->second.type, k);
+#ifndef FASTMUSE_SM75
+        // A staged projection reads the host once, even for several verification rows.
+        // Large prefill GEMMs use this workspace themselves. Fall back to direct mapped reads.
+        if (part->second.host && !tiledPrefill &&
+            cols * pitch <= (d.gg.prefill ? PanelBytes : BlasBytes)) {
+            GPU(cudaMemcpyAsync(d.t.blasSpace, part->second.host, cols * pitch, cudaMemcpyHostToDevice, stream));
+            w = static_cast<const uint8_t *>(d.t.blasSpace);
+            prepared = InputLayout::None;
+        }
+#endif
 #if FASTMUSE_SM >= 80
         if (part->second.mma) {
             // Adjacent Q/K/V and Gate/Up slabs share a launch if no padding or
@@ -513,7 +523,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
 #endif
         dispatch(part->second.type, [&](auto tag) {
             constexpr Type t = decltype(tag)::value;
-            const bool shortRows = m <= 8 && d.t.blasSpace && !part->second.mma;
+            const bool shortRows = m <= 8 && d.t.blasSpace && !part->second.host && !part->second.mma;
             if constexpr (a8Supported<t>) {
                 if (shortRows && d.gg.a8 && k % format(t).block == 0 &&
                     size_t(m) * (k / 32) * sizeof(A8Block) <= BlasBytes) {

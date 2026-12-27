@@ -34,7 +34,7 @@ cmake --install build --prefix "$PWD/dist"
 cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=120a -DCMAKE_PREFIX_PATH=C:/deps
 cmake --build build-win --parallel 4
 ctest --test-dir build-win --output-on-failure
-.\build-win\fastmuse.exe MODEL.gguf --draft DRAFT.gguf --lookahead auto:7 --gguf-a8 --context 4096 --chunk 256 --threads 4 --serve 8091
+.\build-win\fastmuse.exe MODEL.gguf --draft DRAFT.gguf --lookahead auto:7 --host-embedding --gguf-a8 --context 4096 --chunk 256 --threads 4 --serve 8091
 ```
 
 Windows 支持文本 CLI 和本地 HTTP 服务。MSVC 构建默认关闭 FlashInfer，SM120a 使用通用 cuBLASLt 路径。图像与视频输入、glibc 分配拦截和独立驱动审计仅在 Linux 上提供。Windows 的 `seal()` 只标记推理阶段。
@@ -156,7 +156,8 @@ R="$G/dflash-Muse-Glimmer-30B-Q4_0.gguf"
 
 - `--draft` 可传入 GGUF DFlash 文件，或仅含一套以 `dflash` 开头的草稿的目录。示例中的 Q4_0 草稿没有动态卷积和候选选择器。`--draft "$D"` 则加载原版 BF16 DFlash2。两者共用目标模型的词表和验证逻辑。草稿加速效果取决于并发量和接受率。
 - [1.5 GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF) 的 DFlash2 草稿含动态卷积和候选选择器。Q4_0 和 Q8_0 候选表均保留原始压缩格式，选词时只解包需要的行。请使用同一版本的主模型和草稿。
-- 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。合并了时间维度的 patch 权重只支持静态图片。纯文本不加载视觉权重。
+- 单卡显存有限时，`--host-embedding` 将主模型的 GGUF 输入嵌入放到映射的锁页内存，`--host-draft` 将 GGUF 草稿的大矩阵放到锁页内存。两项默认关闭，要求对应权重采用原生 GGUF 布局。启用后会占用主存，并可能增加 PCIe 传输耗时。
+- Linux 使用 `--image` 或为服务设置 `--media N` 时，自动查找同目录下以 `mmproj` 开头的投影文件，也可指定 `--mmproj FILE`。合并了时间维度的 patch 权重只支持静态图片。纯文本不加载视觉权重。
 - 矩阵和词嵌入按每个张量的实际类型读取。支持下表 22 种类型，包括由这些类型组成的 Q4_K_M、Q5_K_M 等混合量化。归一化向量仍要求 F32。遇到未支持的类型、块长不匹配或分片不完整时会拒绝加载。
 
 使用 1.5 的 Q4_K_M 主模型和 Q4_0 草稿时，可以这样运行单路对话和多路服务。
