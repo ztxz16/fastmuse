@@ -442,6 +442,7 @@ void planTuring(Device &d, Allocation &arena, int m, bool peer, bool direct, boo
     auto &p = *d.plans;
     p.maxRows = m;
     bool four = voltaFour();
+    require(!four || !d.fqTarget, "Muse INT4 supports TP2 only, disable FASTMUSE_VOLTA_TP4");
     if (four || direct)
         p.exchange = arena.take<uint64_t>(TotalExchangeWords);
     // Keep the engine's cache stride. An incomplete 16-row tile needs
@@ -664,7 +665,7 @@ __global__ void saveStripe(const __half *__restrict__ input, B *y, B *mirror, in
 }
 template <bool FP8, bool Product>
 void prefill(Device &d, const B *x, const void *w, const float *s, B *y, int m, int n, int k, int stride,
-             B *mirror, bool halfIn, bool halfOut) {
+             B *mirror, bool halfIn, bool halfOut, int minRows = 0) {
     auto &p = *d.plans;
     if (!halfIn)
         convertInput<<<(m * k + 2047) / 2048, 256, 0, d.stream>>>(x, p.operand(k, FP8), m * k);
@@ -743,7 +744,7 @@ void prefill(Device &d, const B *x, const void *w, const float *s, B *y, int m, 
         auto *src = static_cast<const char *>(w) + size_t(offset) * k * (FP8 ? 1 : 2);
         expandStripe<FP8>
             <<<dim3((k + 1023) / 1024, cols), 128, 0, d.stream>>>(src, s, p.weight, cols, k, gap, offset);
-        p.launch(d, m, cols, k, p.operand(k, FP8));
+        p.launch(d, std::max(m, minRows), cols, k, p.operand(k, FP8));
         int width = Product ? cols / 2 : cols;
         int thr = width <= 512 ? 64 : (width <= 1024 ? 128 : 256);
         dim3 sGrid((width + thr * 8 - 1) / (thr * 8), m);
@@ -1891,6 +1892,18 @@ template <bool FP8, bool Product = false, bool Push = false>
 void localLinear(Device &d, const B *x, const void *w, const float *s, B *y, int m, int n, int k, int stride,
                  B *mirror = nullptr, bool halfIn = false, bool halfOut = false, Fanout fanOverride = {},
                  bool useFanOverride = false) {
+    if constexpr (!FP8 && !Product) {
+        // Keep the same cuBLAS reduction when draftSpans drops old rows.
+        // Pad only the internal GEMM. Conversion and stores use the real count.
+        if (d.fqDraft && d.plans->maxRows > Window && m >= DraftPanelMin &&
+            ((k == H * DraftLayers && n == H / 2) || (k == H && n == DraftKV))) {
+            constexpr int tile = 1024;
+            for (int i = 0; i < m; i += tile)
+                prefill<false, false>(d, x + i * k, w, s, y + i * stride, std::min(tile, m - i), n, k, stride,
+                                      mirror ? mirror + i * stride : nullptr, halfIn, halfOut, tile);
+            return;
+        }
+    }
     if (m > TuringSmallRows)
         return prefill<FP8, Product>(d, x, w, s, y, m, n, k, stride, mirror, halfIn, halfOut);
     if constexpr (FP8) {
@@ -2843,22 +2856,24 @@ void copyRowsToPeer(Device &d, int m) {
                                                     reinterpret_cast<B *>(d.peer->t.row), m);
 }
 
-void runDraftFcPrefill(Device &d, int m) {
+void runDraftFcPrefill(Device &d, int m, int first) {
+    const size_t offset = size_t(first) * DraftLayers * H;
     auto &peer = *d.peer;
     auto &w = d.draft;
     forkPeer(d);
     if (d.nvDraft)
-        linearNVFP4<false>(peer, peer.draft.features, w.fc4.other, w.fc4.otherS, w.fc4.scale2,
+        linearNVFP4<false>(peer, peer.draft.features + offset, w.fc4.other, w.fc4.otherS, w.fc4.scale2,
                            peer.t.proj + H / 2, m, H / 2, H * DraftLayers, H, d.t.proj + H / 2);
     else
-        linear<false>(peer, peer.draft.features, w.otherFc, nullptr, peer.t.proj + H / 2, m, H / 2,
+        linear<false>(peer, peer.draft.features + offset, w.otherFc, nullptr, peer.t.proj + H / 2, m, H / 2,
                       H * DraftLayers, H, d.t.proj + H / 2);
     GPU(cudaSetDevice(d.device));
     if (d.nvDraft)
-        linearNVFP4<false>(d, w.features, w.fc4.w, w.fc4.s, w.fc4.scale2, d.t.proj, m, H / 2, H * DraftLayers,
-                           H, peer.t.proj);
+        linearNVFP4<false>(d, w.features + offset, w.fc4.w, w.fc4.s, w.fc4.scale2, d.t.proj, m, H / 2,
+                           H * DraftLayers, H, peer.t.proj);
     else
-        linear<false>(d, w.features, w.fc, nullptr, d.t.proj, m, H / 2, H * DraftLayers, H, peer.t.proj);
+        linear<false>(d, w.features + offset, w.fc, nullptr, d.t.proj, m, H / 2, H * DraftLayers, H,
+                      peer.t.proj);
     exchangeBarrier(d);
 }
 void runDraftKvPrefill(Device &d, B *x, B *w, B *y, int m) {
@@ -3656,7 +3671,9 @@ void draftGateUp(Device &d, B *x, B *w, B *y, B *mirror, int m) {
     linear<false, true>(d, x, w, nullptr, y, m, mirror ? F : 2 * F, H, F, mirror);
 }
 void draftGateUpHalf(Device &d, B *x, B *w, B *y, B *mirror, int m, bool halfIn) {
-    linear<false, true>(d, x, w, nullptr, y, m, mirror ? F : 2 * F, H, F, mirror, halfIn);
+    // Down consumes FP16 for every multi-row batch. The small dot kernel
+    // already writes FP16. Request the same format from the cuBLAS epilogue.
+    linear<false, true>(d, x, w, nullptr, y, m, mirror ? F : 2 * F, H, F, mirror, halfIn, m > 1);
 }
 void denseHalf(Device &d, B *x, B *w, B *y, int m, int n, int k, bool halfIn) {
     linear<false>(d, x, w, nullptr, y, m, n, k, n, nullptr, halfIn);

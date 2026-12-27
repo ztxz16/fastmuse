@@ -181,9 +181,7 @@ static void launchProjection(Device &rank, Matrix matrix, B *input, B *dst, int 
         localProject(rank, matrix, input, dst, m, verify);
     }
 }
-#if FASTMUSE_SM >= 80
 #include "paired.cuh"
-#endif
 
 void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
     auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {

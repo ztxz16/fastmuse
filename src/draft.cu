@@ -1156,7 +1156,7 @@ void appendDraft(Device &d, int m, int first) {
     if (d.sent) {
         auto &peer = *d.peer;
         bool smallRows = m <= TuringSmallRows;
-        if (smallRows) {
+        if (smallRows && !first) {
             B *leftX = nullptr, *rightX = nullptr;
             voltaPartnerBuffers(d, leftX, rightX);
             if (leftX) {
@@ -1224,7 +1224,7 @@ void appendDraft(Device &d, int m, int first) {
             joinPeer(d);
             return;
         }
-        runDraftFcPrefill(d, m);
+        runDraftFcPrefill(d, m, first);
         GPU(cudaSetDevice(peer.device));
         B *normLocal = peer.t.x + size_t(m) * H;
         copyPeerBytes(peer, w.hiddenNorm, normLocal, H / 8);
@@ -1236,7 +1236,7 @@ void appendDraft(Device &d, int m, int first) {
             else
                 draftKvVolta(peer, peer.t.x, l.otherKv(), peer.t.packed, m, false, i == 0);
             positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
-                peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
+                peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row + first, w.capacity, 1);
         }
         GPU(cudaSetDevice(d.device));
         normalize832<false, false><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
@@ -1246,8 +1246,8 @@ void appendDraft(Device &d, int m, int first) {
                 draftKvVoltaNVFP4(d, l.qkv4, false, a.x, a.packed, m, false, i == 0);
             else
                 draftKvVolta(d, a.x, l.kv(), a.packed, m, false, i == 0);
-            positions<true, true>
-                <<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
+            positions<true, true><<<dim3(m, 2), 128, 0, d.stream>>>(
+                a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
         }
         joinPeer(d);
         return;
@@ -1480,7 +1480,7 @@ void appendDraft(Device &d, int m, int first) {
     if (d.sent) {
         auto &peer = *d.peer;
         bool smallRows = m <= turingRowLimit(d);
-        if (smallRows) {
+        if (smallRows && !first) {
             forkPeer(d);
             draftLinear(peer, peer.draft.features, w.otherFc, a.proj + H / 2, m, H / 2, H * DraftLayers, H);
             GPU(cudaSetDevice(d.device));
@@ -1504,7 +1504,7 @@ void appendDraft(Device &d, int m, int first) {
             joinPeer(d);
             return;
         }
-        runDraftFcPrefill(d, m);
+        runDraftFcPrefill(d, m, first);
         GPU(cudaSetDevice(peer.device));
         B *normLocal = peer.t.x + size_t(m) * H;
         copyPeerBytes(peer, w.hiddenNorm, normLocal, H / 8);
@@ -1513,15 +1513,15 @@ void appendDraft(Device &d, int m, int first) {
             auto &l = w.layers[i];
             runDraftKvPrefill(peer, peer.t.x, l.otherKv(), peer.t.packed, m, i == 0);
             positions<true, true><<<dim3(m, 2), 128, 0, peer.stream>>>(
-                peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row, w.capacity, 1);
+                peer.t.packed, nullptr, l.knorm, peer.draft.layers[i].cache, peer.t.row + first, w.capacity, 1);
         }
         GPU(cudaSetDevice(d.device));
         normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
         for (int i = 0; i < DraftLayers; ++i) {
             auto &l = w.layers[i];
             runDraftKvPrefill(d, a.x, l.kv(), a.packed, m, i == 0);
-            positions<true, true>
-                <<<dim3(m, 2), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
+            positions<true, true><<<dim3(m, 2), 128, 0, d.stream>>>(
+                a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
         }
         joinPeer(d);
         return;
@@ -1692,7 +1692,7 @@ void propose(Device &d, int batch, int width) {
 #endif
     int n = m - batch;
 #ifdef FASTMUSE_SM75
-    if (d.sent) {
+    if (d.sent && !d.fqTarget) {
         auto &peer = *d.peer;
 #if FASTMUSE_SM == 70
         const bool halfOut = n > 1 && d.gg.draft == GGLayout::None;
@@ -1740,25 +1740,17 @@ void propose(Device &d, int batch, int width) {
         normalize832<true, true><<<n, 832, 0, stream>>>(a.hidden, w.norm, a.selected, width);
         if (w.selector)
             denseHalf(d, a.selected, w.selector, w.projection, n, Rank, H, true);
-        if (d.nvTarget)
-            vocabNVFP4Single(d, a.selected, a.scores, n, true);
-        else
-            denseHalf(d, a.selected, d.model.head, a.scores, n, Vocab, H, true);
     } else {
         normalize832<true, false><<<n, 832, 0, stream>>>(a.hidden, w.norm, a.selected, width);
         if (w.selector)
             dense(d, a.selected, w.selector, w.projection, n, Rank, H);
-        if (d.nvTarget)
-            vocabNVFP4Single(d, a.selected, a.scores, n, false);
-        else
-            dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
     }
 #else
     normalize<true><<<n, 512, 0, stream>>>(a.hidden, w.norm, a.selected, width);
     if (w.selector)
         dense(d, a.selected, w.selector, w.projection, n, Rank, H);
-#if FASTMUSE_SM >= 80
-    if (d.sent) {
+#endif
+    if (pairedTarget(d)) {
         auto &peer = *d.peer;
         pairedVocab(d, n, true);
         forkPeer(d);
@@ -1767,14 +1759,18 @@ void propose(Device &d, int batch, int width) {
                                                           Vocab / 2, Vocab / 2, HalfTiles, 2 * HalfTiles);
         GPU(cudaSetDevice(d.device));
         rankTile<Top, Tile, false><<<dim3(HalfTiles, n), 256, 0, d.stream>>>(
-            a.scores, nullptr, nullptr, w.tiles, Vocab / 2, Vocab / 2, 0, 0, 2 * HalfTiles);
+            a.scores, nullptr, nullptr, w.tiles, Vocab / 2, ShardStride, 0, 0, 2 * HalfTiles);
         joinPeer(d);
         mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
-    } else
+    } else {
+#if FASTMUSE_SM == 70
+        if (d.nvTarget)
+            vocabNVFP4Single(d, a.selected, a.scores, n, halfOut1);
+        else if (halfOut1)
+            denseHalf(d, a.selected, d.model.head, a.scores, n, Vocab, H, true);
+        else
 #endif
-        dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
-#endif
-    if (!d.sent) {
+            dense(d, a.selected, d.model.head, a.scores, n, Vocab, H);
 #ifdef FASTMUSE_SM75
         rankTile<Top, Tile, false><<<dim3(Tiles, n), 256, 0, stream>>>(a.scores, nullptr, nullptr, w.tiles);
 #else
@@ -1923,17 +1919,15 @@ void warmDense(Device &d, int m, int outputs) {
 #endif
     for (int n = 1; n <= m; n = n < 4 ? n + 1 : 2 * n) {
         if (n <= outputs) {
+            if (pairedTarget(d))
+                pairedVocab(d, n, true);
 #if FASTMUSE_SM == 70
-            if (d.nvTarget && !d.sent)
+            else if (d.nvTarget && !d.sent)
                 vocabNVFP4Single(d, t.selected, t.scores, n, n > 1);
             else if (d.nvTarget)
                 vocabForkVolta(d, t.selected, peerNormBuffer(d), t.scores, d.peer->t.scores, n, Vocab, n > 1);
-            else
-#elif FASTMUSE_SM >= 80
-            if (d.sent)
-                pairedVocab(d, n, true);
-            else
 #endif
+            else
                 dense(d, t.selected, d.model.head, t.scores, n, Vocab, H);
         }
         if (!w.fc)

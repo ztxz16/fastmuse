@@ -212,6 +212,10 @@ struct Device {
     cudaEvent_t sent = nullptr, received = nullptr;
     cudaEvent_t splitStart = nullptr, splitDone = nullptr;
 };
+// Legacy FP8 and NVFP4 use architecture-specific exchange buffers.
+inline bool pairedTarget(const Device &d) {
+    return d.sent && (FASTMUSE_SM >= 80 || d.fqTarget);
+}
 inline bool blockFp8(const Device &d) {
 #ifdef FASTMUSE_SM75
     if (d.w8a8)
@@ -409,7 +413,7 @@ void initAttentionTuring();
 float *stagePeerFloats(Device &, int m, const float *src, int count);
 void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
 void copyRowsToPeer(Device &, int m);
-void runDraftFcPrefill(Device &, int m);
+void runDraftFcPrefill(Device &, int m, int first = 0);
 void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
 void projectTuring(Device &, Matrix, B *, B *, int);
 B *peerNormBuffer(Device &);
@@ -532,13 +536,13 @@ inline void exchangeBarrier(Device &d) {
 #if FASTMUSE_SM >= 80
 void draftAttention(Device &, const B *qkv, const B *cache, const Row *, int cap, int width, int m, B *out,
                     B *mirror = nullptr);
-void pairedVocab(Device &, int, bool);
 void attendShard(Device &, Layer &, int, bool, B *, B *, AttentionBatch);
+void warmPair(Device &, int, bool);
+#endif
+void pairedVocab(Device &, int, bool);
 void shareGate(Device &, Device &, int, bool);
 void beginPair(Device &, int);
 void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const float *);
-void warmPair(Device &, int, bool);
-#endif
 void encodeFrame(Device &, int, int, int, int);
 void appendDraft(Device &, int, int);
 void propose(Device &, int, int);

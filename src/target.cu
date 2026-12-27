@@ -285,7 +285,6 @@ __global__ void greedyMerge(Result *dst, const Result *other, const float *table
     auto v = (b.score > a.score || (b.score == a.score && b.token < a.token)) ? b : a;
     dst[r] = {v.token, table ? table[__bfloat16_as_ushort(B(v.score))] : softcap(v.score)};
 }
-#if FASTMUSE_SM >= 80
 __global__ void copySelected(const uint4 *x, uint4 *dst, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count)
@@ -302,18 +301,24 @@ void pairedVocab(Device &d, int rows, bool draft) {
     int count = rows * (H / 8);
     copySelected<<<(count + 255) / 256, 256, 0, peer.stream>>>(
         reinterpret_cast<uint4 *>(d.t.selected), reinterpret_cast<uint4 *>(peer.t.selected), count);
-    dense(peer, peer.t.selected, d.model.otherHead, peer.t.scores, rows, cols, H);
+    auto projectHead = [&](Device &r, B *weight, int stride) {
+        if (r.fqTarget)
+            fqLinear(r, r.t.selected, weight, r.t.scores, rows, cols, H, stride);
+        else
+            dense(r, r.t.selected, weight, r.t.scores, rows, cols, H);
+    };
+    projectHead(peer, d.model.otherHead, cols);
     if (!draft)
         greedyHalf<<<rows, 256, 0, peer.stream>>>(peer.t.scores, other, cols, cols, cols);
     GPU(cudaSetDevice(d.device));
-    dense(d, d.t.selected, d.model.head, d.t.scores, rows, cols, H);
+    projectHead(d, d.model.head, ShardStride);
     if (!draft)
-        greedyHalf<<<rows, 256, 0, d.stream>>>(d.t.scores, d.t.results, cols, cols, 0);
+        greedyHalf<<<rows, 256, 0, d.stream>>>(d.t.scores, d.t.results, cols, ShardStride, 0);
     joinPeer(d);
     if (!draft)
-        greedyMerge<<<rows, 1, 0, d.stream>>>(d.t.results, other, nullptr);
+        greedyMerge<<<rows, 1, 0, d.stream>>>(
+            d.t.results, other, FASTMUSE_SM >= 80 ? nullptr : d.t.softcapTable);
 }
-#endif
 void target(Device &d, int m, int outputs, AttentionBatch batch) {
     auto &t = d.t;
     auto &model = d.model;
@@ -345,7 +350,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
                                                 d.vision.features, d.vision.limit);
     };
     bool localHalf = !d.peer && !d.fqTarget && d.gg.target == GGLayout::None && m > 1;
-    if (d.sent && m > TuringSmallRows) {
+    if (d.sent && !d.fqTarget && m > TuringSmallRows) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
         forkPeer(d);
@@ -403,7 +408,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
         forkPeer(d);
         GPU(cudaSetDevice(d.device));
-    } else if (d.sent && m > turingRowLimit(d)) {
+    } else if (d.sent && !d.fqTarget && m > turingRowLimit(d)) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
         forkPeer(d);
@@ -440,13 +445,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
             rms<false><<<m, 1024, 0, stream>>>(t.hidden, t.x, model.layer[0].pre, nullptr, nullptr);
     }
 #endif
-#if FASTMUSE_SM >= 80
-    if (d.sent)
+    if (pairedTarget(d))
         beginPair(d, m);
-#endif
     auto finish = [&](float *post, float *next, B *capture = nullptr, B *peerCapture = nullptr) {
-#if FASTMUSE_SM >= 80
-        if (d.sent && next) {
+        if (pairedTarget(d) && next) {
             auto &r = *d.peer;
             auto &a = r.t;
             GPU(cudaSetDevice(r.device));
@@ -460,12 +462,11 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
                                                (float2 *)(a.partial + H), (MusePair *)a.x, 1.e-8f, 1.e-5f);
             GPU(cudaSetDevice(d.device));
         }
-#endif
 #if FASTMUSE_SM == 70
-        if ((d.sent || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None)) && next)
+        if (!d.fqTarget && (d.sent || (!d.peer && d.gg.target == GGLayout::None)) && next)
             return parallelNorm(d, m, post, next, capture, peerCapture);
 #elif defined(FASTMUSE_SM75)
-        if (d.sent && next) {
+        if (d.sent && !d.fqTarget && next) {
             if (m > turingRowLimit(d) || d.nvTarget || blockFp8(d))
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
             else if (packSmallQ8(d.gg.target, m)) {
@@ -525,42 +526,36 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #else
         bool packed = packActivation(d, m, batch.decode);
 #endif
+        if (pairedTarget(d))
+            pairedBlock(d, i, m, false, batch, l.post, l.ff);
 #ifdef FASTMUSE_SM75
-        if (d.sent)
+        else if (d.sent)
 #if FASTMUSE_SM == 70
             parallelAttention(d, i, m, prefill);
 #else
             parallelAttention(d, i, m, prefill, batch);
 #endif
-        else
-#else
-        if (d.sent)
-            pairedBlock(d, i, m, false, batch, l.post, l.ff);
-        else
 #endif
-        {
+        else {
             project(d, l.qkv, t.x, t.packed, m, prefill);
             attend(d, l, m, localLayer(i), batch);
             project(d, l.o, packed ? nullptr : t.attention, t.proj, m, prefill);
         }
         finish(l.post, l.ff);
+        if (pairedTarget(d))
+            pairedBlock(d, i, m, true, batch, l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr);
 #if FASTMUSE_SM == 70
-        if (d.sent || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None))
+        else if (d.sent || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None))
             parallelFfn(d, l, m, prefill);
-        else
 #elif defined(FASTMUSE_SM75)
-        if (d.sent)
+        else if (d.sent)
             parallelFfn(d, l, m, prefill, nextNorm);
         else if (d.nvTarget) {
             nvProject(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F, nullptr, true, true);
             project(d, l.down, t.mid, t.proj, m, prefill);
-        } else
-#else
-        if (d.sent)
-            pairedBlock(d, i, m, true, batch, l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr);
-        else
+        }
 #endif
-        if (FASTMUSE_SM >= 75 && d.fqTarget && m > 64) {
+        else if (FASTMUSE_SM >= 75 && d.fqTarget && m > 64) {
             fqLinear(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F);
             project(d, l.down, t.mid, t.proj, m, prefill);
         } else {
@@ -578,7 +573,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         finish(l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr, capture, peerCapture);
 #endif
     }
-    if (outputs) {
+    if (outputs && pairedTarget(d)) {
+        rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
+        pairedVocab(d, outputs, false);
+    } else if (outputs) {
 #if FASTMUSE_SM == 70
         if (d.sent) {
             auto &peer = *d.peer;
@@ -653,12 +651,8 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
 #else
         rms<false><<<outputs, 1024, 0, stream>>>(t.hidden, t.selected, model.norm, t.indices, nullptr);
-        if (d.sent)
-            pairedVocab(d, outputs, false);
-        else {
-            dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
-            greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, nullptr);
-        }
+        dense(d, t.selected, model.head, t.scores, outputs, Vocab, H);
+        greedy<<<outputs, 256, 0, stream>>>(t.scores, t.results, nullptr);
 #endif
     }
     if (d.draft.loaded())

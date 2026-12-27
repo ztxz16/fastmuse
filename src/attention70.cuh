@@ -7,14 +7,15 @@ __device__ __forceinline__ int voltaActiveSplits(int tiles, int splits, int per)
 
 // The INT4 path keeps FP32 partials in row order. WMMA fragments are
 // opaque, so exchange scores and probabilities through shared memory.
+template <int Heads>
 __global__ void fractionalGroup(const B *packed, const B *keys, const B *values, const B *tail,
                                 const Row *rows, int cap, bool local, int splits, float *out, float2 *stats) {
     using namespace nvcuda::wmma;
     using Left = fragment<matrix_a, 16, 16, 16, __half, row_major>;
     using Right = fragment<matrix_b, 16, 16, 16, __half, col_major>;
     using Acc = fragment<accumulator, 16, 16, 16, float>;
-    int g = blockIdx.x, kv = g % 2, l = threadIdx.x, h = l / 2, col = (l % 2) * 8;
-    Row row = rows[g / 2];
+    int g = blockIdx.x, kv = g % Heads, l = threadIdx.x, h = l / 2, col = (l % 2) * 8;
+    Row row = rows[g / Heads];
     int len = row.pos + 1, start = local ? max(0, len - Window) : 0;
     int count = (len + 15) / 16 - start / 16;
     int active = voltaActiveSplits(count, splits, 2);
@@ -26,17 +27,18 @@ __global__ void fractionalGroup(const B *packed, const B *keys, const B *values,
     __shared__ __align__(32) __half probs[256];
     float mx = -INFINITY, sum = 0, v[8][8]{};
     Left q[8];
+    const B *query = packed + g / Heads * (Heads * Packed / 2) + kv * 16 * D;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-        load_matrix_sync(q[j], reinterpret_cast<const __half *>(packed + g / 2 * Packed + kv * 16 * D) + j * 16, D);
+        load_matrix_sync(q[j], reinterpret_cast<const __half *>(query) + j * 16, D);
     for (int i = lo; i < hi; ++i) {
         int t = (i * 16) % ((cap + 15) & ~15);
-        size_t offset = (size_t(row.slot) * cap + t) * KV + kv * 16 * D;
+        size_t offset = (size_t(row.slot) * cap + t) * (Heads * D) + kv * 16 * D;
         auto *kp = reinterpret_cast<const __half *>(keys) + offset;
         auto *vp = reinterpret_cast<const __half *>(values) + offset;
         if (t == (cap & ~15)) {
-            kp = reinterpret_cast<const __half *>(tail) + (row.slot * 4 + kv) * 16 * D;
-            vp = kp + 2 * 16 * D;
+            kp = reinterpret_cast<const __half *>(tail) + (row.slot * (2 * Heads) + kv) * 16 * D;
+            vp = kp + Heads * 16 * D;
         }
         Acc score;
         fill_fragment(score, 0.f);
@@ -1484,25 +1486,23 @@ void runVoltaGroup(Device &d, Layer &layer, B *tail, int m, bool local, B *out, 
     auto &a = d.t;
     int capacity = layer.cap;
     B *keys = layer.cache, *values = keys + size_t(d.batch) * capacity * Heads * D;
+    if (d.fqTarget) {
+        // Partition KV identically for one token and a full 16-row draft.
+        static_assert(size_t(1024) * 32 * (D + 2) * sizeof(float) <= BlasBytes);
+        int splits = std::max(1, std::min(64, 1024 / m));
+        float *partial = m * splits > 64 && splits > 1 ? static_cast<float *>(a.blasSpace) : a.partial;
+        auto *stats = reinterpret_cast<float2 *>(partial + size_t(m) * Heads * (Q / 2) * splits);
+        fractionalGroup<Heads><<<dim3(m * Heads, splits), 32, 0, d.stream>>>(
+            a.packed, keys, values, tail, a.row, capacity, local, splits, partial, stats);
+        voltaMerge<Heads, 4><<<m * Heads * 16, 128, 0, d.stream>>>(
+            a.packed, out, mirror, partial, stats, a.row, m, local, splits, 2, nullptr, nullptr, false);
+        return;
+    }
     B *replica = nullptr;
     if constexpr (Heads == 1) {
         replica = voltaReplica(d, layer);
         if (replica)
             copyCacheTiles<<<dim3((m + 30) / 16, 2), 256, 0, d.stream>>>(keys, replica, a.row, m, capacity);
-    }
-    if constexpr (Heads == 2) {
-        if (d.fqTarget) {
-            // Partition KV identically for one token and a full 16-row draft.
-            static_assert(size_t(1024) * 32 * (D + 2) * sizeof(float) <= BlasBytes);
-            int splits = std::max(1, std::min(64, 1024 / m));
-            float *partial = m * splits > 64 && splits > 1 ? static_cast<float *>(a.blasSpace) : a.partial;
-            auto *stats = reinterpret_cast<float2 *>(partial + size_t(m) * Q * splits);
-            fractionalGroup<<<dim3(m * 2, splits), 32, 0, d.stream>>>(
-                a.packed, keys, values, tail, a.row, capacity, local, splits, partial, stats);
-            voltaMerge<2, 4><<<m * 32, 128, 0, d.stream>>>(
-                a.packed, out, nullptr, partial, stats, a.row, m, local, splits, 2, nullptr, nullptr, false);
-            return;
-        }
     }
     int groups = Heads * m;
     bool halfOut = m > 1 && (mirror || (!d.peer && !d.fqTarget && d.gg.target == GGLayout::None));

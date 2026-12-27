@@ -218,13 +218,14 @@ struct Engine::Impl {
             a.q = space.take<B>(m * F);
         a.hidden = space.take<B>(m * H);
         a.x = space.take<B>(m * H);
-        const bool paired = FASTMUSE_SM >= 80 && d.sent;
+        const bool paired = pairedTarget(d);
         int packed = paired ? Packed / 2 : Packed, temporaryRows = m;
 #ifdef FASTMUSE_SM75
         if (d.sent) {
-            // Direct prefill writes the shared products directly into mid.
-            // Only the small target rows and draft batches use these buffers.
-            temporaryRows = std::min(m, std::max(turingRowLimit(d), int(outputs)));
+            // Legacy fused prefill writes directly into mid. The paired INT4
+            // path keeps full rows. Draft warmup still joins both QKV shards.
+            if (!paired)
+                temporaryRows = std::min(m, std::max(turingRowLimit(d), int(outputs)));
             packed = c.draft ? std::max(Packed / 2, DraftQKV) : Packed / 2;
         }
 #endif
@@ -233,12 +234,12 @@ struct Engine::Impl {
         a.attention = space.take<B>(temporaryRows * Q);
 #if FASTMUSE_SM == 75
         // Direct TP fuses both feed-forward products into GateUp.
-        if (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft)))
+        if (paired || (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft))))
 #endif
             a.gateup = space.take<B>(temporaryRows * (paired ? F : 2 * F));
         a.mid = space.take<B>(m * F);
         a.selected = space.take<B>(outputs * H);
-        a.scores = space.take<B>(outputs * (paired ? Vocab / 2 : Vocab));
+        a.scores = space.take<B>(outputs * (paired ? ShardStride : Vocab));
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
         if (blockFp8(d)) {
@@ -300,8 +301,8 @@ struct Engine::Impl {
         require(!d.w8a8 || direct, "W8A8 requires compatible projections and bidirectional TP2 peer access");
 #else
         const bool direct = canRead && canWrite;
-        require(!d.fqTarget || direct, "INT4 TP requires bidirectional GPU peer access");
 #endif
+        require(!d.fqTarget || direct, "INT4 TP requires bidirectional GPU peer access");
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
 #ifdef FASTMUSE_SM75
@@ -333,28 +334,29 @@ struct Engine::Impl {
 #endif
             auto &a = peer.t;
             a.proj = projected ? peerSpace.take<B>(projected) : nullptr;
-#ifdef FASTMUSE_SM75
             if (direct) {
-                a.mid = a.x;
+                a.mid = (FASTMUSE_SM >= 80 || d.fqTarget) ? peerSpace.take<B>(m * F) : a.x;
                 peer.draft.capacity = layout.draftKv;
             }
+#ifdef FASTMUSE_SM75
             if (d.gg.target != GGLayout::Native)
                 planTuring(peer, peerSpace, layout, true, direct, true);
 #endif
             if (direct) {
                 const size_t outputs = bucket(layout.outputs);
 #ifdef FASTMUSE_SM75
-                a.packed = a.proj;
-                a.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
-#else
-                a.hidden = peerSpace.take<B>(m * H);
-                a.selected = peerSpace.take<B>(outputs * H);
-                a.packed = peerSpace.take<B>(m * (Packed / 2));
-                a.gateup = peerSpace.take<B>(m * F);
-                a.mid = peerSpace.take<B>(m * F);
-                a.attention = peerSpace.take<B>(m * Q);
-                peer.draft.capacity = layout.draftKv;
+                if (!d.fqTarget) {
+                    a.packed = a.proj;
+                    a.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
+                } else
 #endif
+                {
+                    a.hidden = peerSpace.take<B>(m * H);
+                    a.selected = peerSpace.take<B>(outputs * H);
+                    a.packed = peerSpace.take<B>(m * (Packed / 2));
+                    a.gateup = peerSpace.take<B>(m * F);
+                    a.attention = peerSpace.take<B>(m * Q);
+                }
                 a.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
                 a.row = peerSpace.take<Row>(m);
                 a.scores = peerSpace.take<B>(outputs * (Vocab / 2));
@@ -452,7 +454,6 @@ struct Engine::Impl {
                 "Muse INT4 requires CUDA text inference with the trained global KV quantization");
         require(!d.fqDraft || d.fqTarget, "Muse INT4 assistant requires the INT4 target");
         require(!d.fqTarget || !c.draft || d.fqDraft, "Use the matching INT4 assistant with Muse INT4");
-        require(!d.fqTarget || c.peer < 0 || FASTMUSE_SM >= 80, "INT4 TP requires SM80 or newer");
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
         require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");

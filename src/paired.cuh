@@ -89,8 +89,12 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
     auto &peer = *d.peer;
     auto &l = d.model.layer[layer];
     static_assert(Packed / 2 >= H / 2 && Packed >= DraftQKV);
+#ifdef FASTMUSE_SM75
+    constexpr bool verify = false, packed = false;
+#else
     const bool verify = shortVerification(d, m, batch);
     const bool packed = !verify && packActivation(d, m, batch.decode);
+#endif
     auto first = [&](Device &r, Device &other, bool right) {
         auto &a = r.t;
         // Keep the input separate from the peer's outgoing attention/FFN
@@ -115,8 +119,13 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
             else
                 shareGate(r, other, m, right);
         } else {
+#if FASTMUSE_SM == 70
+            attendShard(r, r.model.layer[layer], m, localLayer(layer), a.attention + offset,
+                        other.t.attention + offset, nullptr);
+#else
             attendShard(r, r.model.layer[layer], m, localLayer(layer), a.attention + offset,
                         other.t.attention + offset, batch);
+#endif
         }
         if (packed) {
             a.quant = quant;
@@ -151,6 +160,7 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
     exchangeBarrier(d);
 }
 
+#if FASTMUSE_SM >= 80
 // Pre-record exactly the pointer bindings used in the paired panel path.
 void warmPair(Device &d, int m, bool prefill) {
     auto &l = d.model.layer[0];
@@ -167,3 +177,4 @@ void warmPair(Device &d, int m, bool prefill) {
     warm(d, false);
     joinPeer(d);
 }
+#endif

@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
     Config c;
     c.model = argv[1];
     auto format = meta::Format::FP8;
-    if (!tp && !gguf::modelFile(c.model))
+    if (!gguf::modelFile(c.model))
         meta::validateConfig(c.model, false, &format);
     if (tp || format == meta::Format::W8A8)
         c.peer = 1;
@@ -155,8 +155,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-#if FASTMUSE_SM >= 80
-    if (tp) {
+    if (tp && (FASTMUSE_SM >= 80 || format == meta::Format::FractionalQ4)) {
         // Keep the window and prompts fixed. Compare the uncaptured peer
         // stream path, including mixed sampling and draft verification.
         c.window = true;
@@ -171,6 +170,5 @@ int main(int argc, char **argv) {
                 return 1;
             }
     }
-#endif
     std::printf("%zu logits identical, %zu bytes saved\n", ring.size(), large - small);
 }

@@ -2368,7 +2368,8 @@ void copyRowsToPeer(Device &d, int m) {
     copyRows<<<(m + 127) / 128, 128, 0, d.stream>>>(reinterpret_cast<B *>(d.t.row),
                                                     reinterpret_cast<B *>(d.peer->t.row), m);
 }
-void runDraftFcPrefill(Device &d, int m) {
+void runDraftFcPrefill(Device &d, int m, int first) {
+    const size_t offset = size_t(first) * DraftLayers * H;
     auto &peer = *d.peer;
     auto &w = d.draft;
     const int grid = ((m + 127) >> 7) * ((H / 2) >> 7);
@@ -2392,9 +2393,9 @@ void runDraftFcPrefill(Device &d, int m) {
                 <<<grid, 256, 32768, r.stream>>>(feat, weights, outLocal, outRemote, m, H / 2, H, startCol);
     };
     forkPeer(d);
-    run(peer, peer.draft.features, w.otherFc, peer.t.proj, d.t.proj, H / 2);
+    run(peer, peer.draft.features + offset, w.otherFc, peer.t.proj, d.t.proj, H / 2);
     GPU(cudaSetDevice(d.device));
-    run(d, w.features, w.fc, d.t.proj, peer.t.proj, 0);
+    run(d, w.features + offset, w.fc, d.t.proj, peer.t.proj, 0);
     exchangeBarrier(d);
 }
 void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m, bool quantize) {

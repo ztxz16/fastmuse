@@ -580,6 +580,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     // A short append to a long prefix would launch only ceil(m/4) blocks
     // per KV head. Reuse the verifier's split-KV reduction for a single run.
     const int pairs = m * Heads;
+    const bool halfOutput = Heads == 1 ? !d.w8a8 && !d.fqTarget : d.nvTarget;
     const bool splitPrompt = fp8 && batch.prompt && batch.runs <= 1 && q8GroupOffset < 0 &&
                              a.blasSpace && m >= 4 && pairs <= 256 && batch.prompt[0].pos >= 16384;
     // A CTA shares KV across four queries. Bound the tail of every
@@ -587,7 +588,6 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     if (!splitPrompt && batch.prompt && q8GroupOffset < 0 && m >= AttentionPrefillMin) {
         auto launch = [&](int start, int n, int spans) {
             const dim3 blocks((n + 3) / 4, Heads, spans);
-            const bool halfOutput = Heads == 1 ? !d.w8a8 : d.nvTarget;
             const float scale = 1.f / sqrtf(float(D));
             auto *x = a.packed + start * Heads * (Packed / 2);
             auto *y = output + start * Q;
@@ -609,7 +609,8 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             start = end;
         }
         // Short TP prompts have too little parallelism after sharing KV.
-        if (longest >= AttentionPrefillMin && (fp8 || Heads == 2 || (m >= 384 && maxEnd > Window))) {
+        if (longest >= AttentionPrefillMin &&
+            (fp8 || Heads == 2 || d.fqTarget || (m >= 384 && maxEnd > Window))) {
             start = 0;
             for (int i = 0; i < runs; ++i) {
                 int end = endRow(i);
@@ -718,13 +719,14 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
                 return;
             }
             if constexpr (!fp8) {
+                const float scale = 1.f / sqrtf(128.f);
                 if (local) {
                     int blocks = ((m + 127) / 128) * 64;
                     groupedAttentionPrefill2<true><<<blocks, 128, 0, d.stream>>>(
-                        a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, 1.f / sqrtf(128.f), !d.w8a8);
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1, scale, halfOutput);
                 } else {
                     groupedAttentionPrefill2<false><<<(m + 1) / 2, 128, 0, d.stream>>>(
-                        a.packed, k, v, a.row, l.cap, output, mirror, m, -1, 1.f / sqrtf(128.f), !d.w8a8);
+                        a.packed, k, v, a.row, l.cap, output, mirror, m, -1, scale, halfOutput);
                 }
                 return;
             }
@@ -781,7 +783,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             mergeAttention<2, Heads, HalfOut>
                 <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
     };
-    if (d.nvTarget || (Heads == 1 && !d.w8a8 && (blockFp8(d) || m > TuringSmallRows)))
+    if (d.nvTarget || (halfOutput && (blockFp8(d) || m > TuringSmallRows)))
         runGrouped(std::true_type{});
     else
         runGrouped(std::false_type{});
