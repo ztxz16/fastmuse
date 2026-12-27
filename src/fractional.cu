@@ -146,21 +146,27 @@ __device__ __forceinline__ void dot(int4 &c, uint2 w, uint2 x) {
 }
 // A warp reuses each K32 operand across the entire register tile. Keep
 // the grid in column bands so adjacent CTAs reuse the same weight panel.
-template <int R, int C, int X, int Y, bool Gate = false, int K = 0>
+template <int R, int C, int X, int Y, bool Gate = false, int K = 0, bool Dual = false>
 __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restrict__ x,
-                      const float2 *__restrict__ stats, B *y, int m, int n, int stride, int g) {
+                      const float2 *__restrict__ stats, B *y, int m, int n, int stride, int g,
+                      B *mirror = nullptr) {
     const int groups = K ? K / 256 : g;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int row = lane / 4, col = (lane % 4) * 2;
-    // Interleave four column tiles per row to reuse the activation panel
-    // without giving up locality across CTAs loading the same weights.
+    // Interleave adjacent output tiles to reuse the activation panel.
+    // The TP2 O, Down and QKV widths span an even number of tiles, but
+    // not a multiple of four. Keep the original order on partial bands.
     unsigned block = blockIdx.x, group = blockIdx.y;
-    if constexpr (!Gate) {
-        if (gridDim.y % 4 == 0) {
-            unsigned index = (group % 4) * gridDim.x + block;
-            block = index / 4;
-            group = group / 4 * 4 + index % 4;
-        }
+    if constexpr (!Gate || Dual) {
+        auto interleave = [&](unsigned band) {
+            unsigned index = (group % band) * gridDim.x + block;
+            block = index / band;
+            group = group / band * band + index % band;
+        };
+        if (gridDim.y % 4 == 0)
+            interleave(4);
+        else if (FASTMUSE_SM == 75 && (Dual || n == Packed / 2) && gridDim.y % 2 == 0)
+            interleave(2);
     }
     int first = (block * Y + warp / X) * R;
     constexpr int N = Gate ? C / 2 : C;
@@ -178,9 +184,8 @@ __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restric
     float4 acc[C][R]{};
     // Issue loads for the next 256-element group before correcting
     // the current partial sums. Wrap to group zero to keep loads in bounds.
-    // The accumulator tile already uses 128 registers. Shorter prefetch
-    // distances limit live operands on the older IMMA backends.
-    constexpr int Ahead = FASTMUSE_SM >= 120 ? 4 : (FASTMUSE_SM >= 80 ? 2 : 3);
+    // Limit live operands on Turing, especially during paired Down writes.
+    constexpr int Ahead = FASTMUSE_SM >= 120 ? 4 : ((FASTMUSE_SM >= 80 || (Dual && K == F)) ? 2 : 3);
     uint2 headX[Ahead][R], headW[Ahead][C];
     auto activation = [&](int i, int j, int r) {
         return __ldg(x + (((first + r) * groups + i) * 8 + j) * 32 + lane);
@@ -202,11 +207,10 @@ __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restric
     prefetch(0);
 #pragma unroll 1
     for (int i = 0; i < groups; i++) {
-        // For GateUp on Blackwell, start the integer MMA at the bit pattern
-        // of 1.5 * 2^23. Every K256 prefix fits within +/-487680, so the
-        // exponent stays fixed and subtracting the bias recovers the exact
+        // Start at the bit pattern of 1.5 * 2^23. Every K256 prefix fits
+        // within +/-487680, so subtracting the bias recovers the exact
         // signed dot product without an integer-to-float conversion.
-        constexpr bool biased = FASTMUSE_SM >= 120 && Gate;
+        constexpr bool biased = (FASTMUSE_SM >= 120 && Gate) || (Dual && (Gate || K == F));
         constexpr int bias = 0x4b400000;
         int4 sum[C][R]{};
         if constexpr (biased) {
@@ -253,6 +257,11 @@ __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restric
             }
         }
     }
+    // Transpose each warp's MMA fragments in shared memory. Both the local
+    // store and its peer copy then write aligned 16-byte vectors.
+    constexpr int Width = N * 16, Pitch = Width + 8;
+    __shared__ __align__(16) B tile[Dual ? X * Y * 32 * Pitch : 1];
+    B *buf = tile + (Dual ? warp * 32 * Pitch : 0);
 #pragma unroll
     for (int c = 0; c < N; ++c) {
 #pragma unroll
@@ -268,13 +277,34 @@ __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restric
                 }
                 return a;
             };
-            if (t < m && dst < n) {
-                y[t * stride + dst] = result(v.x, stats[t].x, 0);
-                y[t * stride + dst + 8] = result(v.z, stats[t].x, 2);
+            if constexpr (Dual) {
+                B *ptr = buf + (r * 8 + col) * Pitch + c * 16 + row;
+                ptr[0] = result(v.x, stats[t].x, 0);
+                ptr[8] = result(v.z, stats[t].x, 2);
+                ptr[Pitch] = result(v.y, stats[t + 1].x, 1);
+                ptr[Pitch + 8] = result(v.w, stats[t + 1].x, 3);
+            } else {
+                if (t < m && dst < n) {
+                    y[t * stride + dst] = result(v.x, stats[t].x, 0);
+                    y[t * stride + dst + 8] = result(v.z, stats[t].x, 2);
+                }
+                if (t + 1 < m && dst < n) {
+                    y[(t + 1) * stride + dst] = result(v.y, stats[t + 1].x, 1);
+                    y[(t + 1) * stride + dst + 8] = result(v.w, stats[t + 1].x, 3);
+                }
             }
-            if (t + 1 < m && dst < n) {
-                y[(t + 1) * stride + dst] = result(v.y, stats[t + 1].x, 1);
-                y[(t + 1) * stride + dst + 8] = result(v.w, stats[t + 1].x, 3);
+        }
+    }
+    if constexpr (Dual) {
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < Width / 8; ++j) {
+            int index = j * 32 + lane, r = index / (Width / 8), c = index % (Width / 8) * 8;
+            int pos = (first * 8 + r) * stride + column * 16 + c;
+            if (first * 8 + r < m) {
+                uint4 v = *reinterpret_cast<uint4 *>(buf + r * Pitch + c);
+                *reinterpret_cast<uint4 *>(y + pos) = v;
+                *reinterpret_cast<uint4 *>(mirror + pos) = v;
             }
         }
     }
@@ -681,7 +711,9 @@ void fqEmbed(Device &rank, const Device &owner, const Row *rows, B *dst, int m, 
     fq::embed<<<m, 256, 0, rank.stream>>>(reinterpret_cast<const FqTile *>(owner.model.embed), rows, dst,
                                           width);
 }
-void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n, int k, int stride) {
+
+static int fqProject(Device &d, const B *input, const void *weights, B *y, int m, int n, int k, int stride,
+                     B *peer) {
     auto w = static_cast<const FqTile *>(weights);
     int g = k / 256;
     require(n % 16 == 0 && (k == H || k == Q || k == F), "Invalid INT4 shape");
@@ -689,12 +721,16 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
         stride = n;
     // A half-width GateUp output is consumed directly by the Down projection.
     require(stride >= n || (FASTMUSE_SM >= 75 && k == H && n == 2 * F && stride == F), "Invalid INT4 output stride");
-    int limit = int(BlasBytes / (k + g * sizeof(float2))) / 32 * 32;
+    const int limit = fqTileRows(k);
     for (int base = 0; base < m; base += limit) {
         int rows = std::min(m - base, limit);
         // Pad a prefill tile by repeating the final input row. Its masked
         // columns never leave the kernel. Keep decode and verification compact.
         bool panel = FASTMUSE_SM >= 75 && (rows > 64 || stride < n);
+        // A short tail uses a different reduction order. Leave it to the
+        // ordinary projection and exchange at the same workspace boundary.
+        if (peer && !panel)
+            return base;
         int count = panel ? (rows + 31) & ~31 : rows;
         auto *x = static_cast<uint2 *>(d.t.blasSpace);
         auto *stats = reinterpret_cast<float2 *>(x + ((count + 7) / 8) * k);
@@ -705,6 +741,25 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
             fq::quant<F><<<count, 512, 0, d.stream>>>(src, x, stats, rows);
         else
             fq::quant<Q><<<count, 512, 0, d.stream>>>(src, x, stats, rows);
+#if FASTMUSE_SM == 75
+        if (peer) {
+            auto publish = [&](auto width) {
+                constexpr int K = decltype(width)::value;
+                constexpr bool Gate = K == H;
+                static_assert((Gate ? F : H / 2) % 128 == 0);
+                dim3 blocks((rows + 63) / 64, n / 128);
+                fq::panel<4, 4, 2, 2, Gate, K, true><<<blocks, 128, 0, d.stream>>>(
+                    w, x, stats, y + base * stride, rows, stride / 2, stride, g, peer + base * stride);
+            };
+            if (k == H)
+                publish(std::integral_constant<int, H>{});
+            else if (k == Q)
+                publish(std::integral_constant<int, Q>{});
+            else
+                publish(std::integral_constant<int, F>{});
+            continue;
+        }
+#endif
 #if FASTMUSE_SM >= 75
         auto launch = [&](auto r, auto a) {
             constexpr int R = decltype(r)::value, W = decltype(a)::value;
@@ -765,5 +820,20 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
                 w, x, stats, y + base * stride, rows, stride, g);
 #endif
     }
+    return m;
 }
+
+void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n, int k, int stride) {
+    fqProject(d, input, weights, y, m, n, k, stride, nullptr);
+}
+
+#if FASTMUSE_SM == 75
+int fqPaired(Device &d, Matrix w, const B *input, B *local, B *peer, int m) {
+    const bool gate = w.k == H && w.n == F;
+    const bool output = (w.k == Q || w.k == F) && w.n == H / 2;
+    if (!gate && !output)
+        return 0;
+    return fqProject(d, input, w.w, local, m, w.n, w.k, gate ? F : H, peer);
+}
+#endif
 } // namespace fastmuse

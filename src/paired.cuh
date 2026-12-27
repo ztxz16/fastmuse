@@ -69,8 +69,8 @@ Matrix shard(Matrix w, bool right) {
 }
 } // namespace
 
-void shareGate(Device &r, Device &other, int m, bool right) {
-    int offset = right ? F / 2 : 0;
+void shareGate(Device &r, Device &other, int m, bool right, int first) {
+    int offset = first * F + (right ? F / 2 : 0);
     gatePair<<<(m * (F / 2) + 1023) / 1024, 256, 0, r.stream>>>(r.t.gateup, r.t.mid + offset,
                                                                 other.t.mid + offset, m);
 }
@@ -95,8 +95,21 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
     const bool verify = shortVerification(d, m, batch);
     const bool packed = !verify && packActivation(d, m, batch.decode);
 #endif
+#if FASTMUSE_SM == 75
+    const bool fused = d.fqTarget && !batch.decode && m > 64;
+#endif
     auto first = [&](Device &r, Device &other, bool right) {
         auto &a = r.t;
+        auto w = shard(ffn ? l.gateup : l.qkv, right);
+        const int offset = right ? (ffn ? F : Q) / 2 : 0;
+        int done = 0;
+#if FASTMUSE_SM == 75
+        if (ffn && fused) {
+            done = fqPaired(r, w, a.x, a.mid + offset, other.t.mid + offset, m);
+            if (done == m)
+                return;
+        }
+#endif
         // Keep the input separate from the peer's outgoing attention/FFN
         // data. A fast shard may finish before its sibling has read X.
         auto *quant = a.quant;
@@ -105,9 +118,7 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
             a.quant = reinterpret_cast<uint8_t *>(a.proj);
             a.scales = reinterpret_cast<float *>(a.quant + m * H);
         }
-        launchProjection(r, shard(ffn ? l.gateup : l.qkv, right), a.x, ffn ? a.gateup : a.packed, m,
-                         !batch.decode, 0, verify);
-        const int offset = right ? (ffn ? F : Q) / 2 : 0;
+        launchProjection(r, w, a.x + done * w.k, ffn ? a.gateup : a.packed, m - done, !batch.decode, 0, verify);
         if (packed) {
             a.quant = quant + offset;
             a.scales = scales + m * (offset / 128);
@@ -117,7 +128,7 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
                 groupQuant<true, true>
                     <<<(m * (F / 2) + 511) / 512, 128, 0, r.stream>>>(a.gateup, a.quant, a.scales, m, F / 2);
             else
-                shareGate(r, other, m, right);
+                shareGate(r, other, m - done, right, done);
         } else {
 #if FASTMUSE_SM == 70
             attendShard(r, r.model.layer[layer], m, localLayer(layer), a.attention + offset,
@@ -144,12 +155,25 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
     auto second = [&](Device &r, Device &other, bool right) {
         auto &a = r.t;
         auto *in = packed ? nullptr : (ffn ? a.mid : a.attention);
-        launchProjection(r, shard(ffn ? l.down : l.o, right), in, a.packed, m, !batch.decode, 0, verify);
+        auto w = shard(ffn ? l.down : l.o, right);
         const int offset = right ? H / 2 : 0;
-        int n = right ? m * (H / 16) : std::max(m * (H / 16), H / 4);
+        int done = 0;
+#if FASTMUSE_SM == 75
+        if (fused)
+            done = fqPaired(r, w, in, a.proj + offset, other.t.proj + offset, m);
+#endif
+        int tail = m - done;
+        if (tail)
+            launchProjection(r, w, done ? in + done * w.k : in, a.packed, tail, !batch.decode, 0, verify);
+        // After a fused write, only the left rank has norm parameters to
+        // publish. The barrier below also covers any unfused tail.
+        if (!tail && (right || !next))
+            return;
+        int start = tail ? done * H + offset : 0;
+        int n = right ? tail * (H / 16) : std::max(tail * (H / 16), H / 4);
         exchangeOutput<<<(n + 255) / 256, 256, 0, r.stream>>>(
-            reinterpret_cast<uint4 *>(a.packed), reinterpret_cast<uint4 *>(a.proj + offset),
-            reinterpret_cast<uint4 *>(other.t.proj + offset), m, reinterpret_cast<const float4 *>(post),
+            reinterpret_cast<uint4 *>(a.packed), reinterpret_cast<uint4 *>(a.proj + start),
+            reinterpret_cast<uint4 *>(other.t.proj + start), tail, reinterpret_cast<const float4 *>(post),
             reinterpret_cast<const float4 *>(next),
             right ? nullptr : reinterpret_cast<float4 *>(other.t.partial));
     };

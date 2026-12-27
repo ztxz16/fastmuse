@@ -80,33 +80,88 @@ static void checkMatrix(int k, int n) {
             }
         }
     }
+#if FASTMUSE_SM == 75 || FASTMUSE_SM >= 120
+    // Rotate the Up weights by n/2 so exchanging Gate and Up fails the test.
+    auto repeatTiles = [&](FqTile *dst, int columns, int split) {
+        int half = (n / 32) * groups;
+        for (int i = 0; i < columns; i += n, dst += 2 * half) {
+            int shift = i < split ? 0 : half;
+            GPU(cudaMemcpy(dst, w + shift, raw.size() / 2, cudaMemcpyDeviceToDevice));
+            GPU(cudaMemcpy(dst + half, w + half - shift, raw.size() / 2, cudaMemcpyDeviceToDevice));
+        }
+    };
+    auto expected = [&](int i, int j) {
+        auto *row = panel.data() + i % maxRows * n;
+        float g = float(row[j % n]);
+        if (k != H)
+            return g;
+        float up = float(row[(j + n / 2) % n]);
+        return float(B((g / (1.f + std::exp(-g))) * up));
+    };
+#endif
+#if FASTMUSE_SM == 75
+    if (n == 64) {
+        // Exercise both destinations on one GPU, including the untouched
+        // half of each row. The Down case crosses the workspace boundary.
+        const int width = (k == H ? F : H) / 2;
+        const int columns = k == H ? 2 * width : width;
+        const int limit = fqTileRows(k);
+        const int m = k == F ? limit + 1 : 65;
+        B *input, *local, *peer;
+        FqTile *weights;
+        const size_t bytes = size_t(m) * 2 * width * sizeof(B);
+        GPU(cudaMalloc(&input, size_t(m) * k * sizeof(B)));
+        GPU(cudaMalloc(&local, bytes));
+        GPU(cudaMalloc(&peer, bytes));
+        GPU(cudaMalloc(&weights, columns / n * raw.size()));
+        for (int i = 0; i < m; i += maxRows)
+            GPU(cudaMemcpy(input + i * k, x, std::min(m - i, maxRows) * k * sizeof(B),
+                           cudaMemcpyDeviceToDevice));
+        repeatTiles(weights, columns, width);
+        GPU(cudaMemset(local, 0, bytes));
+        GPU(cudaMemset(peer, 0, bytes));
+        Matrix matrix{reinterpret_cast<uint8_t *>(weights), nullptr, columns, k};
+        int done = fqPaired(d, matrix, input, local + width, peer + width, m);
+        if (done != (k == F ? limit : m)) {
+            std::fprintf(stderr, "INT4 TP unexpected row count k=%d m=%d done=%d\n", k, m, done);
+            std::exit(1);
+        }
+        std::vector<B> got(m * 2 * width);
+        for (auto *dst : {local, peer}) {
+            GPU(cudaMemcpy(got.data(), dst, bytes, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < 2 * width; ++j) {
+                    float v = i < done && j >= width ? expected(i, j - width) : 0.f;
+                    if (float(got[i * 2 * width + j]) != v) {
+                        std::fprintf(stderr, "INT4 TP mismatch k=%d row=%d column=%d\n", k, i, j);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+        GPU(cudaFree(weights));
+        GPU(cudaFree(peer));
+        GPU(cudaFree(local));
+        GPU(cudaFree(input));
+    }
+#endif
 #if FASTMUSE_SM >= 120
     if (k == H && n == 64) {
         // Exercise the biased K256 accumulators in the fused GateUp kernel.
-        // Repeat the verified weight tile, rotating the up projection by n/2.
         FqTile *gate;
         B *mid;
         constexpr int m = 65;
         size_t bytes = raw.size();
         GPU(cudaMalloc(&gate, bytes * (2 * F / n)));
         GPU(cudaMalloc(&mid, m * F * sizeof(B)));
-        for (int i = 0; i < 2 * F / n; ++i) {
-            int half = (n / 32) * groups;
-            auto *dst = gate + i * 2 * half;
-            int shift = i < F / n ? 0 : half;
-            GPU(cudaMemcpy(dst, w + shift, bytes / 2, cudaMemcpyDeviceToDevice));
-            GPU(cudaMemcpy(dst + half, w + half - shift, bytes / 2, cudaMemcpyDeviceToDevice));
-        }
+        repeatTiles(gate, 2 * F, F);
         fqLinear(d, x, gate, mid, m, 2 * F, H, F);
         std::vector<B> result(m * F);
         GPU(cudaMemcpy(result.data(), mid, result.size() * sizeof(B), cudaMemcpyDeviceToHost));
         for (int i = 0; i < m * F; ++i) {
-            auto *row = panel.data() + i / F * n;
-            float g = float(row[i % n]), up = float(row[(i + n / 2) % n]);
-            B expected = B((g / (1.f + std::exp(-g))) * up);
-            if (float(result[i]) != float(expected)) {
-                std::fprintf(stderr, "INT4 GateUp mismatch at %d, got=%g ref=%g\n", i, float(result[i]),
-                             float(expected));
+            float v = expected(i / F, i % F);
+            if (float(result[i]) != v) {
+                std::fprintf(stderr, "INT4 GateUp mismatch at %d, got=%g ref=%g\n", i, float(result[i]), v);
                 std::exit(1);
             }
         }

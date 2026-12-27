@@ -383,7 +383,15 @@ void loadFqTiles(const void *src, void *dst, int groups, int rows, bool draft, c
 void fqDraftLinear(Device &, const B *x, const void *weights, B *y, int m, int n, int k);
 #endif
 void fqEmbed(Device &rank, const Device &owner, const Row *rows, B *dst, int m, int width = 0);
+constexpr int fqTileRows(int k) {
+    return int(BlasBytes / (k + (k / 256) * sizeof(float2))) / 32 * 32;
+}
 void fqLinear(Device &, const B *x, const void *weights, B *y, int m, int n, int k, int stride = 0);
+#if FASTMUSE_SM == 75
+// Return the number of rows published to both ranks. Short tails keep
+// the same reduction order as the ordinary INT4 projection.
+int fqPaired(Device &, Matrix, const B *input, B *local, B *peer, int m);
+#endif
 void ggEmbed(Device &, const Row *, B *, int rows, int draftWidth = 0);
 void load(const Config &, const GGFiles &, Device &, Allocation &, Allocation &);
 void cpuTarget(Device &, const Row *, int, const int *, int, Result *, B *, float *);
@@ -540,7 +548,7 @@ void attendShard(Device &, Layer &, int, bool, B *, B *, AttentionBatch);
 void warmPair(Device &, int, bool);
 #endif
 void pairedVocab(Device &, int, bool);
-void shareGate(Device &, Device &, int, bool);
+void shareGate(Device &, Device &, int, bool, int first = 0);
 void beginPair(Device &, int);
 void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const float *);
 void encodeFrame(Device &, int, int, int, int);
