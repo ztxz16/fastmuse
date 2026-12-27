@@ -19,7 +19,7 @@ void *allocateCpu(size_t bytes) {
 void releaseCpu(void *ptr, size_t bytes) { flrt::host::release(ptr, bytes); }
 
 void buildSamplingTables(float *caps, uint16_t *order) {
-    for (unsigned i = 0; i < 65536; i++) {
+    for (unsigned i = 0; i < Bf16Values; i++) {
         uint32_t bits = i << 16;
         float value;
         memcpy(&value, &bits, sizeof(value));
@@ -98,22 +98,19 @@ struct Engine::Impl {
             }
         }
         if (random || logits) {
-#ifdef FASTMUSE_SM75
-            if (d.sent)
-                gatherScoresTuring(d, rows);
-#else
             if (d.sent) {
-                const size_t half = Vocab / 2 * sizeof(B);
+                // Copy disjoint halves into the pinned buffer directly. The left
+                // projection has a wider source pitch on Volta and Turing.
+                constexpr size_t half = Vocab / 2 * sizeof(B);
                 forkPeer(d);
                 GPU(cudaMemcpy2DAsync(host.logits + Vocab / 2, 2 * half, peer.t.scores, half, half, rows,
                                       cudaMemcpyDeviceToHost, peer.stream));
                 GPU(cudaSetDevice(d.device));
-                GPU(cudaMemcpy2DAsync(host.logits, 2 * half, d.t.scores, half, half, rows,
+                GPU(cudaMemcpy2DAsync(host.logits, 2 * half, d.t.scores, ShardStride * sizeof(B), half, rows,
                                       cudaMemcpyDeviceToHost, d.stream));
                 joinPeer(d);
                 return false;
             }
-#endif
             GPU(cudaMemcpyAsync(host.logits, d.t.scores, size_t(rows) * Vocab * sizeof(B),
                                 cudaMemcpyDeviceToHost, d.stream));
         }
@@ -187,6 +184,10 @@ struct Engine::Impl {
         size_t elements = size_t(config.batch) * l.cap * channels;
         l.cache = pool.take<B>(elements * (l.fp8 ? 1 : 2));
     }
+    static void planSampling(Allocation &pool, Workspace &a) {
+        a.softcapTable = pool.take<float>(Bf16Values);
+        a.cappedOrder = pool.take<uint16_t>(Bf16Values);
+    }
     void plan() {
         auto &c = config;
         auto &a = d.t;
@@ -240,7 +241,7 @@ struct Engine::Impl {
         a.scores = space.take<B>(outputs * (paired ? Vocab / 2 : Vocab));
         a.partial = space.take<float>(size_t(std::max(m, 64)) * (32 * 130 + 2));
 #ifndef FASTMUSE_SM75
-        if (d.gg.target == GGLayout::None && !d.nvTarget && !d.fqTarget) {
+        if (blockFp8(d)) {
             a.scales = space.take<float>(m * F / 128);
             a.quant = space.take<uint8_t>(m * F);
         }
@@ -259,8 +260,7 @@ struct Engine::Impl {
         a.blasSpace = space.take<char>(blasBytes);
         if (!c.cpu) {
             a.choices = space.take<Result>(outputs * SampleTop);
-            a.softcapTable = space.take<float>(65536);
-            a.cappedOrder = space.take<uint16_t>(65536);
+            planSampling(space, a);
 #ifdef FASTMUSE_SM75
             if (d.gg.target != GGLayout::Native || (c.draft && d.gg.draft == GGLayout::None))
                 planTuring(d, space, layout, d.peer != nullptr, d.sent != nullptr, false);
@@ -298,14 +298,15 @@ struct Engine::Impl {
         require(!(d.nvTarget || d.nvDraft) || direct,
                 "NVFP4 TP requires bidirectional peer access and a compatible draft");
         require(!d.w8a8 || direct, "W8A8 requires compatible projections and bidirectional TP2 peer access");
-        peer.gg.target = d.gg.target;
-        peer.gg.draft = d.gg.draft;
-        createPlans(peer);
 #else
         const bool direct = canRead && canWrite;
         require(!d.fqTarget || direct, "INT4 TP requires bidirectional GPU peer access");
+#endif
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
+#ifdef FASTMUSE_SM75
+        createPlans(peer);
+#else
         const bool panels = d.gg.prefill || fp8Panel(d, m) || (d.nvTarget && m >= MmaPrefillMin);
         if (panels || direct) {
             peer.gg.prefill = d.gg.prefill;
@@ -325,70 +326,51 @@ struct Engine::Impl {
                 peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #endif
             peer.t.x = peerSpace.take<B>(m * (direct && FASTMUSE_SM >= 80 ? H : F));
-            int projected = ggPeer ? 0 : m * F;
-#ifdef FASTMUSE_SM75
-            if (direct)
+            int projected = direct ? m * H : (ggPeer ? 0 : m * F);
 #if FASTMUSE_SM == 70
-                projected = std::max(m * H, std::min(m, TuringSmallRows) * F);
-#else
-                projected = m * H;
-#endif
-#endif
-#if FASTMUSE_SM >= 80
             if (direct)
-                projected = m * H;
+                projected = std::max(projected, std::min(m, TuringSmallRows) * F);
 #endif
-            peer.t.proj = projected ? peerSpace.take<B>(projected) : nullptr;
+            auto &a = peer.t;
+            a.proj = projected ? peerSpace.take<B>(projected) : nullptr;
 #ifdef FASTMUSE_SM75
             if (direct) {
-                peer.t.mid = peer.t.x;
+                a.mid = a.x;
                 peer.draft.capacity = layout.draftKv;
             }
             if (d.gg.target != GGLayout::Native)
                 planTuring(peer, peerSpace, layout, true, direct, true);
+#endif
             if (direct) {
-                peer.t.packed = peer.t.proj;
-                peer.t.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
-                peer.t.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
-                peer.t.row = peerSpace.take<Row>(m);
-                peer.t.scores = peerSpace.take<B>(size_t(bucket(layout.outputs)) * (Vocab / 2));
-                peer.t.softcapTable = peerSpace.take<float>(65536);
-                peer.t.cappedOrder = peerSpace.take<uint16_t>(65536);
-                for (int i = 0; i < L; ++i)
-                    planCache(peerSpace, peer.model.layer[i], i, KV / 2);
-                if (config.draft) {
-                    for (auto &l : peer.draft.layers)
-                        l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
-                    peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
-                }
-            }
+                const size_t outputs = bucket(layout.outputs);
+#ifdef FASTMUSE_SM75
+                a.packed = a.proj;
+                a.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
 #else
-            if (direct) {
-                auto &a = peer.t;
                 a.hidden = peerSpace.take<B>(m * H);
-                size_t outputs = bucket(layout.outputs);
                 a.selected = peerSpace.take<B>(outputs * H);
-                a.scores = peerSpace.take<B>(outputs * (Vocab / 2));
-                a.softcapTable = peerSpace.take<float>(65536);
-                a.cappedOrder = peerSpace.take<uint16_t>(65536);
                 a.packed = peerSpace.take<B>(m * (Packed / 2));
                 a.gateup = peerSpace.take<B>(m * F);
                 a.mid = peerSpace.take<B>(m * F);
                 a.attention = peerSpace.take<B>(m * Q);
+                peer.draft.capacity = layout.draftKv;
+#endif
                 a.partial = peerSpace.take<float>(size_t(std::max(m, 64)) * (16 * 130 + 1));
                 a.row = peerSpace.take<Row>(m);
-                if (config.draft) {
-                    peer.draft.capacity = layout.draftKv;
-                    peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
-                    for (auto &l : peer.draft.layers)
-                        l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
-                }
+                a.scores = peerSpace.take<B>(outputs * (Vocab / 2));
+                planSampling(peerSpace, a);
                 for (int i = 0; i < L; ++i)
                     planCache(peerSpace, peer.model.layer[i], i, KV / 2);
+                if (config.draft) {
+                    for (auto &l : peer.draft.layers)
+                        l.cache = peerSpace.take<B>(size_t(config.batch) * layout.draftKv * DraftKV);
+                    peer.draft.features = peerSpace.take<B>(size_t(m) * DraftLayers * H);
+                }
             }
-            if (d.gg.target == GGLayout::None && !d.nvTarget && !d.fqTarget) {
-                peer.t.quant = peerSpace.take<uint8_t>(m * F);
-                peer.t.scales = peerSpace.take<float>(m * F / 128);
+#ifndef FASTMUSE_SM75
+            if (blockFp8(d)) {
+                a.quant = peerSpace.take<uint8_t>(m * F);
+                a.scales = peerSpace.take<float>(m * F / 128);
             }
 #endif
         };
@@ -521,19 +503,19 @@ struct Engine::Impl {
 #endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
         GPU(cudaMallocHost((void **)&host.choices, sizeof(Result) * SampleTop * layout.outputs));
-        std::vector<float> caps(65536);
-        std::vector<uint16_t> order(65536);
+        std::vector<float> caps(Bf16Values);
+        std::vector<uint16_t> order(Bf16Values);
         buildSamplingTables(caps.data(), order.data());
-        GPU(cudaMemcpyAsync(d.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
-                            cudaMemcpyHostToDevice, d.stream));
-        GPU(cudaMemcpyAsync(d.t.softcapTable, caps.data(), caps.size() * sizeof(float), cudaMemcpyHostToDevice,
-                            d.stream));
+        auto upload = [&](Device &r) {
+            GPU(cudaMemcpyAsync(r.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, r.stream));
+            GPU(cudaMemcpyAsync(r.t.softcapTable, caps.data(), caps.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, r.stream));
+        };
+        upload(d);
         if (d.sent) {
             GPU(cudaSetDevice(peer.device));
-            GPU(cudaMemcpyAsync(peer.t.cappedOrder, order.data(), order.size() * sizeof(uint16_t),
-                                cudaMemcpyHostToDevice, peer.stream));
-            GPU(cudaMemcpyAsync(peer.t.softcapTable, caps.data(), caps.size() * sizeof(float),
-                                cudaMemcpyHostToDevice, peer.stream));
+            upload(peer);
             GPU(cudaStreamSynchronize(peer.stream));
             GPU(cudaSetDevice(d.device));
         }
@@ -647,8 +629,6 @@ void Engine::warm() {
     const bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.splitStart);
     shortlist(s.d, s.layout.outputs);
 #ifdef FASTMUSE_SM75
-    if (s.d.sent)
-        gatherScoresTuring(s.d, 1);
     const bool allShapes = capture && tiledGraphs(s.d);
     auto captureRows = [&](int rows) { return capture && (allShapes || rows <= turingRowLimit(s.d)); };
 #else
@@ -697,7 +677,7 @@ void Engine::warm() {
 #ifdef FASTMUSE_PORTABLE
     // Short chunks can reach the 64-row portable FP8 tile without
     // reaching either of the larger prefill warmup shapes.
-    if (!s.d.fqTarget && !s.d.nvTarget && s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+    if (blockFp8(s.d) && maxRows < prefillRows)
         warmRows(33);
 #endif
     if (s.d.gg.prefill && maxRows < AttentionPrefillMin)
@@ -705,7 +685,7 @@ void Engine::warm() {
     if (fp8Panel(s.d, maxRows))
         warmRows(LongPanelMin);
 #if FASTMUSE_SM == 120
-    if (s.d.gg.target == GGLayout::None && maxRows < prefillRows)
+    if (blockFp8(s.d) && maxRows < prefillRows)
         warmRows(Fp8DownTile64Min);
 #endif
 #endif

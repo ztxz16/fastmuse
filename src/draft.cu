@@ -1117,7 +1117,7 @@ void shortlist(Device &d, int count) {
             HalfSampleTiles, 2 * HalfSampleTiles);
         GPU(cudaSetDevice(d.device));
         rankTile<SampleTop, SampleTile, true><<<dim3(HalfSampleTiles, count), SampleThreads, 0, d.stream>>>(
-            t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, FASTMUSE_SM >= 80 ? Vocab / 2 : Vocab, 0,
+            t.scores, t.cappedOrder, t.softcapTable, tmp, Vocab / 2, ShardStride, 0,
             0, 2 * HalfSampleTiles);
         joinPeer(d);
         mergeTop<2 * HalfSampleTiles, SampleTop, false><<<dim3(1, count), 256, 0, d.stream>>>(tmp, t.choices);
@@ -1255,7 +1255,8 @@ void appendDraft(Device &d, int m, int first) {
     if (d.nvDraft)
         draftLinearNVFP4(d, w.fc4, false, w.features, a.proj, m, H, H * DraftLayers, H, nullptr, false);
     else
-        densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
+        densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H,
+                  H * DraftLayers);
     const bool halfKv1 = m > 1 && m <= TuringSmallRows && d.gg.draft == GGLayout::None;
     if (halfKv1)
         normalize832<false, true><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
@@ -1269,7 +1270,8 @@ void appendDraft(Device &d, int m, int first) {
         else
             dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
         positions<true>
-            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
+            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first,
+                                                w.capacity, 1);
     }
 }
 static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool halfIn = false) {
@@ -1293,7 +1295,7 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool halfIn = f
             draftLinearNVFP4(d, l.gateup4, false, a.proj, a.mid, m, F, H, F, peer.t.mid, halfIn, true);
         else
             draftGateUpHalf(d, a.proj, l.gateup, a.mid, peer.t.mid, m, halfIn);
-        barrierPeer(d);
+        exchangeBarrier(d);
         GPU(cudaSetDevice(peer.device));
         if (d.nvDraft)
             draftLinearNVFP4(peer, l.down4, true, peer.t.mid, a.proj + H / 2, m, H / 2, F, H, nullptr, m > 1);
@@ -1414,7 +1416,7 @@ void propose(Device &d, int batch, int width) {
                         runDraftAttentionVolta<true>(d, a.packed, l.cache, w.anchors, w.capacity, width, m,
                                                      a.attention, a.partial, peer.t.mid, nullptr, nullptr,
                                                      voltaHalf);
-                        barrierPeer(d);
+                        exchangeBarrier(d);
                         GPU(cudaSetDevice(peer.device));
                         if (d.nvDraft)
                             draftLinearNVFP4(peer, l.o4, true, peer.t.mid, a.proj + H / 2, m, H / 2, Q, H,
@@ -1533,7 +1535,8 @@ void appendDraft(Device &d, int m, int first) {
     for (auto &l : w.layers) {
         dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
         positions<true>
-            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
+            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first,
+                                                w.capacity, 1);
     }
 }
 static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool packedX = false) {
@@ -1546,7 +1549,7 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool packedX = 
         draftGateUp(peer, peerNormBuffer(d), l.otherGate, peer.t.mid, a.mid, m, F / 2, packedX, packMid);
         GPU(cudaSetDevice(d.device));
         draftGateUp(d, a.proj, l.gateup, a.mid, peer.t.mid, m, 0, packedX, packMid);
-        barrierPeer(d);
+        exchangeBarrier(d);
         GPU(cudaSetDevice(peer.device));
         draftLinear(peer, peer.t.mid, l.otherDown, a.proj + H / 2, m, H / 2, F, H, packMid);
         GPU(cudaSetDevice(d.device));
@@ -1650,7 +1653,7 @@ void propose(Device &d, int batch, int width) {
                     positions<false, true><<<dim3(m, 6), 128, 0, stream>>>(a.packed, l.qnorm, l.knorm, nullptr,
                                                                            w.anchors, w.capacity, width);
                     runDraftAttn(d, a.packed, l.cache, a.attention, peer.t.mid);
-                    barrierPeer(d);
+                    exchangeBarrier(d);
                     GPU(cudaSetDevice(peer.device));
                     draftLinear(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H);
                     GPU(cudaSetDevice(d.device));

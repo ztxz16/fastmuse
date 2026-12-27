@@ -137,6 +137,9 @@ struct Model {
     float *norm = nullptr;
 };
 constexpr int SampleTop = 64;
+constexpr int Bf16Values = 1 << 16;
+// Volta and Turing projections write the left half at full vocabulary stride.
+constexpr int ShardStride = FASTMUSE_SM >= 80 ? Vocab / 2 : Vocab;
 struct Workspace {
     B *hidden, *x, *packed, *q, *proj, *attention, *gateup, *mid, *selected, *scores;
     float *partial, *scales;
@@ -209,6 +212,13 @@ struct Device {
     cudaEvent_t sent = nullptr, received = nullptr;
     cudaEvent_t splitStart = nullptr, splitDone = nullptr;
 };
+inline bool blockFp8(const Device &d) {
+#ifdef FASTMUSE_SM75
+    if (d.w8a8)
+        return false;
+#endif
+    return d.gg.target == GGLayout::None && !d.fqTarget && !d.nvTarget;
+}
 void *allocateCpu(size_t bytes);
 void releaseCpu(void *ptr, size_t bytes);
 #if FASTMUSE_SM == 70
@@ -320,7 +330,7 @@ constexpr size_t verifyAttentionBytes(size_t rows) {
     return rows * 8 * (Q / D) * (D + 2) * sizeof(float);
 }
 inline bool ampereFp8(const Device &d) {
-    return FASTMUSE_SM < 89 && d.gg.target == GGLayout::None && !d.fqTarget && !d.nvTarget;
+    return FASTMUSE_SM < 89 && blockFp8(d);
 }
 inline bool fp8Panel(const Device &d, int m) {
     return m >= LongPanelMin && ampereFp8(d);
@@ -329,11 +339,11 @@ inline bool fp8Panel(const Device &d, int m) {
 // its eight KV splits when a draft expands it into a single MMA tile.
 inline bool shortVerification(const Device &d, int m, AttentionBatch batch) {
     return FASTMUSE_SM >= 89 && batch.decode && batch.width > 1 && m <= 16 && m / batch.width < Fp8PackMin &&
-           !d.fqTarget && !d.nvTarget && d.gg.target == GGLayout::None;
+           blockFp8(d);
 }
 inline bool packActivation(const Device &d, int m, bool decode = false) {
-    return m >= Fp8PackMin && (!d.peer || d.splitStart || d.sent) && d.gg.target == GGLayout::None &&
-           !d.fqTarget && !d.nvTarget && !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
+    return m >= Fp8PackMin && (!d.peer || d.splitStart || d.sent) && blockFp8(d) &&
+           !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
 // Share one bounded expansion buffer and the same pre-recorded GEMMs
@@ -388,16 +398,25 @@ void nvEmbedding(Device &, const Device &, const Row *, B *, int m, int width = 
 void nvLinear(Device &, B *x, const void *weights, B *y, int rows, int n, int k, bool prefill);
 #endif
 #ifdef FASTMUSE_SM75
-#if FASTMUSE_SM == 70
-// Above this row count, direct TP uses tiled prefill kernels.
 constexpr int TuringSmallRows = 16;
 constexpr int Q8MmaMinRows = 192;
-inline int turingRowLimit(const Device &) { return TuringSmallRows; }
-inline int directTileRows(const Device &) { return TuringSmallRows; }
-inline bool tiledGraphs(const Device &) { return false; }
 bool selectTuringTP(const GGFiles &, GGWeights &);
 void packTuring(Device &);
 void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
+B *peerResidualBuffer(Device &, int m);
+void *rankInput(Device &);
+void initAttentionTuring();
+float *stagePeerFloats(Device &, int m, const float *src, int count);
+void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
+void copyRowsToPeer(Device &, int m);
+void runDraftFcPrefill(Device &, int m);
+void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
+void projectTuring(Device &, Matrix, B *, B *, int);
+B *peerNormBuffer(Device &);
+#if FASTMUSE_SM == 70
+inline int turingRowLimit(const Device &) { return TuringSmallRows; }
+inline int directTileRows(const Device &) { return TuringSmallRows; }
+inline bool tiledGraphs(const Device &) { return false; }
 void planTuring(Device &, Allocation &, int rows, bool peer, bool direct, bool secondary);
 inline void planTuring(Device &d, Allocation &a, const Layout &layout, bool peer, bool direct, bool secondary) {
     planTuring(d, a, layout.rows, peer, direct, secondary);
@@ -406,30 +425,13 @@ void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, const float
 void parallelAttention(Device &, int, int, bool prefill);
 void parallelFfn(Device &, Layer &, int, bool prefill);
 void parallelNorm(Device &, int, const float *, const float *, B *capture = nullptr, B *peerCapture = nullptr);
-B *peerResidualBuffer(Device &, int m);
-void *rankInput(Device &);
-void initAttentionTuring();
-float *stagePeerFloats(Device &, int m, const float *src, int count);
-void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
-void copyRowsToPeer(Device &, int m);
-void runDraftFcPrefill(Device &, int m);
 void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m);
-void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
-void projectTuring(Device &, Matrix, B *, B *, int);
-B *peerNormBuffer(Device &);
-void forkPeer(Device &);
-void joinPeer(Device &);
-void barrierPeer(Device &);
 void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
 void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
-void gatherScoresTuring(Device &, int rows);
 #else
-constexpr int TuringSmallRows = 16, Fp8Rows = 96, NvRows = 192;
+constexpr int Fp8Rows = 96, NvRows = 192;
 // The projection crossover is independent of the graph capture policy.
-inline bool blockFp8(const Device &d) {
-    return !d.fqTarget && !d.nvTarget && !d.w8a8 && d.gg.target == GGLayout::None;
-}
 inline int directTileRows(const Device &d) {
     return d.nvTarget ? NvRows : blockFp8(d) ? Fp8Rows : TuringSmallRows;
 }
@@ -441,7 +443,6 @@ inline int turingRowLimit(const Device &d) {
 inline bool tiledGraphs(const Device &d) {
     return (d.sent && (d.nvTarget || blockFp8(d))) || (!d.peer && d.nvTarget && (!d.draft.fc || d.nvDraft));
 }
-constexpr int Q8MmaMinRows = 192;
 inline bool packSmallQ8(GGLayout layout, int m) {
     return layout == GGLayout::Q8Tiles && m > 1 && m <= 8;
 }
@@ -450,38 +451,21 @@ inline bool packSmallQ8(GGLayout layout, int m) {
 inline bool useQ8Mma(const Device &d, int m, bool prefill) {
     return d.gg.target == GGLayout::Q8Tiles && prefill && m >= Q8MmaMinRows;
 }
-bool selectTuringTP(const GGFiles &, GGWeights &);
-void packTuring(Device &);
 void nvProject(Device &, const B *x, const void *weights, B *out, int m, int n, int k, int stride,
                B *mirror = nullptr, bool product = false, bool halfInput = false);
-void loadQ8(const void *src, void *dst, size_t bytes, int cols, int rope, cudaStream_t);
 void planTuring(Device &, Allocation &, const Layout &, bool peer, bool direct, bool secondary);
 void attendShard(Device &, Layer &, int, bool, B *output, B *mirror, AttentionBatch batch,
                  int q8GroupOffset = -1);
 void parallelAttention(Device &, int, int, bool prefill, AttentionBatch batch);
 void parallelFfn(Device &, Layer &, int, bool prefill, const float *nextPre);
 void parallelNorm(Device &, int, const float *, const float *, B *capture, B *peerCapture, bool prefill);
-B *peerResidualBuffer(Device &, int m);
-void *rankInput(Device &);
-void initAttentionTuring();
 void initDraftTuring();
 int partialSlotsTuring(const Device &);
-float *stagePeerFloats(Device &, int m, const float *src, int count);
-void copyPeerBytes(Device &, const B *src, B *dst, int vectors);
-void copyRowsToPeer(Device &, int m);
-void runDraftFcPrefill(Device &, int m);
 void runDraftKvPrefill(Device &, B *x, B *w, B *y, int m, bool quantize);
-void densePair(Device &, B *x, B *w, B *other, B *y, int, int, int, bool peerReady = false);
-void projectTuring(Device &, Matrix, B *, B *, int);
-B *peerNormBuffer(Device &);
-void forkPeer(Device &);
-void joinPeer(Device &);
-void barrierPeer(Device &);
 void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride, bool packedX = false);
 void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride, bool halfInput = false);
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m, int outOffset, bool packedX,
                  bool outPackHalf);
-void gatherScoresTuring(Device &, int rows);
 #endif
 #if FASTMUSE_SM == 70
 void voltaPartnerBuffers(Device &, B *&leftX, B *&rightX);
@@ -509,8 +493,14 @@ void draftKvVoltaNVFP4(Device &, const NVFP4Mat &qkv, bool right, const B *x, B 
 #endif
 void freePlans(Device &);
 void warmDense(Device &, int, int);
+#ifdef FASTMUSE_SM75
+inline void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
+    if (d.fqTarget && n == Vocab)
+        return fqLinear(d, x, w, y, m, n, k);
+    densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
+}
+#else
 void dense(Device &, B *x, B *w, B *y, int rows, int n, int k);
-#ifndef FASTMUSE_SM75
 inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, bool = false) {
     dense(d, x, w, y, m, n, k);
 }
@@ -518,14 +508,8 @@ inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, boo
 void attend(Device &, Layer &, int rows, bool local, AttentionBatch batch);
 void buildSamplingTables(float *caps, uint16_t *order);
 void shortlist(Device &, int);
-#if FASTMUSE_SM >= 80
-void draftAttention(Device &, const B *qkv, const B *cache, const Row *, int cap, int width, int m, B *out,
-                    B *mirror = nullptr);
-#endif
-#if FASTMUSE_SM >= 80
-void pairedVocab(Device &, int, bool);
-// The primary stream owns the graph. Fork once per target pass, then
-// rendezvous after each pair of disjoint writes to the next activation.
+// Enter the peer stream from the primary stream. Both join operations
+// return to the primary device. Only the barrier waits in both directions.
 inline void forkPeer(Device &d) {
     GPU(cudaEventRecord(d.sent, d.stream));
     GPU(cudaSetDevice(d.peer->device));
@@ -545,6 +529,10 @@ inline void exchangeBarrier(Device &d) {
     GPU(cudaSetDevice(d.device));
     GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
 }
+#if FASTMUSE_SM >= 80
+void draftAttention(Device &, const B *qkv, const B *cache, const Row *, int cap, int width, int m, B *out,
+                    B *mirror = nullptr);
+void pairedVocab(Device &, int, bool);
 void attendShard(Device &, Layer &, int, bool, B *, B *, AttentionBatch);
 void shareGate(Device &, Device &, int, bool);
 void beginPair(Device &, int);

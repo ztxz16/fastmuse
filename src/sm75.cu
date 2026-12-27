@@ -2234,15 +2234,6 @@ __global__ void copyFloatPair(const uint4 *src0, const uint4 *src1, uint4 *dst, 
 // Enqueue a dependency in both directions. Before either rank can
 // consume the full activation both halves must be visible. The two
 // events are reused only after both waits have been submitted.
-void exchangeBarrier(Device &d) {
-    auto &peer = *d.peer;
-    GPU(cudaEventRecord(d.sent, d.stream));
-    GPU(cudaSetDevice(peer.device));
-    GPU(cudaEventRecord(d.received, peer.stream));
-    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
-    GPU(cudaSetDevice(d.device));
-    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
-}
 // During paired prefill each device replays the same residual path. O
 // and Down exchange only their half of the result. The full normalized
 // input is then immediately available locally for QKV or GateUp.
@@ -2669,22 +2660,6 @@ void densePair(Device &d, B *x, B *w, B *other, B *y, int m, int n, int k, bool 
 B *peerNormBuffer(Device &d) {
     return reinterpret_cast<B *>(d.peer->plans->input);
 }
-void forkPeer(Device &d) {
-    auto &peer = *d.peer;
-    GPU(cudaEventRecord(d.sent, d.stream));
-    GPU(cudaSetDevice(peer.device));
-    GPU(cudaStreamWaitEvent(peer.stream, d.sent, 0));
-}
-void joinPeer(Device &d) {
-    auto &peer = *d.peer;
-    GPU(cudaSetDevice(peer.device));
-    GPU(cudaEventRecord(d.received, peer.stream));
-    GPU(cudaSetDevice(d.device));
-    GPU(cudaStreamWaitEvent(d.stream, d.received, 0));
-}
-void barrierPeer(Device &d) {
-    exchangeBarrier(d);
-}
 void draftLinear(Device &d, B *x, B *w, B *y, int m, int n, int k, int stride, bool packedX) {
     if (d.nvDraft && d.nvScales.count(w))
         return nvProject(d, x, w, y, m, n, k, stride);
@@ -2709,30 +2684,6 @@ void draftGateUp(Device &d, B *x, B *w, B *y, B *mirror, int m, int outOffset, b
         launchSmall<false, true, true>(d, x, w, nullptr, y, m, F, H, F, mirror, packedX, outOffset, outPackHalf);
     else
         launchSmall<false, false, true>(d, x, w, nullptr, y, m, F, H, F, mirror, false, outOffset, false);
-}
-namespace {
-__global__ void copyScoresHalf(const B *src, B *dst, int rows) {
-    constexpr int HalfV = Vocab / 2;
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    int total = rows * HalfV;
-    if (i < total) {
-        int r = i / HalfV, c = i % HalfV;
-        *reinterpret_cast<uint4 *>(dst + size_t(r) * Vocab + HalfV + c) =
-            *reinterpret_cast<const uint4 *>(src + size_t(r) * HalfV + c);
-    }
-}
-} // namespace
-void gatherScoresTuring(Device &d, int rows) {
-    auto &peer = *d.peer;
-    forkPeer(d);
-    int vecs = rows * (Vocab / 2) / 8;
-    copyScoresHalf<<<(vecs + 255) / 256, 256, 0, peer.stream>>>(peer.t.scores, d.t.scores, rows);
-    joinPeer(d);
-}
-void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
-    if (d.fqTarget && n == Vocab)
-        return fqLinear(d, x, w, y, m, n, k);
-    densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
 }
 void projectTuring(Device &d, Matrix w, B *x, B *y, int m) {
     if (d.nvTarget)

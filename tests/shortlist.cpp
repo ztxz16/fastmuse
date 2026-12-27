@@ -9,8 +9,8 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
     constexpr int rows = 5;
-    std::vector<float> caps(65536);
-    std::vector<uint16_t> order(65536);
+    std::vector<float> caps(Bf16Values);
+    std::vector<uint16_t> order(Bf16Values);
     buildSamplingTables(caps.data(), order.data());
     std::vector<B> scores(rows * Vocab);
     std::mt19937 rng(42);
