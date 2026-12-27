@@ -18,7 +18,7 @@
     "120": "native"
   },
   "profiles": {
-    "volta": "SM70 FP16 Tensor Cores, INT4 W4A8 DP4A, FP8-block weights and BF16 DFlash2",
+    "volta": "SM70 FP16 Tensor Cores, INT4 W4A8 WMMA prefill and DP4A decode, FP8-block weights and BF16 DFlash2",
     "turing": "FP8 input converted for SM75, W8A8 TP2, INT4 W4A8, NVFP4 W4A16, Q8 and generic GGUF",
     "portable": "FP8 block, INT4 W4A8, NVFP4, head-sharded TP2, tiled and generic GGUF, BF16 prefill on Ampere",
     "native": "FP8 block GEMM and decode, INT4 W4A8, NVFP4, head-sharded TP2, tiled and generic GGUF"

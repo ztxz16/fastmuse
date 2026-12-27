@@ -662,7 +662,8 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #endif
     }
     if (d.draft.loaded())
-        appendDraft(d, m);
+        draftSpans(m, batch.ends, batch.trimDraft ? batch.runs : 0,
+                   [&](int first, int count) { appendDraft(d, count, first); });
     GPU(cudaPeekAtLastError());
 }
 } // namespace fastmuse

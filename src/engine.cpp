@@ -747,8 +747,13 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
     s.send(n, count);
     auto stream = s.d.stream;
     s.replayed = n == count && s.plans[n].graphs[0].replay(stream);
-    if (!s.replayed)
-        target(s.d, n, count, {n > count ? s.host.rows : nullptr, s.host.indices, runs});
+    if (!s.replayed) {
+        AttentionBatch batch{n > count ? s.host.rows : nullptr, s.host.indices, runs};
+        // Prefix reuse can restart inside the prompt. Keep all draft rows in
+        // that mode, and use the untrimmed path for full-cache comparisons.
+        batch.trimDraft = s.d.fqDraft && s.config.window && !s.config.prefix && n > Window;
+        target(s.d, n, count, batch);
+    }
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
                             stream));

@@ -291,6 +291,26 @@ bool testDraftWidths() {
     return choose() == 3;
 }
 bool testLayout() {
+    // The seven-row prefix must not turn into a separate split-K projection.
+    // The second long slot can still drop its expired rows.
+    constexpr int ends[] = {6, 2227, 4572};
+    int calls = 0, first[3]{}, count[3]{};
+    auto collect = [&](int offset, int n) {
+        first[calls] = offset;
+        count[calls++] = n;
+    };
+    draftSpans(4573, ends, 3, collect);
+    if (calls != 2 || first[0] != 0 || count[0] != 2228 || first[1] != 2525 || count[1] != Window)
+        return false;
+    calls = 0;
+    draftSpans(4573, nullptr, 0, collect);
+    if (calls != 1 || first[0] != 0 || count[0] != 4573)
+        return false;
+    constexpr int shortTail[] = {5 * draftTileRows(H * DraftLayers)};
+    calls = 0;
+    draftSpans(shortTail[0] + 1, shortTail, 1, collect);
+    if (calls != 1 || first[0] != 0 || count[0] != shortTail[0] + 1)
+        return false;
     if (httpInputBytes(8192) != (1u << 20) || httpInputBytes(MaxContext) != (16u << 20))
         return false;
     for (int context : {2, 17, 2048, 2049, 8192, 131072, MaxContext}) {

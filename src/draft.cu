@@ -1150,7 +1150,7 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
     w.tiles = space.take<Result>(outputs * Top * tileSlots);
 }
 #if FASTMUSE_SM == 70
-void appendDraft(Device &d, int m) {
+void appendDraft(Device &d, int m, int first) {
     auto &w = d.draft;
     auto &a = d.t;
     if (d.sent) {
@@ -1255,7 +1255,7 @@ void appendDraft(Device &d, int m) {
     if (d.nvDraft)
         draftLinearNVFP4(d, w.fc4, false, w.features, a.proj, m, H, H * DraftLayers, H, nullptr, false);
     else
-        densePair(d, w.features, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
+        densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
     const bool halfKv1 = m > 1 && m <= TuringSmallRows && d.gg.draft == GGLayout::None;
     if (halfKv1)
         normalize832<false, true><<<m, 832, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
@@ -1269,7 +1269,7 @@ void appendDraft(Device &d, int m) {
         else
             dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
         positions<true>
-            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
+            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
     }
 }
 static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool halfIn = false) {
@@ -1471,7 +1471,7 @@ void initDraftTuring() {
     cfg((const void *)draftGroupedMma<32>);
 }
 #endif
-void appendDraft(Device &d, int m) {
+void appendDraft(Device &d, int m, int first) {
     auto &w = d.draft;
     auto &a = d.t;
 #ifdef FASTMUSE_SM75
@@ -1526,14 +1526,14 @@ void appendDraft(Device &d, int m) {
     }
 #else
     if (d.sent)
-        return appendPair(d, m, false);
+        return appendPair(d, m, false, first);
 #endif
-    densePair(d, w.features, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
+    densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
     normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
     for (auto &l : w.layers) {
         dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
         positions<true>
-            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row, w.capacity, 1);
+            <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first, w.capacity, 1);
     }
 }
 static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool packedX = false) {

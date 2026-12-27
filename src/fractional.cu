@@ -1,5 +1,8 @@
 #include "device.cuh"
 #include <cuda_fp16.h>
+#if FASTMUSE_SM == 70
+#include <mma.h>
+#endif
 
 namespace fastmuse {
 namespace fq {
@@ -70,10 +73,10 @@ __device__ __forceinline__ unsigned encode(uint2 a, float scale) {
 }
 // Keep 8 token columns together for each K32 MMA. No target row shares
 // a quantization scale with any other row, including speculative branches.
-template <int K> __global__ void quant(const B *x, uint2 *out, float2 *stats, bool pad) {
+template <int K> __global__ void quant(const B *x, uint2 *out, float2 *stats, int rows) {
     constexpr int G = K / 256, Threads = 512;
     int r = blockIdx.x, lane = threadIdx.x & 31;
-    auto *p = reinterpret_cast<const uint2 *>(x + r * K);
+    auto *p = reinterpret_cast<const uint2 *>(x + min(r, rows - 1) * K);
     constexpr int I = (G + 15) / 16;
     uint2 a[I], b[I];
     float peak = 0.f;
@@ -113,12 +116,10 @@ template <int K> __global__ void quant(const B *x, uint2 *out, float2 *stats, bo
                 stats[g * gridDim.x + r] = make_float2(scale, float(sum));
             int idx = ((r / 8 * G + g) * 8 + lane / 4) * 32 + (r % 8) * 4 + lane % 4;
             out[idx] = make_uint2(u, v);
-#if FASTMUSE_SM >= 75
             // Keep MMA loads coalesced even when the final token tile is incomplete.
-            if (pad && r + 1 == gridDim.x)
+            if (gridDim.x > 1 && r + 1 == gridDim.x)
                 for (int i = 1; i < 8 - r % 8; ++i)
                     out[idx + i * 4] = make_uint2(0, 0);
-#endif
         }
     }
 }
@@ -145,38 +146,91 @@ __device__ __forceinline__ void dot(int4 &c, uint2 w, uint2 x) {
 }
 // A warp reuses each K32 operand across the entire register tile. Keep
 // the grid in column bands so adjacent CTAs reuse the same weight panel.
-template <int R, int C, int X, int Y, bool Gate = false>
+template <int R, int C, int X, int Y, bool Gate = false, int K = 0>
 __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restrict__ x,
-                      const float2 *__restrict__ stats, B *y, int m, int n, int stride, int groups) {
+                      const float2 *__restrict__ stats, B *y, int m, int n, int stride, int g) {
+    const int groups = K ? K / 256 : g;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int row = lane / 4, col = (lane % 4) * 2;
-    int first = (blockIdx.x * Y + warp / X) * R;
+    // Interleave four column tiles per row to reuse the activation panel
+    // without giving up locality across CTAs loading the same weights.
+    unsigned block = blockIdx.x, group = blockIdx.y;
+    if constexpr (!Gate) {
+        if (gridDim.y % 4 == 0) {
+            unsigned index = (group % 4) * gridDim.x + block;
+            block = index / 4;
+            group = group / 4 * 4 + index % 4;
+        }
+    }
+    int first = (block * Y + warp / X) * R;
     constexpr int N = Gate ? C / 2 : C;
-    int column = (blockIdx.y * X + warp % X) * N;
-    auto source = [&](int c) { return min(column + c % N, n / 16 - 1) + (c / N) * (n / 16); };
+    int column = (group * X + warp % X) * N;
+    auto source = [&](int c) {
+        int index = column + c % N;
+        if constexpr (!K || FASTMUSE_SM < 120)
+            index = min(index, n / 16 - 1);
+        return index + (c / N) * (n / 16);
+    };
     if (first * 8 >= m || column * 16 >= n)
         return;
+    static_assert(R == 4);
+    int rows = (m + 31) & ~31;
     float4 acc[C][R]{};
+    // Issue loads for the next 256-element group before correcting
+    // the current partial sums. Wrap to group zero to keep loads in bounds.
+    // The accumulator tile already uses 128 registers. Shorter prefetch
+    // distances limit live operands on the older IMMA backends.
+    constexpr int Ahead = FASTMUSE_SM >= 120 ? 4 : (FASTMUSE_SM >= 80 ? 2 : 3);
+    uint2 headX[Ahead][R], headW[Ahead][C];
+    auto activation = [&](int i, int j, int r) {
+        return __ldg(x + (((first + r) * groups + i) * 8 + j) * 32 + lane);
+    };
+    auto weight = [&](int i, int j, int c) {
+        return __ldg(&weights[source(c) * groups + i].q[j][lane]);
+    };
+    auto prefetch = [&](int i) {
+#pragma unroll
+        for (int j = 0; j < Ahead; ++j) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                headX[j][r] = activation(i, j, r);
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                headW[j][c] = weight(i, j, c);
+        }
+    };
+    prefetch(0);
 #pragma unroll 1
     for (int i = 0; i < groups; i++) {
+        // For GateUp on Blackwell, start the integer MMA at the bit pattern
+        // of 1.5 * 2^23. Every K256 prefix fits within +/-487680, so the
+        // exponent stays fixed and subtracting the bias recovers the exact
+        // signed dot product without an integer-to-float conversion.
+        constexpr bool biased = FASTMUSE_SM >= 120 && Gate;
+        constexpr int bias = 0x4b400000;
         int4 sum[C][R]{};
+        if constexpr (biased) {
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    sum[c][r] = make_int4(bias, bias, bias, bias);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             uint2 z[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                int block = min(first + r, (m - 1) / 8);
-                z[r] = __ldg(x + ((block * groups + i) * 8 + j) * 32 + lane);
-            }
+            for (int r = 0; r < R; ++r)
+                z[r] = j < Ahead ? headX[j][r] : activation(i, j, r);
 #pragma unroll
             for (int c = 0; c < C; ++c) {
-                auto &tile = weights[(source(c) * groups + i)];
-                auto w = __ldg(&tile.q[j][lane]);
+                auto w = j < Ahead ? headW[j][c] : weight(i, j, c);
 #pragma unroll
                 for (int r = 0; r < R; ++r)
                     dot(sum[c][r], w, z[r]);
             }
         }
+        prefetch(i + 1 < groups ? i + 1 : 0);
 #pragma unroll
         for (int c = 0; c < C; ++c) {
             auto &tile = weights[(source(c) * groups + i)];
@@ -184,13 +238,18 @@ __global__ void panel(const FqTile *__restrict__ weights, const uint2 *__restric
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 int t = (first + r) * 8 + col;
-                float p = stats[i * m + min(m - 1, t)].y, q = stats[i * m + min(m - 1, t + 1)].y;
+                float p = stats[i * rows + t].y, q = stats[i * rows + t + 1].y;
                 auto &s = sum[c][r];
                 auto &v = acc[c][r];
-                v.x += (float(s.x) + a.y * p) * a.x;
-                v.y += (float(s.y) + a.y * q) * a.x;
-                v.z += (float(s.z) + b.y * p) * b.x;
-                v.w += (float(s.w) + b.y * q) * b.x;
+                auto value = [](int x) {
+                    if constexpr (biased)
+                        return __int_as_float(x) - __int_as_float(bias);
+                    return float(x);
+                };
+                v.x += (value(s.x) + a.y * p) * a.x;
+                v.y += (value(s.y) + a.y * q) * a.x;
+                v.z += (value(s.z) + b.y * p) * b.x;
+                v.w += (value(s.w) + b.y * q) * b.x;
             }
         }
     }
@@ -284,9 +343,116 @@ __global__ void project(const FqTile *__restrict__ weights, const uint2 *__restr
     }
 }
 #else
-// Volta has DP4A but no INT8 MMA. Split the grouped reduction across
-// warps, and retain a row tile so even long prompts read each code once
-// per tile. The correction is identical to that of the IMMA path.
+// Every input is an integer in [-127,127] or [0,15]. Both operands fit
+// binary16 exactly; FP32 can represent every partial dot product in K256.
+template <bool Activation>
+__device__ __forceinline__ void unpack(__half *dst, unsigned q) {
+    if constexpr (Activation)
+        q ^= 0x80808080u;
+    // Form 1024 + byte in binary16, then remove the exponent bias and
+    // the 128 added by flipping the sign bit of an INT8 activation.
+    unsigned magic = Activation ? 0x64806480 : 0x64006400;
+    auto pair = [&](unsigned v) {
+        auto f = __hsub2(*reinterpret_cast<__half2 *>(&v), *reinterpret_cast<__half2 *>(&magic));
+        return *reinterpret_cast<unsigned *>(&f);
+    };
+    unsigned u = __byte_perm(q, 0x64646464, 0x4140);
+    unsigned v = __byte_perm(q, 0x64646464, 0x4342);
+    *reinterpret_cast<uint2 *>(dst) = make_uint2(pair(u), pair(v));
+}
+template <int R, int C, int Warps>
+__global__ void voltaPanel(const FqTile *__restrict__ weights, const uint2 *__restrict__ x,
+                           const float2 *__restrict__ stats, B *y, int m, int n, int stride, int groups) {
+    using namespace nvcuda::wmma;
+    using Left = fragment<matrix_a, 16, 16, 16, __half, row_major>;
+    using Right = fragment<matrix_b, 16, 16, 16, __half, col_major>;
+    using Acc = fragment<accumulator, 16, 16, 16, float>;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int first = (blockIdx.x * Warps + warp) * R, column = blockIdx.y * C;
+    if (first * 16 >= m)
+        return;
+    constexpr int Pitch = 40;
+    __shared__ __align__(32) __half sh[Warps][C + R][16][Pitch];
+    auto &tile = sh[warp];
+    int row = lane / 4, t = (lane % 4) * 4;
+    float res[C][R][8]{};
+#pragma unroll 1
+    for (int i = 0; i < groups; i++) {
+        Acc prod[C][R];
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                fill_fragment(prod[c][r], 0.f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                auto w = weights[min(column + c, n / 16 - 1) * groups + i].q[j][lane];
+                unpack<false>(&tile[c][row][t], w.x & 0x0f0f0f0fu);
+                unpack<false>(&tile[c][row][t + 16], (w.x >> 4) & 0x0f0f0f0fu);
+                unpack<false>(&tile[c][row + 8][t], w.y & 0x0f0f0f0fu);
+                unpack<false>(&tile[c][row + 8][t + 16], (w.y >> 4) & 0x0f0f0f0fu);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    int block = min((first + r) * 2 + b, (m - 1) / 8);
+                    auto u = x[((block * groups + i) * 8 + j) * 32 + lane];
+                    unpack<true>(&tile[C + r][b * 8 + row][t], u.x);
+                    unpack<true>(&tile[C + r][b * 8 + row][t + 16], u.y);
+                }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < 32; k += 16) {
+                Left a[C];
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+                    load_matrix_sync(a[c], &tile[c][0][k], Pitch);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    Right b;
+                    load_matrix_sync(b, &tile[C + r][0][k], Pitch);
+#pragma unroll
+                    for (int c = 0; c < C; ++c)
+                        mma_sync(prod[c][r], a[c], b, prod[c][r]);
+                }
+            }
+            __syncwarp();
+        }
+        // WMMA fragment locations are architecture dependent. Reuse this
+        // warp's staging area to make each K256 result explicitly row-major.
+        float *s = reinterpret_cast<float *>(&tile[0][0][0]);
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            auto p = params(weights[min(column + c, n / 16 - 1) * groups + i].params[lane / 2]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                store_matrix_sync(s, prod[c][r], 16, mem_row_major);
+                __syncwarp();
+#pragma unroll
+                for (int u = 0; u < 8; u++) {
+                    int rr = (first + r) * 16 + (lane % 2) * 8 + u;
+                    res[c][r][u] += (s[lane * 8 + u] + p.y * stats[i * m + min(rr, m - 1)].y) * p.x;
+                }
+                __syncwarp();
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c)
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                int rr = (first + r) * 16 + (lane % 2) * 8 + u, dst = (column + c) * 16 + lane / 2;
+                if (rr < m && dst < n)
+                    y[rr * stride + dst] = B(res[c][r][u] * stats[rr].x);
+            }
+}
+// Small Volta projections use DP4A to avoid staging a full WMMA tile.
 template <int R, int W>
 __global__ void volta(const FqTile *weights, const uint2 *x, const float2 *stats, B *y, int m, int stride,
                       int groups) {
@@ -373,6 +539,74 @@ __device__ __forceinline__ unsigned codes(unsigned v) {
     auto pair = __hsub2(*reinterpret_cast<__nv_bfloat162 *>(&bits), __float2bfloat162_rn(128.f));
     return *reinterpret_cast<unsigned *>(&pair);
 }
+__device__ __forceinline__ void draftDot(float4 &p, uint2 w, uint4 x) {
+    mmaBF16(p, codes(w.x), codes(w.y), codes(w.x >> 8), codes(w.y >> 8), x.x, x.y);
+    mmaBF16(p, codes(w.x >> 4), codes(w.y >> 4), codes(w.x >> 12), codes(w.y >> 12), x.z, x.w);
+}
+__device__ __forceinline__ void draftAccumulate(float4 &v, float4 p, float2 s, float2 a, float2 b) {
+    v.x += (p.x + s.x * a.y) * a.x;
+    v.y += (p.y + s.y * a.y) * a.x;
+    v.z += (p.z + s.x * b.y) * b.x;
+    v.w += (p.w + s.y * b.y) * b.x;
+}
+// Reuse the same BF16 input for several output channels. Only unpack
+// the current K32 slice, keeping the assistant's weights in INT4.
+template <int R, int C, int X, int Y>
+__global__ void draftPanel(const FqTile *__restrict__ weights, const uint4 *__restrict__ tiles,
+                           const float *__restrict__ sum, B *y, int m, int n, int groups) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, row = lane / 4;
+    int first = (blockIdx.x * Y + warp / X) * R, column = (blockIdx.y * X + warp % X) * C;
+    if (first * 8 >= m || column * 16 >= n)
+        return;
+    float4 acc[C][R]{};
+#pragma unroll 1
+    for (int i = 0; i < groups; ++i) {
+        float4 prod[C][R]{};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint4 x[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int block = min(first + r, (m - 1) / 8);
+                x[r] = __ldg(tiles + ((block * groups + i) * 8 + j) * 32 + lane);
+            }
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                auto w = __ldg(&weights[(min(n / 16 - 1, column + c) * groups + i)].q[j][lane]);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    draftDot(prod[c][r], w, x[r]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            auto &tile = weights[min(n / 16 - 1, column + c) * groups + i];
+            auto a = params(tile.params[row]), b = params(tile.params[row + 8]);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int block = min(first + r, (m - 1) / 8);
+                float2 s = reinterpret_cast<const float2 *>(sum)[(block * groups + i) * 4 + lane % 4];
+                draftAccumulate(acc[c][r], prod[c][r], s, a, b);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            auto v = acc[c][r];
+            int t = (first + r) * 8 + (lane % 4) * 2, dst = (column + c) * 16 + row;
+            if (t < m && dst < n) {
+                y[t * n + dst] = B(v.x);
+                y[t * n + dst + 8] = B(v.z);
+            }
+            if (t + 1 < m && dst < n) {
+                y[(t + 1) * n + dst] = B(v.y);
+                y[(t + 1) * n + dst + 8] = B(v.w);
+            }
+        }
+    }
+}
 template <int R, int W>
 __global__ void draft(const FqTile *__restrict__ weights, const uint4 *__restrict__ tiles,
                       const float *__restrict__ sum, B *y, int m, int n, int groups) {
@@ -390,9 +624,7 @@ __global__ void draft(const FqTile *__restrict__ weights, const uint4 *__restric
             for (int r = 0; r < R; ++r) {
                 int block = min(first + r, (m - 1) / 8);
                 auto x = __ldg(tiles + ((block * groups + i) * 8 + j) * 32 + lane);
-                mmaBF16(prod[r], codes(w.x), codes(w.y), codes(w.x >> 8), codes(w.y >> 8), x.x, x.y);
-                mmaBF16(prod[r], codes(w.x >> 4), codes(w.y >> 4), codes(w.x >> 12), codes(w.y >> 12), x.z,
-                        x.w);
+                draftDot(prod[r], w, x);
             }
         }
         auto a = params(tile.params[row]), b = params(tile.params[row + 8]);
@@ -400,11 +632,7 @@ __global__ void draft(const FqTile *__restrict__ weights, const uint4 *__restric
         for (int r = 0; r < R; r++) {
             int block = min(first + r, (m - 1) / 8);
             float2 s = reinterpret_cast<const float2 *>(sum)[(block * groups + i) * 4 + lane % 4];
-            auto &v = acc[r];
-            v.x += (prod[r].x + s.x * a.y) * a.x;
-            v.y += (prod[r].y + s.y * a.y) * a.x;
-            v.z += (prod[r].z + s.x * b.y) * b.x;
-            v.w += (prod[r].w + s.y * b.y) * b.x;
+            draftAccumulate(acc[r], prod[r], s, a, b);
         }
     }
     finishMma<W>(acc, m, [&](int r, int c, float v) { y[r * n + c] = B(v); });
@@ -417,14 +645,18 @@ void fqDraftLinear(Device &d, const B *input, const void *weights, B *y, int m, 
             "Invalid INT4 draft projection");
     auto w = static_cast<const FqTile *>(weights);
     int g = k / 256;
-    int limit = int(BlasBytes / (2 * k + g * sizeof(float))) / 32 * 32;
+    int limit = draftTileRows(k);
     for (int base = 0; base < m; base += limit) {
         int rows = std::min(m - base, limit);
         int blocks = (rows + 7) / 8;
         auto *x = static_cast<uint4 *>(d.t.blasSpace);
         auto *sum = reinterpret_cast<float *>(x + blocks * k);
         fq::prepareDraft<<<dim3(g, blocks), 256, 0, d.stream>>>(input + base * k, x, sum, rows, g);
-        if (rows <= 8)
+        if (rows >= DraftPanelMin) {
+            constexpr int R = 3, C = 4, X = 1, Y = 2;
+            dim3 grid((blocks + R * Y - 1) / (R * Y), (n / 16 + C * X - 1) / (C * X));
+            fq::draftPanel<R, C, X, Y><<<grid, X * Y * 32, 0, d.stream>>>(w, x, sum, y + base * n, rows, n, g);
+        } else if (rows <= 8)
             fq::draft<1, 8><<<dim3(n / 16, blocks), 256, 0, d.stream>>>(w, x, sum, y + base * n, rows, n, g);
         else if (rows <= 16)
             fq::draft<2, 8><<<dim3(n / 16, 1), 256, 0, d.stream>>>(w, x, sum, y + base * n, rows, n, g);
@@ -456,22 +688,23 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
     if (!stride)
         stride = n;
     // A half-width GateUp output is consumed directly by the Down projection.
-    require(stride >= n || (FASTMUSE_SM >= 75 && n == 2 * F && stride == F), "Invalid INT4 output stride");
+    require(stride >= n || (FASTMUSE_SM >= 75 && k == H && n == 2 * F && stride == F), "Invalid INT4 output stride");
     int limit = int(BlasBytes / (k + g * sizeof(float2))) / 32 * 32;
     for (int base = 0; base < m; base += limit) {
         int rows = std::min(m - base, limit);
+        // Pad a prefill tile by repeating the final input row. Its masked
+        // columns never leave the kernel. Keep decode and verification compact.
+        bool panel = FASTMUSE_SM >= 75 && (rows > 64 || stride < n);
+        int count = panel ? (rows + 31) & ~31 : rows;
         auto *x = static_cast<uint2 *>(d.t.blasSpace);
-        auto *stats = reinterpret_cast<float2 *>(x + ((rows + 7) / 8) * k);
+        auto *stats = reinterpret_cast<float2 *>(x + ((count + 7) / 8) * k);
         auto *src = input + base * k;
-        // The single-token kernel broadcasts column zero. A fused GateUp
-        // panel may still have one row left at the end of a long prompt.
-        bool pad = rows > 1 || stride < n;
         if (k == H)
-            fq::quant<H><<<rows, 512, 0, d.stream>>>(src, x, stats, pad);
+            fq::quant<H><<<count, 512, 0, d.stream>>>(src, x, stats, rows);
         else if (k == F)
-            fq::quant<F><<<rows, 512, 0, d.stream>>>(src, x, stats, pad);
+            fq::quant<F><<<count, 512, 0, d.stream>>>(src, x, stats, rows);
         else
-            fq::quant<Q><<<rows, 512, 0, d.stream>>>(src, x, stats, pad);
+            fq::quant<Q><<<count, 512, 0, d.stream>>>(src, x, stats, rows);
 #if FASTMUSE_SM >= 75
         auto launch = [&](auto r, auto a) {
             constexpr int R = decltype(r)::value, W = decltype(a)::value;
@@ -479,8 +712,11 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
                 w, x, stats, y + base * stride, rows, stride, g);
         };
         if (n == 2 * F && stride == F) {
-            dim3 blocks((rows + 63) / 64, F / 64);
-            fq::panel<4, 4, 2, 2, true>
+            // Blackwell reuses one input tile across all four GateUp warps.
+            constexpr int X = FASTMUSE_SM >= 120 ? 4 : 2, Y = 4 / X;
+            static_assert(F % (32 * X) == 0);
+            dim3 blocks((rows + 32 * Y - 1) / (32 * Y), F / (32 * X));
+            fq::panel<4, 4, X, Y, true, H>
                 <<<blocks, 128, 0, d.stream>>>(w, x, stats, y + base * stride, rows, F, stride, g);
         } else if (rows == 1)
             fq::project<1, 8, true><<<n / 16, 256, 0, d.stream>>>(w, x, stats, y + base * stride, 1, stride, g);
@@ -493,11 +729,32 @@ void fqLinear(Device &d, const B *input, const void *weights, B *y, int m, int n
         else {
             constexpr int R = 4, C = 4, X = 2, Y = 2;
             dim3 blocks((rows + R * Y * 8 - 1) / (R * Y * 8), (n + C * X * 16 - 1) / (C * X * 16));
-            fq::panel<R, C, X, Y>
-                <<<blocks, X * Y * 32, 0, d.stream>>>(w, x, stats, y + base * stride, rows, n, stride, g);
+            auto run = [&](auto width) {
+                constexpr int K = decltype(width)::value;
+                fq::panel<R, C, X, Y, false, K>
+                    <<<blocks, X * Y * 32, 0, d.stream>>>(w, x, stats, y + base * stride, rows, n, stride, g);
+            };
+#if FASTMUSE_SM >= 120
+            // Specialize the three full-width projection shapes. Keep the
+            // clamped column loads for uneven shards and the vocabulary.
+            if (n % (C * 16) == 0) {
+                if (k == H)
+                    run(std::integral_constant<int, H>{});
+                else if (k == Q)
+                    run(std::integral_constant<int, Q>{});
+                else
+                    run(std::integral_constant<int, F>{});
+            } else
+#endif
+                run(std::integral_constant<int, 0>{});
         }
 #else
-        if (rows == 1)
+        if (rows > 64) {
+            constexpr int R = 2, C = 4, W = 2;
+            dim3 grid((rows + 16 * R * W - 1) / (16 * R * W), (n / 16 + C - 1) / C);
+            fq::voltaPanel<R, C, W><<<grid, W * 32, 0, d.stream>>>(w, x, stats, y + base * stride, rows, n,
+                                                                   stride, g);
+        } else if (rows == 1)
             fq::volta<1, 8>
                 <<<dim3(rows, n / 16), 256, 0, d.stream>>>(w, x, stats, y + base * stride, rows, stride, g);
         else if (rows <= 16)

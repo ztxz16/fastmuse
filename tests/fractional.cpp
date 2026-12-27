@@ -5,8 +5,8 @@
 #include <vector>
 using namespace fastmuse;
 
-static void checkMatrix(int k) {
-    constexpr int n = 32, maxRows = 129;
+static void checkMatrix(int k, int n) {
+    constexpr int maxRows = 129;
     const int groups = k / 256;
     size_t count = size_t(n) * k;
     std::vector<uint8_t> raw(count / 2 + count / 64);
@@ -35,7 +35,7 @@ static void checkMatrix(int k) {
     GPU(cudaMemcpy(buf, raw.data(), raw.size(), cudaMemcpyHostToDevice));
     GPU(cudaMemcpy(x, in.data(), in.size() * sizeof(B), cudaMemcpyHostToDevice));
     loadFqTiles(buf, w, groups, n, false, nullptr);
-    std::vector<B> ref(out.size());
+    std::vector<B> ref(out.size()), panel(out.size());
     for (int r = 0; r < maxRows; ++r) {
         float peak = 0;
         for (int j = 0; j < k; ++j)
@@ -45,11 +45,22 @@ static void checkMatrix(int k) {
         for (int j = 0; j < k; ++j)
             a[j] = std::clamp(int(std::nearbyint(float(in[r * k + j]) / scale)), -127, 127);
         for (int i = 0; i < n; ++i) {
+            // Use an integer K256 reference independent of MMA and of the
+            // physical order of the packed GPU tile, including on Volta.
             double v = 0;
-            for (int j = 0; j < k; ++j) {
-                int idx = i * k + j;
-                v += double(code(idx) + float(z[idx / 256])) * float(s[idx / 256]) * a[j] * scale;
+            float corrected = 0;
+            for (int g = 0; g < groups; ++g) {
+                int dot = 0, sum = 0, id = i * groups + g;
+                for (int j = 0; j < 256; ++j) {
+                    int x = a[g * 256 + j];
+                    dot += code(id * 256 + j) * x;
+                    sum += x;
+                }
+                float offset = float(z[id]), factor = float(s[id]);
+                v += (double(dot) + double(offset) * sum) * factor * scale;
+                corrected = std::fma(std::fma(offset, float(sum), float(dot)), factor, corrected);
             }
+            panel[r * n + i] = B(corrected * scale);
             ref[r * n + i] = B(float(v));
         }
     }
@@ -57,6 +68,11 @@ static void checkMatrix(int k) {
         fqLinear(d, x, w, y, m, n, k);
         GPU(cudaMemcpy(out.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
         for (int j = 0; j < m * n; ++j) {
+            if (m > 64 && float(out[j]) != float(panel[j])) {
+                std::fprintf(stderr, "INT4 panel mismatch k=%d m=%d index=%d got=%g ref=%g\n", k, m, j,
+                             float(out[j]), float(panel[j]));
+                std::exit(1);
+            }
             float v = float(ref[j]);
             if (!(std::abs(float(out[j]) - v) <= .008f * std::abs(v) + .00015f)) {
                 fprintf(stderr, "FQ4 mismatch k=%d m=%d index=%d got=%g ref=%g\n", k, m, j, float(out[j]), v);
@@ -64,6 +80,40 @@ static void checkMatrix(int k) {
             }
         }
     }
+#if FASTMUSE_SM >= 120
+    if (k == H && n == 64) {
+        // Exercise the biased K256 accumulators in the fused GateUp kernel.
+        // Repeat the verified weight tile, rotating the up projection by n/2.
+        FqTile *gate;
+        B *mid;
+        constexpr int m = 65;
+        size_t bytes = raw.size();
+        GPU(cudaMalloc(&gate, bytes * (2 * F / n)));
+        GPU(cudaMalloc(&mid, m * F * sizeof(B)));
+        for (int i = 0; i < 2 * F / n; ++i) {
+            int half = (n / 32) * groups;
+            auto *dst = gate + i * 2 * half;
+            int shift = i < F / n ? 0 : half;
+            GPU(cudaMemcpy(dst, w + shift, bytes / 2, cudaMemcpyDeviceToDevice));
+            GPU(cudaMemcpy(dst + half, w + half - shift, bytes / 2, cudaMemcpyDeviceToDevice));
+        }
+        fqLinear(d, x, gate, mid, m, 2 * F, H, F);
+        std::vector<B> result(m * F);
+        GPU(cudaMemcpy(result.data(), mid, result.size() * sizeof(B), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < m * F; ++i) {
+            auto *row = panel.data() + i / F * n;
+            float g = float(row[i % n]), up = float(row[(i + n / 2) % n]);
+            B expected = B((g / (1.f + std::exp(-g))) * up);
+            if (float(result[i]) != float(expected)) {
+                std::fprintf(stderr, "INT4 GateUp mismatch at %d, got=%g ref=%g\n", i, float(result[i]),
+                             float(expected));
+                std::exit(1);
+            }
+        }
+        GPU(cudaFree(mid));
+        GPU(cudaFree(gate));
+    }
+#endif
     // Moving an anchor into a verification row must preserve its rounding.
     for (int r = 1; r < 16; ++r)
         GPU(cudaMemcpy(x + r * k, x, k * sizeof(B), cudaMemcpyDeviceToDevice));
@@ -98,7 +148,7 @@ static void checkMatrix(int k) {
 #if FASTMUSE_SM >= 80
     // W4A16 must use the original activations, not their INT8 approximation.
     loadFqTiles(buf, w, groups, n, true, nullptr);
-    for (int m : {3, 16, 33}) {
+    for (int m : {3, 16, 33, 65, 97}) {
         fqDraftLinear(d, x, w, y, m, n, k);
         GPU(cudaMemcpy(out.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
         for (int r = 0; r < m; ++r) {
@@ -128,6 +178,11 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
     for (int k : {H, F, Q})
-        checkMatrix(k);
+        checkMatrix(k, 64);
+    checkMatrix(H, 32);
+#if FASTMUSE_SM >= 75
+    // Four column tiles and an incomplete final row tile.
+    checkMatrix(Q, 512);
+#endif
     return 0;
 }

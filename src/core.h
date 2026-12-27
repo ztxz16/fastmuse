@@ -183,6 +183,7 @@ struct AttentionBatch {
     int runs = 0;
     int width = 1;
     bool decode = false;
+    bool trimDraft = false;
 };
 struct Device {
     GGWeights gg;
@@ -296,7 +297,6 @@ struct Allocation {
         used = 0;
     }
 };
-constexpr size_t BlasBytes = 32u << 20;
 // Keep the long-prompt dispatch threshold in sync with the pre-seal warmup.
 #if FASTMUSE_SM == 75
 constexpr int AttentionPrefillMin = 128;
@@ -552,7 +552,7 @@ void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const 
 void warmPair(Device &, int, bool);
 #endif
 void encodeFrame(Device &, int, int, int, int);
-void appendDraft(Device &, int);
+void appendDraft(Device &, int, int);
 void propose(Device &, int, int);
 void draftPlan(Device &, Allocation &, const Layout &);
 void target(Device &, int rows, int outputs, AttentionBatch batch);

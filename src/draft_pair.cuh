@@ -19,11 +19,12 @@ static void draftOutput(Device &d, B *left, B *right, B *w, B *otherW, int m, in
     joinPeer(d);
 }
 
-static void appendPair(Device &d, int m, bool warm) {
+static void appendPair(Device &d, int m, bool warm, int first = 0) {
     auto &p = *d.peer;
     auto &w = d.draft;
     forkPeer(d);
-    draftOutput(d, w.features, p.draft.features, w.fc, w.otherFc, m, H * DraftLayers);
+    const size_t offset = size_t(first) * DraftLayers * H;
+    draftOutput(d, w.features + offset, p.draft.features + offset, w.fc, w.otherFc, m, H * DraftLayers);
     if (!warm)
         normalize<><<<m, 512, 0, d.stream>>>(d.t.proj, w.hiddenNorm, d.t.x, 0, p.t.x);
     auto run = [&](Device &r, bool right) {
@@ -32,7 +33,7 @@ static void appendPair(Device &d, int m, bool warm) {
             dense(r, r.t.x, right ? l.otherKv() : l.kv(), r.t.packed, m, DraftKV, H);
             if (!warm)
                 positions<true, true><<<dim3(m, 2), 128, 0, r.stream>>>(
-                    r.t.packed, nullptr, l.knorm, r.draft.layers[i].cache, r.t.row, w.capacity, 1);
+                    r.t.packed, nullptr, l.knorm, r.draft.layers[i].cache, r.t.row + first, w.capacity, 1);
         }
     };
     forkPeer(d);

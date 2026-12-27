@@ -31,6 +31,38 @@ constexpr int bucket(int rows) {
     return size;
 }
 
+constexpr size_t BlasBytes = 32u << 20;
+constexpr int draftTileRows(int k) {
+    return int(BlasBytes / (2 * k + (k / 256) * sizeof(float))) / 32 * 32;
+}
+constexpr int DraftPanelMin = 65;
+// A short final tile splits K across warps. Do not move a retained row
+// between that reduction and the serial per-group prefill reduction.
+constexpr bool draftPanelOnly(int rows) {
+    auto wide = [rows](int k) { return (rows - 1) % draftTileRows(k) + 1 >= DraftPanelMin; };
+    return wide(H * DraftLayers) && wide(H);
+}
+
+// Draft KV is projected independently from each target row. With forward-only
+// appends, no future draft query needs more than the tail of each slot. The
+// validated ends are inclusive. A zero run count keeps the entire batch.
+template <class Emit> void draftSpans(int rows, const int *ends, int runs, Emit emit) {
+    int first = 0, begin = 0;
+    if (runs && draftPanelOnly(rows)) {
+        for (int i = 0; i < runs; ++i) {
+            int end = ends[i] + 1, tail = end - Window;
+            if (tail > begin && (begin == first || draftPanelOnly(begin - first)) &&
+                draftPanelOnly(rows - tail)) {
+                if (first < begin)
+                    emit(first, begin - first);
+                first = tail;
+            }
+            begin = end;
+        }
+    }
+    emit(first, rows - first);
+}
+
 // The CLI, HTTP prefix cache and FastLLM Hub must agree on the amount of history
 // that survives a batched append. Depth excludes the anchor. Zero disables drafting.
 struct Layout {
