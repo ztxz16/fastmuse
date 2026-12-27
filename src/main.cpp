@@ -24,12 +24,15 @@ int number(std::string_view text, int lo, int hi) {
     return n;
 }
 void usage() {
-    puts("fastmuse MODEL [--mmproj FILE] [--prompt TEXT | --prompt-file FILE] [--chat] [--tokens N]\n"
+    puts("fastmuse MODEL [--prompt TEXT | --prompt-file FILE] [--chat] [--tokens N]\n"
          "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
-         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--image FILE | --video FILE] [--media N] "
-         "[--serve PORT] [--model-name ID]\n"
+         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids]\n"
+#ifndef _WIN32
+         "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] "
+#endif
+         "    [--serve PORT] [--model-name ID]\n"
          "fastmuse --hub-help    Show FastLLM Hub CLI options and planning commands");
 }
 } // namespace
@@ -126,6 +129,10 @@ int main(int argc, char **argv) try {
         else
             throw std::runtime_error("Unknown option: " + std::string(flag));
     }
+#ifdef _WIN32
+    if (mediaFile || c.mmproj || c.media)
+        throw std::runtime_error("This Windows build supports text inference only");
+#endif
     if (promptFile) {
         if (hasPrompt || port)
             throw std::runtime_error("--prompt-file cannot be combined with --prompt or --serve");

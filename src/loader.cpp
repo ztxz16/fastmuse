@@ -7,6 +7,9 @@
 #include <cstring>
 #include <map>
 #include <deque>
+#ifdef GetObject
+#undef GetObject // Windows GDI macro conflicts with rapidjson::Value::GetObject.
+#endif
 
 namespace fastmuse {
 namespace {

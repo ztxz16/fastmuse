@@ -227,7 +227,7 @@ template <Type T> void launch(Device &d, const uint8_t *w, B *x, Output out, int
                     <<<dim3(k / 256, blocks * R), 256, 0, d.stream>>>(x, packed, sums, count, k);
             auto dot = [&](auto warps) {
                 constexpr int W = decltype(warps)::value;
-                mul<T, W, R><<<dim3(n / 16, blocks), W * 32, 0, d.stream>>>(
+                mul<T, W, decltype(size)::value><<<dim3(n / 16, blocks), W * 32, 0, d.stream>>>(
                     weights, R == 1 ? x : packed, reinterpret_cast<const float2 *>(sums), out, k, count);
             };
             // Partition K identically for ordinary and speculative batches.

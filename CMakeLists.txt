@@ -13,14 +13,19 @@ find_package(Threads REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_path(PCRE_INCLUDE pcre2.h REQUIRED)
 find_path(RAPIDJSON_INCLUDE rapidjson/document.h REQUIRED)
-find_library(PCRE NAMES pcre2-8 libpcre2-8.so.0 REQUIRED)
+find_library(PCRE NAMES pcre2-8 libpcre2-8.so.0 pcre2-8-static REQUIRED)
+if(MSVC)
+    include(cmake/Windows.cmake)
+endif()
 set(FASTMUSE_ARCH 120a CACHE STRING "CUDA architecture (70, 75, 80, 86, 89, 90 or 120a)")
 set(CUTLASS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass" CACHE PATH "CUTLASS 4.1.0")
 add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_${FASTMUSE_ARCH}>
                     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 add_library(blockwise INTERFACE)
-if(FASTMUSE_ARCH MATCHES "^(80|86|89|90)$")
-    add_compile_definitions(FASTMUSE_SM=${FASTMUSE_ARCH} FASTMUSE_PORTABLE)
+if(FASTMUSE_ARCH MATCHES "^(80|86|89|90)$" OR (MSVC AND FASTMUSE_ARCH STREQUAL "120a"))
+    # Windows uses the portable cuBLASLt path instead of CUTLASS SM120a tiles.
+    string(REGEX REPLACE "a$" "" _sm "${FASTMUSE_ARCH}")
+    add_compile_definitions(FASTMUSE_SM=${_sm} FASTMUSE_PORTABLE)
     set(linear src/dense.cpp src/nvlinear.cu)
 elseif(FASTMUSE_ARCH STREQUAL "70")
     # Shared SM7x sampling and P2P graph plumbing. Volta has its own KV layout and MMA kernels.
@@ -47,7 +52,9 @@ endif()
 
 add_library(firewall OBJECT src/guard.cpp)
 target_include_directories(firewall PUBLIC include)
-fastllm_runtime_guard(firewall)
+if(NOT WIN32)
+    fastllm_runtime_guard(firewall)
+endif()
 add_library(fastmuse_core STATIC
     src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
     src/cpu.cpp ${linear}
@@ -55,7 +62,10 @@ add_library(fastmuse_core STATIC
 )
 target_include_directories(fastmuse_core PUBLIC include PRIVATE ${PCRE_INCLUDE})
 target_include_directories(fastmuse_core SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
-set(FASTMUSE_FLASHINFER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer" CACHE PATH
+if(NOT MSVC)
+    set(_flashinfer "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer")
+endif()
+set(FASTMUSE_FLASHINFER_DIR "${_flashinfer}" CACHE PATH
     "FlashInfer include/flashinfer directory (empty to disable)")
 if(FASTMUSE_FLASHINFER_DIR AND NOT FASTMUSE_ARCH MATCHES "^(70|75)$")
     if(NOT EXISTS "${FASTMUSE_FLASHINFER_DIR}/attention/prefill.cuh")
@@ -76,12 +86,21 @@ add_library(fastmuse_runtime INTERFACE)
 target_link_libraries(fastmuse_runtime INTERFACE fastmuse_core firewall $<TARGET_OBJECTS:firewall>)
 add_library(FastMuse::runtime ALIAS fastmuse_runtime)
 
-add_executable(fastmuse src/main.cpp src/server.cpp src/media.cpp)
+add_executable(fastmuse src/main.cpp src/server.cpp)
+if(WIN32)
+    target_link_libraries(fastmuse PRIVATE ws2_32)
+else()
+    target_sources(fastmuse PRIVATE src/media.cpp)
+endif()
 target_link_libraries(fastmuse PRIVATE FastMuse::runtime fastllm::host)
 target_include_directories(fastmuse SYSTEM PRIVATE ${RAPIDJSON_INCLUDE})
-option(FASTMUSE_NATIVE_CPU "Optimize the CPU path for the build host" ON)
-set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS
-    "$<$<AND:$<BOOL:${FASTMUSE_NATIVE_CPU}>,$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>>:-march=native>;-fno-math-errno")
+if(MSVC)
+    set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS "/openmp:experimental")
+else()
+    option(FASTMUSE_NATIVE_CPU "Optimize the CPU path for the build host" ON)
+    set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS
+        "$<$<AND:$<BOOL:${FASTMUSE_NATIVE_CPU}>,$<NOT:$<BOOL:${FASTLLM_PORTABLE}>>>:-march=native>;-fno-math-errno")
+endif()
 
 install(TARGETS fastmuse RUNTIME DESTINATION bin)
 install(FILES README.md LICENSE NOTICE DESTINATION share/doc/fastmuse)
@@ -160,6 +179,10 @@ if(BUILD_TESTING)
     if(FASTMUSE_MODEL)
         add_test(NAME runtime COMMAND test_runtime "${FASTMUSE_MODEL}")
     endif()
+endif()
+
+# Allocation interception and the driver audit require glibc and fork().
+if(BUILD_TESTING AND NOT WIN32)
     add_executable(test_guard tests/guard.cpp)
     target_link_libraries(test_guard PRIVATE firewall Threads::Threads)
     target_compile_options(test_guard PRIVATE -fno-builtin)

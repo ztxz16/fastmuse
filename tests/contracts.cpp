@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <random>
 using namespace fastmuse;
 
 namespace {
@@ -38,12 +39,21 @@ bool testDraftLogits() {
     return true;
 }
 
+std::filesystem::path tempDir() {
+    const auto root = std::filesystem::temp_directory_path();
+    std::random_device random;
+    for (int i = 0; i < 16; ++i) {
+        auto path = root / ("fastmuse-" + std::to_string(random()));
+        if (std::filesystem::create_directory(path))
+            return path;
+    }
+    throw std::runtime_error("Cannot create test directory");
+}
+
 bool testDraftConfig() {
     using namespace fastmuse::meta;
-    char path[] = "/tmp/fastmuse-draft-XXXXXX";
-    if (!mkdtemp(path))
-        return false;
-    const auto file = std::filesystem::path(path) / "config.json";
+    const auto path = tempDir();
+    const auto file = path / "config.json";
     auto write = [&](int context, const char *eos) {
         std::ofstream(file) << R"({"max_position_embeddings":)" << context << R"(,"eos_token_id":)" << eos
                             << R"(,"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":5,
@@ -148,9 +158,6 @@ bool testMetadata() {
 // Exercise the file reader without downloading weights or requiring a GPU.
 bool testGGUF() {
     namespace fs = std::filesystem;
-    char path[] = "/tmp/fastmuse-gguf-XXXXXX";
-    if (!mkdtemp(path))
-        return false;
     struct Files {
         fs::path dir;
         fs::path a = dir / "tiny-00001-of-00002.gguf", b = dir / "tiny-00002-of-00002.gguf";
@@ -162,7 +169,7 @@ bool testGGUF() {
             fs::remove(draft);
             fs::remove(dir);
         }
-    } files{path};
+    } files{tempDir()};
     auto shard = [&](int part, uint32_t type = 8, uint64_t width = 32, uint64_t offset = 0) {
         std::ofstream out(part ? files.b : files.a, std::ios::binary);
         auto put = [&](auto value) { out.write(reinterpret_cast<const char *>(&value), sizeof(value)); };
@@ -204,11 +211,13 @@ bool testGGUF() {
     if (!rejects([&] { gguf::resolve(files.dir); }))
         return false;
     fs::remove(files.single);
-    gguf::Reader reader(gguf::resolve(files.dir));
-    const auto &a = reader.tensor("a", {16, 32}), &b = reader.tensor("b", {16, 32});
-    if (a.fd == b.fd || a.type != gguf::Q8_0 || b.bytes != 16 * 34 || b.offset % 32 ||
-        !rejects([&] { reader.tensor("a", {32, 16}); }) || !rejects([&] { gguf::Reader wrong(files.b); }))
-        return false;
+    {
+        gguf::Reader reader(gguf::resolve(files.dir));
+        const auto &a = reader.tensor("a", {16, 32}), &b = reader.tensor("b", {16, 32});
+        if (a.fd == b.fd || a.type != gguf::Q8_0 || b.bytes != 16 * 34 || b.offset % 32 ||
+            !rejects([&] { reader.tensor("a", {32, 16}); }) || !rejects([&] { gguf::Reader wrong(files.b); }))
+            return false;
+    }
     auto bad = [&] { return rejects([&] { gguf::Reader invalid(files.a); }); };
     fs::resize_file(files.b, fs::file_size(files.b) - 1);
     if (!bad())
@@ -221,9 +230,11 @@ bool testGGUF() {
         return false;
     for (auto t : {gguf::Q4_K, gguf::Q6_K, gguf::IQ1_M, gguf::IQ3_S, gguf::F16, gguf::BF16, gguf::F32}) {
         shard(1, t, 256);
-        gguf::Reader mixed(files.a);
-        if (mixed.tensor("b", {16, 256}).bytes != 16 * gguf::rowBytes(t, 256))
-            return false;
+        {
+            gguf::Reader mixed(files.a);
+            if (mixed.tensor("b", {16, 256}).bytes != 16 * gguf::rowBytes(t, 256))
+                return false;
+        }
         fs::resize_file(files.b, fs::file_size(files.b) - 1);
         if (!bad())
             return false;

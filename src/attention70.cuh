@@ -1567,9 +1567,9 @@ void runVoltaGroup(Device &d, Layer &layer, B *tail, int m, bool local, B *out, 
     int limit = groups <= 4 ? 64 : groups <= 8 ? 48 : groups < 256 ? std::max(2, 384 / groups) : 1;
     // Target 256 CTAs in total for one long-context decode token.
     // Bound the graph grid by the existing partial workspace and cache capacity.
-    constexpr int LongSplits = 256 / Heads;
+    using LongSplits = std::integral_constant<int, 256 / Heads>;
     if (m == 1 && !local && capacity > 8192)
-        limit = std::min(LongSplits, (capacity + 127) / 128);
+        limit = std::min(LongSplits::value, (capacity + 127) / 128);
     int splits = std::min(slots, limit);
     if (splits <= 1) {
         if constexpr (Heads == 1) {
@@ -1618,7 +1618,7 @@ void runVoltaGroup(Device &d, Layer &layer, B *tail, int m, bool local, B *out, 
         first, second, halfOut);
     auto merge = [&](auto threads) {
         constexpr int Warps = decltype(threads)::value;
-        constexpr int Limit = Warps == 16 ? LongSplits : 64;
+        constexpr int Limit = Warps == 16 ? LongSplits::value : 64;
         int blocks = groups * 16 + receive.blocks(m, Warps * 32);
         voltaMerge<Heads, Warps, Limit><<<blocks, Warps * 32, 0, d.stream>>>(
             a.packed, out, mirror, a.partial, stats, a.row, m, local, splits, per, first, second, halfOut,

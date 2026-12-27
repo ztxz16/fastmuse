@@ -3,13 +3,9 @@
 #include "chat.h"
 #include <algorithm>
 #include <array>
-#include <arpa/inet.h>
+#include "http_socket.h"
 #include <csignal>
-#include <cerrno>
 #include <cstdio>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <vector>
 
 namespace fastmuse::http {
@@ -26,7 +22,8 @@ constexpr View eot = "<|eot|>", eom = "<|eom|>", message = "<|message|>";
 enum Phase { Reading, Prefill, Decode, Sending };
 enum Channel { Recipient, Reasoning, Answer, Tool };
 struct Client {
-    int fd = -1, slot = -1;
+    net::Socket fd = net::invalid;
+    int slot = -1;
     Phase phase = Reading;
     Channel channel = Recipient;
     Buffer in, out, text, reason, route, tool;
@@ -44,7 +41,7 @@ struct Client {
         route.allocate(1024);
         tool.allocate(MiB);
     }
-    void reset(int socket) {
+    void reset(net::Socket socket) {
         in.clear();
         out.clear();
         text.clear();
@@ -164,7 +161,7 @@ struct Server {
     Engine engine;
     Media media;
     View model;
-    int listener = -1;
+    net::Socket listener = net::invalid;
     fhv1::Meter meter;
     fhv1::Sample metrics;
     fhv1::Json snapshot;
@@ -192,8 +189,8 @@ struct Server {
             metrics.accepted = metrics.proposed = 0;
     }
     ~Server() {
-        if (listener >= 0)
-            close(listener);
+        if (listener != net::invalid)
+            net::close(listener);
     }
     void release(Client &x) {
         if (x.active) {
@@ -201,9 +198,9 @@ struct Server {
             slots[x.slot] = nullptr;
             x.active = false;
         }
-        if (x.fd >= 0)
-            close(x.fd);
-        x.fd = -1;
+        if (x.fd != net::invalid)
+            net::close(x.fd);
+        x.fd = net::invalid;
     }
     void done(Client &x, bool eos) {
         calls.clear();
@@ -392,13 +389,13 @@ struct Server {
         if (x.phase != Reading) {
             char b;
             auto n = recv(x.fd, &b, 1, MSG_PEEK);
-            if (n == 0 || n > 0 || errno != EAGAIN)
+            if (n >= 0 || !net::retry())
                 release(x);
             return;
         }
         auto &in = x.in;
-        auto n = recv(x.fd, in.p.get() + in.n, in.cap - in.n, 0);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        auto n = recv(x.fd, in.p.get() + in.n, int(in.cap - in.n), 0);
+        if (n < 0 && net::retry())
             return;
         if (n <= 0) {
             release(x);
@@ -431,11 +428,11 @@ struct Server {
             header.remove_prefix(first + 2);
             first = header.find("\r\n");
             auto v = header.substr(0, first);
-            if (v.size() >= 18 && !strncasecmp(v.data(), "transfer-encoding:", 18)) {
+            if (v.size() >= 18 && net::equal(v.data(), "transfer-encoding:", 18)) {
                 x.error(400);
                 return;
             }
-            if (v.size() >= 15 && !strncasecmp(v.data(), "content-length:", 15)) {
+            if (v.size() >= 15 && net::equal(v.data(), "content-length:", 15)) {
                 if (hasLength) {
                     x.error(400);
                     return;
@@ -460,11 +457,11 @@ struct Server {
         handle(x, line.substr(0, version), in.p.get() + at + 4, size);
     }
     void flush(Client &x, Clock::time_point now) {
-        if (x.fd < 0 || x.sent >= x.out.n)
+        if (x.fd == net::invalid || x.sent >= x.out.n)
             return;
-        auto n = send(x.fd, x.out.p.get() + x.sent, x.out.n - x.sent, MSG_NOSIGNAL);
+        auto n = send(x.fd, x.out.p.get() + x.sent, int(x.out.n - x.sent), net::sendFlags);
         if (n <= 0) {
-            if (n == 0 || (errno != EAGAIN && errno != EINTR))
+            if (n == 0 || !net::retry())
                 release(x);
             return;
         }
@@ -481,17 +478,18 @@ struct Server {
         events[0] = {listener, POLLIN, 0};
         int i = 1;
         for (auto &x : clients) {
-            events[i++] = {x.fd, short(POLLIN | (x.out.n > x.sent ? POLLOUT : 0)), 0};
+            if (x.fd != net::invalid)
+                events[i++] = {x.fd, short(POLLIN | (x.out.n > x.sent ? POLLOUT : 0)), 0};
         }
-        int rc = poll(events.data(), events.size(), busy ? 0 : 200);
+        int rc = net::poll(events.data(), i, busy ? 0 : 200);
         if (rc < 0)
             return false;
         auto now = Clock::now();
-        for (size_t j = 0; j < clients.size(); j++) {
-            auto &x = clients[j];
-            if (x.fd < 0)
+        i = 1;
+        for (auto &x : clients) {
+            if (x.fd == net::invalid)
                 continue;
-            auto f = events[j + 1].revents;
+            auto f = events[i++].revents;
             if ((f & (POLLERR | POLLHUP)) ||
                 ((x.phase == Reading || x.phase == Sending) && now - x.touched > std::chrono::seconds(60))) {
                 release(x);
@@ -504,12 +502,11 @@ struct Server {
             flush(x, now);
         }
         for (auto &x : clients)
-            if (x.fd < 0 && events[0].revents & POLLIN) {
-                int sock = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (sock < 0)
+            if (x.fd == net::invalid && events[0].revents & POLLIN) {
+                auto sock = net::accept(listener);
+                if (sock == net::invalid)
                     break;
-                int one = 1;
-                setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                net::enable(sock, IPPROTO_TCP, TCP_NODELAY);
                 x.reset(sock);
                 read(x);
             }
@@ -604,10 +601,12 @@ struct Server {
 namespace fastmuse {
 int serve(Config c, Tokenizer &codec, int port, std::string_view model) {
     using namespace http;
+    [[maybe_unused]] net::Runtime network;
     Server service(c, codec, model);
-    service.listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    int one = 1;
-    setsockopt(service.listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    service.listener = net::listener();
+    if (service.listener == net::invalid)
+        throw std::runtime_error("Cannot create listening socket");
+    net::enable(service.listener, SOL_SOCKET, net::addressOption);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);

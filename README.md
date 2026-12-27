@@ -2,7 +2,7 @@
 
 FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、官方 INT4 W4A8、NVFP4 和多种 GGUF 量化编写的独立 C++20 / CUDA 推理引擎。一个进程持有一份模型，提供命令行、C++ 接口和兼容 OpenAI Chat Completions 的本地服务。运行与构建都不依赖 FastLLM、Python、PyTorch 或 Triton。
 
-面向 **Linux x86-64、glibc、NVIDIA CUDA**。用 `-DFASTMUSE_ARCH=70`、`75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。CPU 路径使用 `-march=native`，请在目标机器上构建。暂不支持 Windows。
+支持 **Linux x86-64（glibc）** 和 **Windows x64 文本推理**，均需 NVIDIA CUDA。用 `-DFASTMUSE_ARCH=70`、`75`、`80`、`86`、`89`、`90` 或 `120a` 选择目标架构，默认 `120a`。每个架构使用独立构建目录。Linux CPU 路径默认使用 `-march=native`，请在目标机器上构建。
 
 ## 公共运行时
 
@@ -16,7 +16,7 @@ FastMuse 是为 Muse Glimmer 30B FP8-block、W8A8、官方 INT4 W4A8、NVFP4 和
 
 ## 构建和运行
 
-需要 CMake 3.24+、Ninja、GCC、GNU ld、CUDA Toolkit、cuBLASLt、NVIDIA 驱动、OpenMP、PCRE2 和 RapidJSON。仓库随附 CUTLASS。安装好 CUDA 后，Ubuntu 用户可以按下面的步骤构建。
+需要 CMake 3.24+、Ninja、CUDA Toolkit、cuBLASLt、NVIDIA 驱动、OpenMP、PCRE2 和 RapidJSON。Linux 使用 GCC 和 GNU ld。仓库随附 CUTLASS。安装好 CUDA 后，Ubuntu 用户可以按下面的步骤构建。
 
 ```bash
 sudo apt install cmake ninja-build g++ libpcre2-dev rapidjson-dev
@@ -25,6 +25,19 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j16
 cmake --install build --prefix "$PWD/dist"
 ```
+
+### Windows x64 文本推理
+
+在 VS 2022 x64 开发者终端中构建，CPU 需支持 AVX2。将 `C:/deps` 换成包含 `include/rapidjson`、`include/pcre2.h` 和 `lib/pcre2-8-static.lib` 的依赖目录。确保 `nvcc`、CUDA 运行库和 cuBLASLt 在搜索路径中。
+
+```powershell
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=120a -DCMAKE_PREFIX_PATH=C:/deps
+cmake --build build-win --parallel 4
+ctest --test-dir build-win --output-on-failure
+.\build-win\fastmuse.exe MODEL.gguf --draft DRAFT.gguf --lookahead auto:7 --context 4096 --chunk 256 --threads 4 --serve 8091
+```
+
+Windows 支持文本 CLI 和本地 HTTP 服务。MSVC 构建默认关闭 FlashInfer，SM120a 使用通用 cuBLASLt 路径。图像与视频输入、glibc 分配拦截和独立驱动审计仅在 Linux 上提供。Windows 的 `seal()` 只标记推理阶段。
 
 SM75 的原生预填充注意力直接读取环形 KV 并完成门控和写回。单卡或官方 INT4 双卡至少有一路连续输入达到 128 行即可启用。其他格式的双卡按头切分时，使用 16 位 KV 还要求合批至少 384 行且最长历史（含本轮输入）超过 2048。多路输入按请求边界分组，等长请求可以共享一次启动。双卡 Q8 另有直接输出量化分块的路径。
 
@@ -249,7 +262,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --draft "$D" --lookahead
     --kv-cache-dtype fp8 --context 1048576 --chunk 2048 --prefix --serve 8000
 ```
 
-推理前分配固定工作区并预热图和形状。调用 `seal()` 后，进程内受拦截的分配会导致退出码 86。拦截覆盖 glibc 常用分配、内存映射以及链接的 CUDA 分配入口。NVIDIA 驱动内部记账与独立 FFmpeg 子进程不在此保证内。CUPTI 审计独立运行。CPU 模式支持文本，构建与动态链接仍需要 CUDA 库。
+推理前分配固定工作区并预热图和形状。Linux 调用 `seal()` 后，进程内受拦截的分配会导致退出码 86。拦截覆盖 glibc 常用分配、内存映射以及链接的 CUDA 分配入口。NVIDIA 驱动内部记账与独立 FFmpeg 子进程不在此保证内。CUPTI 审计独立运行。CPU 模式支持文本，构建与动态链接仍需要 CUDA 库。
 
 ## C++ 和 FastLLM Hub
 

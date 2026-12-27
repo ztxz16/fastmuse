@@ -746,7 +746,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
                     1.f / sqrtf(float(D)), -1, HalfOut, scratch, ml);
         } else {
             auto grouped = [&](auto cache) {
-                groupedAttention<false, Heads == 1, decltype(cache)::value, HalfOut>
+                groupedAttention<false, Heads == 1, decltype(cache)::value, decltype(halfOut)::value>
                     <<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
                         a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, scratch, ml, nullptr, m, Heads,
                         Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1,

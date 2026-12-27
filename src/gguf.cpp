@@ -3,11 +3,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
+#include <fastllm_runtime/file.h>
 #include <set>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace fastmuse::gguf {
 namespace {
@@ -29,9 +27,9 @@ struct Cursor {
         auto *p = static_cast<char *>(dst);
         while (n) {
             if (pos >= end) {
-                ssize_t got;
+                std::ptrdiff_t got;
                 do {
-                    got = pread(fd, buffer, std::min(sizeof(buffer), bytes - pos), pos);
+                    got = flrt::io::readAt(fd, buffer, std::min(sizeof(buffer), bytes - pos), pos);
                 } while (got < 0 && errno == EINTR);
                 check(got > 0, "Cannot read GGUF header");
                 start = pos;
@@ -107,12 +105,12 @@ bool continuation(std::string_view name) {
 }
 } // namespace
 File::File(const fs::path &path) {
-    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    fd = flrt::io::openRead(path.string());
     if (fd < 0)
         throw std::runtime_error("Cannot open " + path.string());
 }
 File::~File() {
-    close(fd);
+    flrt::io::closeRead(fd);
 }
 bool modelFile(const fs::path &path) {
     if (!fs::is_directory(path))
@@ -159,9 +157,9 @@ Reader::Reader(const fs::path &p, bool vocabulary) {
 }
 void Reader::read(const fs::path &path, bool vocabulary, int part) {
     int fd = files.emplace_back(std::make_unique<File>(path))->fd;
-    struct stat st{};
-    check(!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 24, "Invalid GGUF file");
-    Cursor c{fd, size_t(st.st_size)};
+    const auto bytes = flrt::io::fileBytes(fd);
+    check(bytes >= 24 && fs::is_regular_file(path), "Invalid GGUF file");
+    Cursor c{fd, size_t(bytes)};
     check(c.get<uint32_t>() == 0x46554747, "Expected GGUF");
     auto version = c.get<uint32_t>();
     check(version == 2 || version == 3, "Expected GGUF v2 or v3");
