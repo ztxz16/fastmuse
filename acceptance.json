@@ -48,7 +48,8 @@
       "nvfp4": "2nv3mul",
       "gguf_mma": "5ggmma3mul",
       "fp8": "Fp8DecodeNoSmemPrefetchKernel",
-      "draft": "draftAttention"
+      "draft": "draftSplit",
+      "draft_reduce": "draftReduce"
     },
     "turing": {
       "q8": "mmq8ILi",
