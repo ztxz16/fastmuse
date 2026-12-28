@@ -23,52 +23,6 @@ struct File {
     }
 };
 using flrt::io::readExact;
-int validateGGUF(const gguf::Reader &r, bool draft) {
-    const auto &strings = r.strings;
-    const auto &numbers = r.numbers;
-    const auto &arrays = r.arrays;
-    std::string arch = draft ? "dflash" : "muse-glimmer";
-    require(strings.at("general.architecture") == arch, "Wrong GGUF architecture");
-    auto get = [&](std::string key) { return numbers.at(arch + "." + key); };
-    int context = meta::contextLimit(get("context_length"));
-    require(get("embedding_length") == H && get("block_count") == (draft ? DraftLayers : L) &&
-                get("feed_forward_length") == F && get("attention.head_count") == Q / D &&
-                get("attention.head_count_kv") == (draft ? DraftKV : KV) / D &&
-                get("attention.key_length") == D && get("attention.value_length") == D &&
-                get("attention.sliding_window") == Window && get("rope.freq_base") == 500000 &&
-                get("attention.layer_norm_rms_epsilon") == 1e-5f &&
-                numbers.at("tokenizer.ggml.bos_token_id") == 200000 &&
-                numbers.at("tokenizer.ggml.eos_token_id") == 200001,
-            "Unsupported GGUF model configuration");
-    auto &pattern = arrays.at(arch + ".attention.sliding_window_pattern");
-    require(pattern.size() == (draft ? DraftLayers : L), "Wrong GGUF sliding window count");
-    for (int i = 0; i < int(pattern.size()); ++i)
-        require(pattern[i] == (draft || localLayer(i)), "Wrong sliding window pattern");
-    if (draft) {
-        require(get("block_size") == 16 && numbers.at("tokenizer.ggml.mask_token_id") == Mask &&
-                    arrays.at("dflash.target_layers") == std::vector<int64_t>{2, 14, 26, 38, 50},
-                "Expected Muse Glimmer assistant GGUF");
-        if (numbers.count("dflash.conv_kernel_size") || numbers.count("dflash.selector_rank") ||
-            r.tensors.count("selector_hidden.weight") || r.tensors.count("blk.0.attn_conv_base"))
-            require(get("conv_kernel_size") == 2 && get("conv_group_size") == 16 &&
-                        get("selector_rank") == Rank && get("selector_top_k") == 16,
-                    "Unsupported DFlash2 convolution or selector");
-    } else {
-        require(get("final_logit_softcapping") == 20 && get("logit_scale") == 0.19611613513818404f,
-                "Unsupported GGUF logits");
-        // Muse folds the four norm offsets, and stores the fixed Q/K factors as vectors.
-        for (int i = 0; i < L; ++i)
-            for (bool q : {false, true}) {
-                auto &t = r.tensor(
-                    "blk." + std::to_string(i) + (q ? ".attn_q_norm.weight" : ".attn_k_norm.weight"), {D});
-                float a[D];
-                require(t.type == gguf::F32 && readExact(t.fd, a, sizeof(a), t.offset) &&
-                            std::all_of(a, a + D, [q](float v) { return v == (q ? 3.87f : 1.f); }),
-                        "Unsupported GGUF Q/K norm");
-            }
-    }
-    return context;
-}
 void validateVisionGGUF(const gguf::Reader &r) {
     const auto &strings = r.strings;
     const auto &numbers = r.numbers;

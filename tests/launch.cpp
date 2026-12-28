@@ -86,6 +86,35 @@ int main() try {
     require(!longPlans.empty() && longPlans.front().context == 1048576 &&
                 longPlans.front().width == 7 && longPlans.front().draft == longWeights.draft + 720,
             "1M DFlash2 ring and features");
+    for (const auto *format : {"int4", "nvfp4", "gguf"}) {
+        auto variant = w;
+        variant.quantMethod = format;
+        auto choices = search<Muse>(automatic, variant, gpu, host);
+        require(!choices.empty() && choices.front().precision == "auto", "unexpected FP8 override");
+        auto forced = automatic;
+        forced.precision = "fp8";
+        bool invalid = false;
+        try {
+            Muse::check(forced, variant);
+        } catch (const std::invalid_argument &) {
+            invalid = true;
+        }
+        require(invalid, "incompatible precision accepted");
+    }
+    auto pair = automatic;
+    pair.cards = 2;
+    auto w8 = w;
+    w8.quantMethod = "w8a8";
+    w8.draftLimit = 0;
+    bool accepted = false;
+    try {
+        auto choices = search<Muse>(pair, w8, gpu, host);
+        accepted = !choices.empty() && choices.front().parallel == "tp";
+    } catch (const std::invalid_argument &) {
+        if (Muse::sm == 75) throw;
+    }
+    require(accepted == (Muse::sm == 75), "W8A8 requires an SM75 TP pair");
+
     r.budget = 1;
     require(search<Muse>(r, w, gpu, host).empty() && gpu > 0, "missing budget shortfall");
     r.cards = 2;

@@ -120,6 +120,7 @@ struct Reader {
   private:
     void read(const fs::path &, bool vocabulary, int part);
 };
+int validateGGUF(const Reader &, bool draft, bool verifyNorms = true);
 bool modelFile(const fs::path &);
 fs::path resolve(const fs::path &, std::string_view prefix = {});
 } // namespace fastmuse::gguf
