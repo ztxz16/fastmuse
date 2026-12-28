@@ -550,12 +550,12 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #elif defined(FASTMUSE_SM75)
         else if (d.sent)
             parallelFfn(d, l, m, prefill, nextNorm);
-        else if (d.nvTarget) {
+        else if (d.nvTarget && !d.peer) {
             nvProject(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F, nullptr, true, true);
             project(d, l.down, t.mid, t.proj, m, prefill);
         }
 #endif
-        else if (FASTMUSE_SM >= 75 && d.fqTarget && m > 64) {
+        else if (FASTMUSE_SM >= 75 && d.fqTarget && !d.peer && m > 64) {
             fqLinear(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F);
             project(d, l.down, t.mid, t.proj, m, prefill);
         } else {

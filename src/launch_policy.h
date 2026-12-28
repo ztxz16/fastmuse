@@ -97,7 +97,7 @@ struct Muse : LaunchDefaults {
     }
     static void check(const Request &r, const Weights &w) {
         if (w.quantMethod == "w8a8")
-            require(sm == 75 && r.cards == 2 && r.parallel != "pp", "W8A8 requires SM75 TP2 with bidirectional P2P");
+            require(sm == 75 && r.cards == 2 && r.parallel != "pp", "W8A8 requires SM75 TP2");
         else
             require(r.cards == 1 && r.parallel == "auto", "expected one CUDA device");
         require(r.kv != "fp8" || (sm >= 75 && w.quantMethod != "int4"), "incompatible FP8 KV");

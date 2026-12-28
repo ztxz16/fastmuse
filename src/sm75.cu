@@ -906,7 +906,7 @@ void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, b
             planSelector();
         return;
     }
-    if (!peer && d.nvTarget && (!d.draft.fc || d.nvDraft)) {
+    if (d.nvTarget && (!d.draft.fc || d.nvDraft)) {
         if (d.draft.fc)
             p.weight = arena.take<__half>(size_t(PackRows) * H);
         return;
@@ -914,6 +914,12 @@ void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, b
     const int tp = peer ? 2 : 1;
     const size_t weights = std::max(size_t(F) * H * (2 / tp), d.draft.fc ? size_t(H) * H * DraftLayers : 0);
     p.weight = arena.take<__half>(weights);
+    if (d.w8a8) {
+        // Weight packing has finished before the first activation is quantized.
+        require(weights * sizeof(__half) >= size_t(m) * F, "Insufficient W8A8 scratch");
+        d.t.quant = reinterpret_cast<uint8_t *>(p.weight);
+        d.t.scales = arena.take<float>(m);
+    }
     p.input = arena.take<__half>(size_t(m) * (d.draft.fc ? H * DraftLayers : F));
     p.output = arena.take<float>(size_t(m) * 2 * F / tp);
     if (!arena.ptr)
@@ -2422,6 +2428,25 @@ void runDraftKvPrefill(Device &r, B *x, B *w, B *y, int m, bool quantize) {
 }
 
 namespace {
+template <int K, bool Product, bool Dual, int GroupM = 4>
+void projectW8A8(Device &r, const B *x, const uint8_t *weight, const float *scale, B *dst, B *other, int m,
+                 int n, int stride) {
+    if (m <= turingRowLimit(r)) {
+        quantToken<K, false><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
+        if (m <= 8)
+            int8Small<Product, 1><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
+                                                                other, m, stride, K);
+        else
+            int8Small<Product, 2><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
+                                                                other, m, stride, K);
+    } else {
+        quantToken<K, true><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
+        int grid = ((m + 127) / 128) * (n / 128);
+        int8Prefill<K, Product, Dual, GroupM><<<grid, 256, 32768, r.stream>>>(
+            r.t.quant, weight, r.t.scales, scale, dst, other, m, n, stride);
+    }
+}
+
 // In paired prefill and FP8/NVFP4 decode both ranks own a normalized input and residual.
 // Other decode paths broadcast normalized BF16 and only rank 0 needs the final output.
 template <int K, bool Product, bool Dual, int GroupM = 4>
@@ -2458,22 +2483,9 @@ void pairedProject(Device &d, Matrix w, const B *input, const B *peerInput, B *y
                 launchFp8Project<K, Product, Dual>(r, x, weight, scale, dst, other, m, n, stride, stage);
             return;
         }
-        if (m <= turingRowLimit(d)) {
-            quantToken<K, false><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
-            if constexpr (Dual && !Product)
-                dst = y + shift;
-            if (m <= 8)
-                int8Small<Product, 1><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
-                                                                    other, m, stride, K);
-            else
-                int8Small<Product, 2><<<n / 16, 128, 0, r.stream>>>(r.t.quant, weight, r.t.scales, scale, dst,
-                                                                    other, m, stride, K);
-        } else {
-            quantToken<K, true><<<m, 512, 0, r.stream>>>(x, r.t.quant, r.t.scales);
-            int grid = ((m + 127) / 128) * (n / 128);
-            int8Prefill<K, Product, Dual, GroupM><<<grid, 256, 32768, r.stream>>>(
-                r.t.quant, weight, r.t.scales, scale, dst, other, m, n, stride);
-        }
+        if (Dual && !Product && m <= turingRowLimit(d))
+            dst = y + shift;
+        projectW8A8<K, Product, Dual, GroupM>(r, x, weight, scale, dst, other, m, n, stride);
     };
     // Only W8A8 decode depends on rank 0's input broadcast.
     if (m <= turingRowLimit(d) && K == H && d.w8a8)
@@ -2687,8 +2699,18 @@ void draftGateUp(Device &d, B *x, B *w, B *y, B *mirror, int m, int outOffset, b
         launchSmall<false, false, true>(d, x, w, nullptr, y, m, F, H, F, mirror, false, outOffset, false);
 }
 void projectTuring(Device &d, Matrix w, B *x, B *y, int m) {
-    if (d.nvTarget)
-        return nvProject(d, x, w.w, y, m, w.n, w.k, w.n, nullptr, false, true);
+    if (d.nvTarget) {
+        // Column TP uses the standalone BF16 SwiGLU instead of fused FP16 output.
+        bool halfInput = w.k != F || w.n == H;
+        return nvProject(d, x, w.w, y, m, w.n, w.k, w.n, nullptr, false, halfInput);
+    }
+    if (d.w8a8) {
+        if (w.k == H)
+            return projectW8A8<H, false, false>(d, x, w.w, w.s, y, nullptr, m, w.n, w.n);
+        if (w.k == Q)
+            return projectW8A8<Q, false, false>(d, x, w.w, w.s, y, nullptr, m, w.n, w.n);
+        return projectW8A8<F, false, false, 2>(d, x, w.w, w.s, y, nullptr, m, w.n, w.n);
+    }
     linear<true>(d, x, w.w, w.s, y, m, w.n, w.k);
 }
 } // namespace fastmuse

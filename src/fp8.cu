@@ -184,8 +184,8 @@ static void launchProjection(Device &rank, Matrix matrix, B *input, B *dst, int 
 #include "paired.cuh"
 
 void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
-    auto run = [&](Device &rank, Matrix matrix, B *input, B *dst) {
-        launchProjection(rank, matrix, input, dst, m, prefill, d.splitStart ? w.n : 0);
+    auto run = [&](Device &rank, Matrix matrix, B *input, B *dst, int stride = 0) {
+        launchProjection(rank, matrix, input, dst, m, prefill, stride);
     };
     if (!d.peer) {
         run(d, w, x, y);
@@ -193,16 +193,21 @@ void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
     }
     auto &peer = *d.peer;
     Matrix left{w.w, w.s, w.n / 2, w.k}, right{w.other, w.otherScales, w.n / 2, w.k};
-    if (d.splitStart) {
-        auto shard = [&](Device &rank, Matrix mat, B *src, B *tmp, B *dst) {
-            // Native GGUF accepts the full output stride and writes in place.
-            if (d.gg.target == GGLayout::Native || m == 1)
-                return run(rank, mat, src, dst);
-            run(rank, mat, src, tmp);
-            int count = m * mat.n / 8;
-            storeHalf<<<(count + 255) / 256, 256, 0, rank.stream>>>(
-                reinterpret_cast<const uint4 *>(tmp), reinterpret_cast<uint4 *>(dst), mat.n / 8, count);
-        };
+#if FASTMUSE_SM == 70
+    left.s4 = w.s4;
+    right.s4 = w.otherS4;
+    left.scale2 = right.scale2 = w.scale2;
+#endif
+    auto shard = [&](Device &rank, Matrix mat, B *src, B *tmp, B *dst) {
+        // Native GGUF and INT4 accept the full output stride and write in place.
+        if (stridedColumns(d) || m == 1)
+            return run(rank, mat, src, dst, w.n);
+        run(rank, mat, src, tmp);
+        int count = m * mat.n / 8;
+        storeHalf<<<(count + 255) / 256, 256, 0, rank.stream>>>(
+            reinterpret_cast<const uint4 *>(tmp), reinterpret_cast<uint4 *>(dst), mat.n / 8, count);
+    };
+    if (!d.stage) {
         // Send the same FP8 groups and FP32 scales to both GEMMs. When the
         // previous operation already packed its output there is no BF16 x.
         B *otherInput = peer.t.x;
@@ -237,16 +242,19 @@ void project(Device &d, Matrix w, B *x, B *y, int m, bool prefill) {
     }
     size_t inBytes = size_t(m) * w.k * sizeof(B);
     size_t rowBytes = size_t(w.n / 2) * sizeof(B);
+    // Cross-device events do not require peer memory access. Both transfers
+    // reuse the same pinned buffer in stream order, including the next layer.
     GPU(cudaMemcpyAsync(d.stage, x, inBytes, cudaMemcpyDeviceToHost, d.stream));
-    GPU(cudaStreamSynchronize(d.stream));
-    run(d, left, x, d.t.q);
-    GPU(cudaMemcpy2DAsync(y, rowBytes * 2, d.t.q, rowBytes, rowBytes, m, cudaMemcpyDeviceToDevice, d.stream));
+    GPU(cudaEventRecord(d.splitStart, d.stream));
+    shard(d, left, x, d.t.q, y);
     GPU(cudaSetDevice(peer.device));
+    GPU(cudaStreamWaitEvent(peer.stream, d.splitStart, 0));
     GPU(cudaMemcpyAsync(peer.t.x, d.stage, inBytes, cudaMemcpyHostToDevice, peer.stream));
     run(peer, right, peer.t.x, peer.t.proj);
     GPU(cudaMemcpyAsync(d.stage, peer.t.proj, rowBytes * m, cudaMemcpyDeviceToHost, peer.stream));
-    GPU(cudaStreamSynchronize(peer.stream));
+    GPU(cudaEventRecord(d.splitDone, peer.stream));
     GPU(cudaSetDevice(d.device));
+    GPU(cudaStreamWaitEvent(d.stream, d.splitDone, 0));
     GPU(cudaMemcpy2DAsync(y + w.n / 2, rowBytes * 2, d.stage, rowBytes, rowBytes, m, cudaMemcpyHostToDevice,
                           d.stream));
 }

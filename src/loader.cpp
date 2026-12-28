@@ -132,6 +132,11 @@ struct Import {
             throw std::invalid_argument("Invalid packed tensor: " + name);
         return it->second;
     }
+    // Head TP splits each constituent (Q, K, V, gate) independently. Column
+    // TP concatenates the two outputs, so cut the whole fused matrix once.
+    int shardBegin(int rank, int ranks, int n, int offset, int rows) const {
+        return primary.sent ? rank * (rows / ranks) : std::clamp(rank * (n / ranks) - offset, 0, rows);
+    }
     Matrix fqMatrix(int k, const std::vector<Part> &parts, bool split, bool draft = false) {
         int n = 0;
         for (const auto &part : parts)
@@ -151,17 +156,19 @@ struct Import {
             if (dst && draft)
                 (rank ? *other : primary).fqDraftWeights.insert(dst);
 #endif
-            int row = 0;
+            int row = 0, offset = 0;
             for (const auto &[name, rows] : parts) {
                 require(rows % (16 * ranks) == 0, "Invalid INT4 shard alignment");
                 const size_t elements = size_t(rows) * k;
                 auto &q = tensor(name + ".weight_packed", "U8", rows, k / 2, elements / 2);
                 auto &s = tensor(name + ".weight_scale", "F16", rows, k / 256, elements / 128);
                 auto &z = tensor(name + ".weight_offset", "F16", rows, k / 256, elements / 128);
-                const size_t local = rows / ranks;
+                int first = shardBegin(rank, ranks, n, offset, rows);
+                size_t local = shardBegin(rank + 1, ranks, n, offset, rows) - first;
+                offset += rows;
                 if (dst) {
                     for (size_t i = 0; i < local; i += step) {
-                        size_t start = (rank * local + i) * k;
+                        size_t start = (first + i) * k;
                         Job j{q.file->fd, q.offset + start / 2, std::min(step, local - i) * k / 2,
                               reinterpret_cast<char *>(dst + (row + i) * pitch), false, false, rank, k};
                         j.scaleFd = s.file->fd;
@@ -177,7 +184,7 @@ struct Import {
         }
         return result;
     }
-    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split = FASTMUSE_SM < 80,
+    Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split,
                     [[maybe_unused]] bool remote = false) {
         int n = 0;
         for (auto &[name, rows] : parts)
@@ -218,12 +225,8 @@ struct Import {
                             std::isfinite(factor) && (!scale || factor == scale),
                         "Invalid or inconsistent fused NVFP4 weight_scale_2");
                 scale = factor;
-                // Direct TP keeps the matching halves of each fused projection together.
-                auto begin = [&](int r) {
-                    return (FASTMUSE_SM < 80 || primary.sent) ? r * (rows / ranks)
-                                                              : std::clamp(r * (n / ranks) - offset, 0, rows);
-                };
-                int first = begin(rank), local = begin(rank + 1) - first;
+                int first = shardBegin(rank, ranks, n, offset, rows);
+                int local = shardBegin(rank + 1, ranks, n, offset, rows) - first;
                 offset += rows;
                 if (dst) {
 #if FASTMUSE_SM == 70
@@ -231,7 +234,7 @@ struct Import {
                         size_t bytes = size_t(local) * stride;
                         auto *out = reinterpret_cast<char *>(base + size_t(row) * stride);
                         for (size_t i = 0; i < bytes; i += WindowBytes)
-                            jobs.push_back({t.file->fd, t.offset + rank * bytes + i,
+                            jobs.push_back({t.file->fd, t.offset + size_t(first) * stride + i,
                                             std::min(WindowBytes, bytes - i), out + i, false, false,
                                             right || remote});
                     };
@@ -265,20 +268,20 @@ struct Import {
         return result;
     }
     void nvDraftLayer(DraftLayer &l, const std::string &prefix) {
-#if FASTMUSE_SM == 70
         auto a = prefix + "self_attn.", f = prefix + "mlp.";
-        l.qkv4 = nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}).volta();
-        l.o4 = nvMatrix(Q, {{a + "o_proj", H}}).volta();
-        l.gateup4 = nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}).volta();
-        l.down4 = nvMatrix(F, {{f + "down_proj", H}}).volta();
+        const bool split = primary.sent != nullptr;
+#if FASTMUSE_SM == 70
+        l.qkv4 = nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}, split)
+                     .volta();
+        l.o4 = nvMatrix(Q, {{a + "o_proj", H}}, split).volta();
+        l.gateup4 = nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}, split).volta();
+        l.down4 = nvMatrix(F, {{f + "down_proj", H}}, split).volta();
 #else
         auto assign = [](Matrix w, B *&left, B *&right) {
             left = reinterpret_cast<B *>(w.w);
             right = reinterpret_cast<B *>(w.other);
         };
-        auto a = prefix + "self_attn.", f = prefix + "mlp.";
-        assign(nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}},
-                        primary.sent != nullptr),
+        assign(nvMatrix(H, {{a + "q_proj", Q}, {a + "k_proj", DraftKV}, {a + "v_proj", DraftKV}}, split),
                l.qkv, l.otherQkv);
         auto kv = [](Device &rank, B *p, int q) {
             auto *v = reinterpret_cast<NvTile *>(p) + size_t(q / 16) * (H / 32);
@@ -290,10 +293,9 @@ struct Import {
             if (l.otherQkv)
                 l.packedPeerKv = kv(*other, l.otherQkv, Q / 2);
         }
-        assign(nvMatrix(Q, {{a + "o_proj", H}}, primary.sent != nullptr), l.o, l.otherO);
-        assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}, primary.sent != nullptr), l.gateup,
-               l.otherGate);
-        assign(nvMatrix(F, {{f + "down_proj", H}}, primary.sent != nullptr), l.down, l.otherDown);
+        assign(nvMatrix(Q, {{a + "o_proj", H}}, split), l.o, l.otherO);
+        assign(nvMatrix(H, {{f + "gate_proj", F}, {f + "up_proj", F}}, split), l.gateup, l.otherGate);
+        assign(nvMatrix(F, {{f + "down_proj", H}}, split), l.down, l.otherDown);
 #endif
     }
     void add(const std::string &name, std::vector<int> shape, void *ptr, bool quantized = false,
@@ -386,7 +388,7 @@ struct Import {
         } else if (primary.nvTarget) {
 #if FASTMUSE_SM == 70
             m.embed4 = nvMatrix(H, {{root + "embed_tokens", Vocab}}, false, direct && hasDraft).volta();
-            m.head4 = nvMatrix(H, {{"lm_head", Vocab}}).volta();
+            m.head4 = nvMatrix(H, {{"lm_head", Vocab}}, direct).volta();
 #else
             m.embed = reinterpret_cast<B *>(nvMatrix(H, {{root + "embed_tokens", Vocab}}, false).w);
             auto head = nvMatrix(H, {{"lm_head", Vocab}}, direct);

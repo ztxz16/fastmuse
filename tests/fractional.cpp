@@ -2,8 +2,56 @@
 #include "core.h"
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <cstring>
 #include <vector>
 using namespace fastmuse;
+
+// Two streams on one device exercise both TP2 column transports without
+// depending on the test machine's topology. Include a ragged prefill tile.
+static void checkColumns(void *workspace, FqTile *w, B *x, B *y, int rows, int n, int k) {
+    Device d{}, peer{};
+    d.t.blasSpace = workspace;
+    GPU(cudaGetDevice(&d.device));
+    peer.device = d.device;
+    d.peer = &peer;
+    d.fqTarget = peer.fqTarget = true;
+    Matrix split{reinterpret_cast<uint8_t *>(w), nullptr, n, k,
+                 reinterpret_cast<uint8_t *>(w + (n / 32) * (k / 256))};
+    GPU(cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking));
+    GPU(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+    GPU(cudaEventCreateWithFlags(&d.splitStart, cudaEventDisableTiming));
+    GPU(cudaEventCreateWithFlags(&d.splitDone, cudaEventDisableTiming));
+    GPU(cudaMalloc(&peer.t.blasSpace, BlasBytes));
+    GPU(cudaMalloc(&peer.t.x, rows * k * sizeof(B)));
+    GPU(cudaMalloc(&peer.t.proj, rows * n / 2 * sizeof(B)));
+    B *stage = nullptr;
+    GPU(cudaMallocHost(&stage, rows * k * sizeof(B)));
+    std::vector<B> ref(rows * n), got(rows * n);
+    for (int m : {1, 5, rows}) {
+        fqLinear(d, x, w, y, m, n, k);
+        GPU(cudaStreamSynchronize(d.stream));
+        GPU(cudaMemcpy(ref.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
+        for (bool host : {true, false}) {
+            d.stage = host ? stage : nullptr;
+            GPU(cudaMemsetAsync(y, 0, m * n * sizeof(B), d.stream));
+            project(d, split, x, y, m);
+            GPU(cudaStreamSynchronize(d.stream));
+            GPU(cudaMemcpy(got.data(), y, m * n * sizeof(B), cudaMemcpyDeviceToHost));
+            if (std::memcmp(ref.data(), got.data(), m * n * sizeof(B))) {
+                std::fprintf(stderr, "INT4 column TP mismatch k=%d rows=%d staged=%d\n", k, m, host);
+                std::exit(1);
+            }
+        }
+    }
+    GPU(cudaFreeHost(stage));
+    GPU(cudaFree(peer.t.proj));
+    GPU(cudaFree(peer.t.x));
+    GPU(cudaFree(peer.t.blasSpace));
+    GPU(cudaEventDestroy(d.splitStart));
+    GPU(cudaEventDestroy(d.splitDone));
+    GPU(cudaStreamDestroy(peer.stream));
+    GPU(cudaStreamDestroy(d.stream));
+}
 
 static void checkMatrix(int k, int n) {
     constexpr int maxRows = 129;
@@ -200,6 +248,8 @@ static void checkMatrix(int k, int n) {
         }
         GPU(cudaFree(rows));
     }
+    if (n == 64)
+        checkColumns(d.t.blasSpace, w, x, y, maxRows, n, k);
 #if FASTMUSE_SM >= 80
     // W4A16 must use the original activations, not their INT8 approximation.
     loadFqTiles(buf, w, groups, n, true, nullptr);

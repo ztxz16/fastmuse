@@ -1309,7 +1309,9 @@ static void draftFfn(Device &d, DraftLayer &l, int m, bool warm, bool halfIn = f
         joinPeer(d);
         return;
     }
-    if (!d.peer && d.gg.draft == GGLayout::None) {
+    // An unsharded draft consumes the local half-precision convolution
+    // output even when the target uses column TP.
+    if (d.gg.draft == GGLayout::None) {
         if (d.nvDraft) {
             draftLinearNVFP4(d, l.gateup4, false, a.proj, a.mid, m, 2 * F, H, F, nullptr, halfIn, true);
             draftLinearNVFP4(d, l.down4, false, a.mid, a.proj, m, H, F, H, nullptr, m > 1);
@@ -1869,7 +1871,7 @@ void warmDense(Device &d, int m, int outputs) {
 #if FASTMUSE_SM == 75
     // Exercise the first aligned prefill tile above the small-row path.
     constexpr int warmRows = (NvRows / 128 + 1) * 128;
-    if (d.nvTarget && m >= warmRows) {
+    if (d.nvTarget && (!d.peer || d.sent) && m >= warmRows) {
         auto &l = d.model.layer[0];
         auto warmNv = [&](Device &r, const B *inBuf, const void *gu, const void *dn) {
             for (bool halfInput : {true, false}) {

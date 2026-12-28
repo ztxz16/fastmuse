@@ -216,7 +216,7 @@ struct Engine::Impl {
             int channels = d.sent ? KV / 2 : KV;
             planCache(space, l, i, channels);
         }
-        if (c.peer >= 0 && !d.sent && !(d.splitStart && d.gg.target == GGLayout::Native))
+        if (d.splitStart && !stridedColumns(d))
             a.q = space.take<B>(m * F);
         a.hidden = space.take<B>(m * H);
         a.x = space.take<B>(m * H);
@@ -236,7 +236,7 @@ struct Engine::Impl {
         a.attention = space.take<B>(temporaryRows * Q);
 #if FASTMUSE_SM == 75
         // Direct TP fuses both feed-forward products into GateUp.
-        if (paired || (!d.sent && (!d.nvTarget || (c.draft && !d.nvDraft))))
+        if (paired || (!d.sent && (d.peer || !d.nvTarget || (c.draft && !d.nvDraft))))
 #endif
             a.gateup = space.take<B>(temporaryRows * (paired ? F : 2 * F));
         a.mid = space.take<B>(m * F);
@@ -286,6 +286,35 @@ struct Engine::Impl {
         host.indices = d.t.indices;
         host.rows = d.t.row;
     }
+    // Capability alone does not guarantee a usable mapping (for example,
+    // when the process has already exhausted the device's peer slots).
+    static bool enablePeer(int device, int other) {
+        GPU(cudaSetDevice(device));
+        int canAccess = 0;
+        auto status = cudaDeviceCanAccessPeer(&canAccess, device, other);
+        if (status == cudaSuccess) {
+            if (!canAccess)
+                return false;
+            status = cudaDeviceEnablePeerAccess(other, 0);
+        }
+        switch (status) {
+        case cudaSuccess:
+            return true;
+        case cudaErrorPeerAccessAlreadyEnabled:
+            cudaGetLastError();
+            return true;
+        case cudaErrorPeerAccessUnsupported:
+        case cudaErrorInvalidDevice: // Both device IDs have already been selected successfully.
+        case cudaErrorTooManyPeers:
+        case cudaErrorNotSupported:
+        case cudaErrorNotPermitted:
+            cudaGetLastError();
+            return false;
+        default:
+            GPU(status);
+            return false;
+        }
+    }
     void initPeer(const GGFiles &files) {
         int m = layout.rows;
         GPU(cudaSetDevice(config.peer));
@@ -293,19 +322,14 @@ struct Engine::Impl {
         peer.device = config.peer;
         peer.batch = config.batch;
         peer.gg.a8 = d.gg.a8;
-        int canWrite = 0;
-        GPU(cudaDeviceCanAccessPeer(&canWrite, peer.device, d.device));
-        int canRead = 0;
-        GPU(cudaDeviceCanAccessPeer(&canRead, d.device, peer.device));
+        const bool canWrite = enablePeer(peer.device, d.device);
+        const bool bidirectional = canWrite && enablePeer(d.device, peer.device);
+        GPU(cudaSetDevice(peer.device));
 #ifdef FASTMUSE_SM75
-        const bool direct = canRead && canWrite && selectTuringTP(files, d.gg);
-        require(!(d.nvTarget || d.nvDraft) || direct,
-                "NVFP4 TP requires bidirectional peer access and a compatible draft");
-        require(!d.w8a8 || direct, "W8A8 requires compatible projections and bidirectional TP2 peer access");
+        const bool direct = bidirectional && selectTuringTP(files, d.gg);
 #else
-        const bool direct = canRead && canWrite;
+        const bool direct = bidirectional;
 #endif
-        require(!d.fqTarget || direct, "INT4 TP requires bidirectional GPU peer access");
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
 #ifdef FASTMUSE_SM75
@@ -318,7 +342,8 @@ struct Engine::Impl {
         }
 #endif
         // An asymmetric link still supports the original column-only path.
-        const bool ggPeer = !direct && d.gg.target == GGLayout::Native && canWrite;
+        const bool strided = stridedColumns(d);
+        const bool staged = !direct && !(canWrite && (FASTMUSE_SM >= 80 || strided));
         auto allocate = [&] {
 #ifdef FASTMUSE_SM75
             peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
@@ -326,11 +351,11 @@ struct Engine::Impl {
             if (panels || (direct && ampereFp8(d)))
                 peer.t.blasSpace = peerSpace.take<char>(
                     std::max(panels ? PanelBytes : BlasBytes, verifyAttentionBytes(bucket(layout.outputs))));
-            else if (direct || d.gg.target == GGLayout::Native || d.nvTarget)
+            else if (direct || d.gg.target == GGLayout::Native || d.nvTarget || d.fqTarget)
                 peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #endif
             peer.t.x = peerSpace.take<B>(m * (direct && FASTMUSE_SM >= 80 ? H : F));
-            int projected = direct ? m * H : (ggPeer ? 0 : m * F);
+            int projected = direct ? m * H : (!staged && strided ? 0 : m * F);
 #if FASTMUSE_SM == 70
             if (direct)
                 projected = std::max(projected, std::min(m, TuringSmallRows) * F);
@@ -396,30 +421,15 @@ struct Engine::Impl {
             GPU(cudaStreamSynchronize(peer.stream));
         }
 #endif
-        GPU(cudaSetDevice(config.device));
-        auto link = [](Device &src, int other, cudaEvent_t *event) {
-            GPU(cudaSetDevice(src.device));
-            auto status = cudaDeviceEnablePeerAccess(other, 0);
-            if (status == cudaErrorPeerAccessAlreadyEnabled)
-                cudaGetLastError();
-            else
-                GPU(status);
-            GPU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
-        };
-#ifdef FASTMUSE_SM75
-        if (ggPeer) {
-#else
-        if (!direct && canWrite) {
-#endif
-            link(peer, d.device, &d.splitDone);
-            GPU(cudaSetDevice(d.device));
-            GPU(cudaEventCreateWithFlags(&d.splitStart, cudaEventDisableTiming));
-        } else if (direct) {
-            link(peer, d.device, &d.received);
-            link(d, peer.device, &d.sent);
-        } else {
-            GPU(cudaMallocHost((void **)&d.stage, size_t(m) * F * sizeof(B)));
-        }
+        GPU(cudaEventCreateWithFlags(direct ? &d.received : &d.splitDone, cudaEventDisableTiming));
+        GPU(cudaSetDevice(d.device));
+        GPU(cudaEventCreateWithFlags(direct ? &d.sent : &d.splitStart, cudaEventDisableTiming));
+        if (staged)
+            GPU(cudaHostAlloc(reinterpret_cast<void **>(&d.stage), size_t(m) * F * sizeof(B),
+                              cudaHostAllocPortable));
+        if (!direct)
+            fprintf(stderr, "TP2 column parallel, transport=%s, KV and draft on device %d\n",
+                    staged ? "pinned host memory" : "one-way peer access", d.device);
         d.peer = &peer;
     }
     void init(const Config &c) {
@@ -636,7 +646,7 @@ void Engine::warm() {
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
     // Only direct P2P links can fork and join both streams in a graph.
-    const bool capture = s.config.graphs && (!s.d.peer || s.d.sent || s.d.splitStart);
+    const bool capture = s.config.graphs && !s.d.stage;
     shortlist(s.d, s.layout.outputs);
 #ifdef FASTMUSE_SM75
     const bool allShapes = capture && tiledGraphs(s.d);

@@ -218,6 +218,9 @@ struct Device {
 inline bool pairedTarget(const Device &d) {
     return d.sent && (FASTMUSE_SM >= 80 || d.fqTarget);
 }
+inline bool stridedColumns(const Device &d) {
+    return d.fqTarget || d.gg.target == GGLayout::Native;
+}
 inline bool blockFp8(const Device &d) {
 #ifdef FASTMUSE_SM75
     if (d.w8a8)
@@ -357,7 +360,7 @@ inline bool shortVerification(const Device &d, int m, AttentionBatch batch) {
            blockFp8(d);
 }
 inline bool packActivation(const Device &d, int m, bool decode = false) {
-    return m >= Fp8PackMin && (!d.peer || d.splitStart || d.sent) && blockFp8(d) &&
+    return m >= Fp8PackMin && !d.stage && blockFp8(d) &&
            !(FASTMUSE_SM < 89 && (decode || m >= LongPanelMin));
 }
 cudaGraphExec_t panelGemm(Device &, B *x, B *y, int rows, int n, int k, int stride);
