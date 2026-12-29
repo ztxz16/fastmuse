@@ -1,4 +1,5 @@
 #include "fastmuse.h"
+#include "sampling.h"
 #include "metadata.h"
 #include "gguf.h"
 #include <algorithm>
@@ -52,9 +53,9 @@ size_t run(Config config, float *logits, Step *steps) {
         // The score returned for a sampled token must belong to that token.
         auto *scores = logits + turn * Vocab * batch;
         bool sample = turn == turns - 1;
-        // Compare the GPU shortlist and its fallback with the full-logit
+        // Compare both GPU sampling paths with the full-logit
         // reference, including a greedy slot and the RNG state after sampling.
-        constexpr int limits[] = {20, 32, 33, 64, 65};
+        constexpr int limits[] = {20, 32, 33, 64, 65, 0, Vocab};
         if (turn < int(std::size(limits))) {
             Sampling trial{1.f, .95f, limits[turn], 103}, reference = trial;
             Sampling *active[] = {&trial, nullptr};
@@ -91,7 +92,16 @@ size_t run(Config config, float *logits, Step *steps) {
         // Verify a graph with two slots, one reused after a ring wrap.
         for (int b = 0; b < batch; ++b)
             rows[b] = {id[b], b, pos[b]};
+        random[0].topK = 0;
+        uint64_t state = random[0].state;
         int width = engine.step(rows.data(), batch, steps, samplers);
+        for (int i = 0; i < steps[0].count; ++i)
+            nextDraw(state);
+        if (state != random[0].state) {
+            unseal();
+            std::fprintf(stderr, "Unvisited draft nodes consumed random draws\n");
+            return 0;
+        }
         for (int b = 0; b < batch; ++b) {
             const auto &step = steps[b];
             if (width != config.lookahead + 1 || step.count < 1 || step.count > width ||

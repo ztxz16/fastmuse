@@ -1,4 +1,5 @@
 #include "core.h"
+#include "sampling.h"
 #include <algorithm>
 #include <random>
 
@@ -30,6 +31,9 @@ int main() {
         d.t.cappedOrder = a.take<uint16_t>(order.size());
         d.t.softcapTable = a.take<float>(caps.size());
         d.t.choices = a.take<Result>(rows * SampleTop);
+        d.t.blasSpace = a.take<char>(BlasBytes);
+        d.t.results = a.take<Result>(rows);
+        d.t.row = a.take<Row>(rows);
     };
     allocate();
     a.reserve();
@@ -41,6 +45,10 @@ int main() {
     Result got[rows * SampleTop];
     GPU(cudaMemcpy(got, d.t.choices, sizeof(got), cudaMemcpyDeviceToHost));
     std::vector<Result> ref(Vocab);
+    Row nodes[rows]{};
+    for (int r = 0; r < rows; ++r)
+        nodes[r].pos = 123 + (r + 1) / 2; // Include siblings at the same depth.
+    GPU(cudaMemcpy(d.t.row, nodes, sizeof(nodes), cudaMemcpyHostToDevice));
     for (int r = 0; r < rows; ++r) {
         for (int i = 0; i < Vocab; ++i)
             ref[i] = {i, softcap(float(scores[r * Vocab + i]))};
@@ -52,6 +60,25 @@ int main() {
             if (v.token != ref[i].token || v.score != ref[i].score) {
                 std::fprintf(stderr, "Shortlist mismatch at row %d rank %d: %d vs %d\n", r, i, v.token,
                              ref[i].token);
+                return 1;
+            }
+        }
+    }
+    for (Sampling s : {Sampling{1.f, 1.f, 0, 123}, Sampling{.65f, .9f, 0, 19},
+                       Sampling{.8f, .97f, 65, 257}, Sampling{1.f, .5f, 1024, 41},
+                       Sampling{2.f, .99f, Vocab, 7}, Sampling{.001f, .01f, 257, 101}}) {
+        sampleGpu(d, 0, rows, s);
+        GPU(cudaMemcpy(got, d.t.results, rows * sizeof(Result), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < Vocab; ++i)
+                ref[i] = {i, softcap(float(scores[r * Vocab + i]))};
+            Sampling trial = s;
+            for (int i = nodes[0].pos; i < nodes[r].pos; ++i)
+                nextDraw(trial.state);
+            int id = sample(trial, ref.data(), Vocab);
+            if (got[r].token != id || got[r].score != softcap(float(scores[r * Vocab + id]))) {
+                std::fprintf(stderr, "GPU draw mismatch at row %d k=%d p=%g: %d vs %d\n", r,
+                             s.topK, s.topP, got[r].token, id);
                 return 1;
             }
         }

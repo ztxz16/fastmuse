@@ -1,4 +1,4 @@
-#include "fastmuse.h"
+#include "sampling.h"
 #include <algorithm>
 #include <cmath>
 
@@ -22,12 +22,7 @@ int sample(Sampling &s, Result *work, int n) {
     do {
         kept += work[count++].score;
     } while (count < k && kept < mass * s.topP);
-    uint64_t x = s.state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    s.state = x;
-    double u = double((x * 2685821657736338717ULL) >> 11) * 0x1p-53 * kept;
+    double u = nextDraw(s.state) * kept;
     for (int i = 0; i < count; i++) {
         u -= work[i].score;
         if (u < 0)

@@ -56,7 +56,7 @@ if(NOT WIN32)
     fastllm_runtime_guard(firewall)
 endif()
 add_library(fastmuse_core STATIC
-    src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp
+    src/engine.cpp src/gguf.cpp src/loader.cpp src/model_config.cpp src/tokenizer.cpp src/sampling.cpp src/sample_gpu.cu
     src/cpu.cpp ${linear}
     src/attention.cu src/fractional.cu src/gglinear.cu src/fp8.cu src/target.cu src/draft.cu src/vision.cu
 )

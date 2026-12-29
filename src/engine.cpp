@@ -2,6 +2,7 @@
 #include <fastllm_runtime/host.h>
 #include <fastllm_runtime/memory/budget.h>
 #include "core.h"
+#include "sampling.h"
 #include "draft_width.h"
 #include "tree.h"
 #include "metadata.h"
@@ -39,7 +40,6 @@ void buildSamplingTables(float *caps, uint16_t *order) {
     }
 }
 
-int sample(Sampling &, Result *, int);
 using Clock = std::chrono::steady_clock;
 struct Engine::Impl {
     Config config;
@@ -82,24 +82,29 @@ struct Engine::Impl {
                     return true;
         return false;
     }
-    // Explicit logits and sampling outside the GPU shortlist need both halves.
-    bool fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
-        bool random = stochastic(batch, sampling);
-        bool compact = random && !logits;
-        if (compact) {
+    enum class Scores { Host, Shortlist, DeviceDraw };
+    static bool wide(const Sampling &s) { return s.topK <= 0 || s.topK > SampleTop; }
+    Scores fetchScores(int batch, int rows, Sampling **sampling, bool logits = false) {
+        if (!logits && stochastic(batch, sampling)) {
+            bool small = false;
+            int width = rows / batch;
             for (int i = 0; i < batch; ++i) {
                 auto *s = sampling[i];
-                if (s && s->temperature > 0 && (s->topK <= 0 || s->topK > SampleTop))
-                    compact = false;
+                if (!s || s->temperature <= 0)
+                    continue;
+                if (wide(*s))
+                    sampleGpu(d, i * width, width, *s);
+                else
+                    small = true;
             }
-            if (compact) {
+            if (small) {
                 shortlist(d, rows);
                 GPU(cudaMemcpyAsync(host.choices, d.t.choices, size_t(rows) * SampleTop * sizeof(Result),
                                     cudaMemcpyDeviceToHost, d.stream));
-                return true;
             }
+            return small ? Scores::Shortlist : Scores::DeviceDraw;
         }
-        if (random || logits) {
+        if (logits) {
             if (d.sent) {
                 // Copy disjoint halves into the pinned buffer directly. The left
                 // projection has a wider source pitch on Volta and Turing.
@@ -111,19 +116,24 @@ struct Engine::Impl {
                 GPU(cudaMemcpy2DAsync(host.logits, 2 * half, d.t.scores, ShardStride * sizeof(B), half, rows,
                                       cudaMemcpyDeviceToHost, d.stream));
                 joinPeer(d);
-                return false;
+                return Scores::Host;
             }
             GPU(cudaMemcpyAsync(host.logits, d.t.scores, size_t(rows) * Vocab * sizeof(B),
                                 cudaMemcpyDeviceToHost, d.stream));
         }
-        return false;
+        return Scores::Host;
     }
-    Result select(Sampling *s, int index, bool compact = false) {
+    Result select(Sampling *s, int index, Scores source = Scores::Host) {
         if (!s || s->temperature <= 0.f)
             return host.results[index];
         require(s->state != 0 && s->topP > 0 && s->topP <= 1 && std::isfinite(s->temperature),
                 "Invalid sampler");
-        if (compact) {
+        if (source != Scores::Host && wide(*s)) {
+            // Only the path actually visited by tree::verify consumes draws.
+            nextDraw(s->state);
+            return host.results[index];
+        }
+        if (source == Scores::Shortlist) {
             auto *choices = host.choices + index * SampleTop;
             std::copy_n(choices, s->topK, work);
             int id = sample(*s, work, s->topK);
@@ -648,6 +658,7 @@ void Engine::warm() {
     // Only direct P2P links can fork and join both streams in a graph.
     const bool capture = s.config.graphs && !s.d.stage;
     shortlist(s.d, s.layout.outputs);
+    sampleGpu(s.d, 0, 1, {1.f, .95f, 0, 123});
 #ifdef FASTMUSE_SM75
     const bool allShapes = capture && tiledGraphs(s.d);
     auto captureRows = [&](int rows) { return capture && (allShapes || rows <= turingRowLimit(s.d)); };
@@ -763,14 +774,14 @@ const Result *Engine::Impl::forward(const Row *rows, int n, int count, float *lo
         batch.trimDraft = s.d.fqDraft && s.config.window && !s.config.prefix && n > Window;
         target(s.d, n, count, batch);
     }
+    auto source = s.fetchScores(count, count, sampling, logits != nullptr);
     if (count)
         GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, count * sizeof(Result), cudaMemcpyDeviceToHost,
                             stream));
-    bool compact = s.fetchScores(count, count, sampling, logits != nullptr);
     GPU(cudaStreamSynchronize(stream));
     if (sampling)
         for (int i = 0; i < count; i++)
-            s.host.results[i] = s.select(sampling[i], i, compact);
+            s.host.results[i] = s.select(sampling[i], i, source);
     if (logits)
         for (int i = 0; i < count * Vocab; i++)
             logits[i] = softcap(float(s.host.logits[i]));
@@ -830,7 +841,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     if (!s.replayed)
         s.draft(batch, width);
     flrt::paths::verification(m, s.replayed);
-    bool compact = s.fetchScores(batch, m, sampling);
+    auto source = s.fetchScores(batch, m, sampling);
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
     GPU(cudaStreamSynchronize(stream));
@@ -841,7 +852,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         const Row *nodes = s.host.rows + i * width;
         auto &o = output[i];
         int leaf = tree::verify(nodes, width, branching, o, [&](int j) {
-            return s.select(sampling ? sampling[i] : nullptr, i * width + j, compact).token;
+            return s.select(sampling ? sampling[i] : nullptr, i * width + j, source).token;
         });
         if (!branching)
             continue;
