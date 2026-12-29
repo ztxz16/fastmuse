@@ -293,6 +293,15 @@ struct Server {
                 x.error(404);
                 return;
             }
+            auto neutral = [&](const char *key, double value) {
+                const auto &v = field(doc, key);
+                return v.IsNull() || (v.IsNumber() && v.GetDouble() == value);
+            };
+            if (!neutral("frequency_penalty", 0) || !neutral("presence_penalty", 0) ||
+                !neutral("repetition_penalty", 1)) {
+                x.error(400);
+                return;
+            }
             x.limit = integer(doc, "max_tokens", integer(doc, "max_completion_tokens", 256));
             x.sampler.temperature = real(doc, "temperature", 0);
             x.sampler.topP = real(doc, "top_p", 1);
@@ -319,8 +328,7 @@ struct Server {
             media.slot = slot;
             if (x.limit <= 0 || x.limit >= c.context || x.sampler.temperature < 0 ||
                 x.sampler.temperature > 2 || x.sampler.topP <= 0 || x.sampler.topP > 1 || x.sampler.topK < 0 ||
-                x.sampler.topK > Vocab || real(doc, "frequency_penalty", 0) != 0 ||
-                real(doc, "presence_penalty", 0) != 0 || integer(doc, "n", 1) != 1 ||
+                x.sampler.topK > Vocab || integer(doc, "n", 1) != 1 ||
                 !chat(prompt, doc, scratch.get() + 8 * MiB, &media)) {
                 x.error(400);
                 return;
