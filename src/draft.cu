@@ -1150,7 +1150,7 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
     w.tiles = space.take<Result>(outputs * Top * tileSlots);
 }
 #if FASTMUSE_SM == 70
-void appendDraft(Device &d, int m, int first) {
+void appendDraft(Device &d, int m, int first, bool) {
     auto &w = d.draft;
     auto &a = d.t;
     if (d.sent) {
@@ -1475,7 +1475,7 @@ void initDraftTuring() {
     cfg((const void *)draftGroupedMma<32>);
 }
 #endif
-void appendDraft(Device &d, int m, int first) {
+void appendDraft(Device &d, int m, int first, bool prefill) {
     auto &w = d.draft;
     auto &a = d.t;
 #ifdef FASTMUSE_SM75
@@ -1528,14 +1528,15 @@ void appendDraft(Device &d, int m, int first) {
         joinPeer(d);
         return;
     }
+    densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
 #else
     if (d.sent)
         return appendPair(d, m, false, first);
+    dense(d, w.features + size_t(first) * DraftLayers * H, w.fc, a.proj, m, H, H * DraftLayers, prefill);
 #endif
-    densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
     normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
     for (auto &l : w.layers) {
-        dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H);
+        dense(d, a.x, l.kv(), a.packed, m, DraftKV * 2, H, prefill);
         positions<true>
             <<<dim3(m, 4), 128, 0, d.stream>>>(a.packed, nullptr, l.knorm, l.cache, a.row + first,
                                                 w.capacity, 1);
@@ -1904,6 +1905,7 @@ void warmDense(Device &d, int m, int outputs) {
             }
     // Capture the activation bindings for tiled prefill once per row count.
     // All layers share the tile buffer and read their own compressed blocks.
+    const bool draftPanels = d.gg.prefill && d.gg.draft == GGLayout::Native && w.fc && !d.sent;
     if (d.gg.prefill || d.nvTarget || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
         int first = d.nvTarget ? panelRows(MmaPrefillMin) : d.gg.prefill ? GGPrefillMin : LongPanelMin;
@@ -1916,6 +1918,12 @@ void warmDense(Device &d, int m, int outputs) {
             project(d, l.o, t.attention, t.proj, n);
             project(d, l.gateup, t.x, t.gateup, n);
             project(d, l.down, t.mid, t.proj, n);
+            // Prompt features and KV use the same scratch, but have distinct graph bindings.
+            if (draftPanels) {
+                dense(d, w.features, w.fc, t.proj, n, H, H * DraftLayers, true);
+                for (auto &layer : w.layers)
+                    dense(d, t.x, layer.kv(), t.packed, n, DraftKV * 2, H, true);
+            }
         }
     }
 #endif
@@ -1971,6 +1979,8 @@ void warmDense(Device &d, int m, int outputs) {
             joinPeer(d);
         } else
 #else
+        if (draftPanels && n >= GGPrefillMin && n > outputs)
+            continue;
         if (d.sent)
             appendPair(d, n, true);
         else

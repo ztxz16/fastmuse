@@ -128,7 +128,7 @@ cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int str
         p.launch(d, x, static_cast<B *>(d.t.blasSpace), y, &graph);
     return graph;
 }
-void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
+void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k, bool prefill) {
     if (d.fqDraft && d.fqDraftWeights.count(w))
         return fqDraftLinear(d, x, w, y, rows, n, k);
     if (d.fqTarget && (n == Vocab || n == Vocab / 2))
@@ -138,7 +138,7 @@ void dense(Device &d, B *x, B *w, B *y, int rows, int n, int k) {
         bool prompt = d.nvTarget && rows >= LongPanelMin && (k == DraftLayers * H || n == DraftKV * 2);
         return nvLinear(d, x, w, y, rows, n, k, prompt);
     }
-    if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k))
+    if (!d.gg.parts.empty() && ggLinear(d, w, x, y, rows, n, k, {0, prefill}))
         return;
     auto &store = *d.plans;
     int m = bucket(rows);

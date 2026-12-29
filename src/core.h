@@ -520,13 +520,13 @@ void draftKvVoltaNVFP4(Device &, const NVFP4Mat &qkv, bool right, const B *x, B 
 void freePlans(Device &);
 void warmDense(Device &, int, int);
 #ifdef FASTMUSE_SM75
-inline void dense(Device &d, B *x, B *w, B *y, int m, int n, int k) {
+inline void dense(Device &d, B *x, B *w, B *y, int m, int n, int k, bool = false) {
     if (d.fqTarget && n == Vocab)
         return fqLinear(d, x, w, y, m, n, k);
     densePair(d, x, w, w == d.model.head ? d.model.otherHead : nullptr, y, m, n, k);
 }
 #else
-void dense(Device &, B *x, B *w, B *y, int rows, int n, int k);
+void dense(Device &, B *x, B *w, B *y, int rows, int n, int k, bool prefill = false);
 inline void densePair(Device &d, B *x, B *w, B *, B *y, int m, int n, int k, bool = false) {
     dense(d, x, w, y, m, n, k);
 }
@@ -566,7 +566,7 @@ void shareGate(Device &, Device &, int, bool, int first = 0);
 void beginPair(Device &, int);
 void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const float *);
 void encodeFrame(Device &, int, int, int, int);
-void appendDraft(Device &, int, int);
+void appendDraft(Device &, int, int, bool prefill);
 void propose(Device &, int, int);
 void draftPlan(Device &, Allocation &, const Layout &);
 void target(Device &, int rows, int outputs, AttentionBatch batch);

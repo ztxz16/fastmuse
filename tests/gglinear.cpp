@@ -380,6 +380,26 @@ bool checkPrefill(Type left, Type right, bool tiled = false) {
         ok &= std::equal(paddedTail.begin(), end, ref.begin());
         ok &= std::all_of(end, paddedTail.end(), [](uint16_t x) { return x == 0; });
         unseal();
+        // Draft KV uses dense() with contiguous outputs. The prompt may use
+        // all padded rows, but verification of the same length must not.
+        auto compact = [&](int m, bool prompt) {
+            GPU(cudaMemsetAsync(y, 0, padded * stride * sizeof(B), d.stream));
+            dense(d, x, reinterpret_cast<B *>(w), y, m, 2 * cols, K, prompt);
+        };
+        compact(GGPrefillMin, true);
+        seal();
+        for (bool prompt : {true, false}) {
+            compact(tail, prompt);
+            read(paddedTail);
+            for (int i = 0; i < GGPrefillMin; ++i) {
+                auto row = paddedTail.begin() + i * 2 * cols;
+                if (i < tail || prompt)
+                    ok &= std::equal(row, row + 2 * cols, ref.begin() + i * stride + 2 * cols);
+                else
+                    ok &= std::all_of(row, row + 2 * cols, [](uint16_t x) { return x == 0; });
+            }
+        }
+        unseal();
     }
     freePlans(d);
     GPU(cudaStreamDestroy(d.stream));
@@ -401,7 +421,7 @@ int main(int argc, char **argv) {
     Device d{};
 #ifndef FASTMUSE_SM75
     if (!projectionOnly && (!checkPrefill(Q4_K, Q8_0) || !checkPrefill(Q2_0, IQ3_XXS) ||
-                            !checkPrefill(IQ2_S, IQ3_S)))
+                            !checkPrefill(IQ2_S, IQ3_S) || !checkPrefill(Q4_0, Q4_0)))
         return 1;
 #endif
     constexpr Type stripes[] = {Q3_K, Q6_K, Q4_0};

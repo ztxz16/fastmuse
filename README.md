@@ -34,8 +34,10 @@ cmake --install build --prefix "$PWD/dist"
 cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTMUSE_ARCH=120a -DCMAKE_PREFIX_PATH=C:/deps
 cmake --build build-win --parallel 4
 ctest --test-dir build-win --output-on-failure
-.\build-win\fastmuse.exe MODEL.gguf --draft DRAFT.gguf --lookahead auto:7 --host-embedding --gguf-a8 --context 4096 --chunk 256 --threads 4 --serve 8091
+.\build-win\fastmuse.exe MODEL.gguf --draft DRAFT.gguf --lookahead auto:7 --host-embedding --gguf-a8 --context 4096 --chunk 1024 --threads 4 --serve 8091
 ```
+
+示例使用默认的 1024 行分块，减少长提示词反复解包权重的次数。显存紧张时可降到 `--chunk 256`。
 
 Windows 支持文本 CLI 和本地 HTTP 服务。MSVC 构建默认关闭 FlashInfer，SM120a 使用通用 cuBLASLt 路径。图像与视频输入、glibc 分配拦截和独立驱动审计仅在 Linux 上提供。Windows 的 `seal()` 只标记推理阶段。
 
@@ -226,7 +228,7 @@ SM80 及以上的 FP8-block 后端上，残差和常规中间结果使用 BF16�
 - 单行 IQ 投影按权重格式分派。启用 `--gguf-a8` 时，IQ2_XXS、IQ3_XXS、IQ4_XS、IQ4_NL 每线程累加 32 个值，其他 IQ 格式累加 16 个值，每组共用同一权重和激活缩放系数。默认 BF16 激活路径保留原累加顺序。
 - 浮点权重、主机暂存权重及专用 Q8 分块布局沿用原路径。
 
-SM80 及以上设备的 量化主模型投影（输入宽度为 256 的倍数）可分块解包后使用 cuBLASLt 计算，输入为 BF16，累加为 FP32。启用这条路径时，每张卡复用 128 MiB 的临时区，主卡与原有 32 MiB 工作区共用空间。各层复用预热时捕获的矩阵乘。预填充容量至少 128 行时，原生布局从 65 行起可复用预热的分块矩阵乘，下面的 16×256 分块布局从 192 行切换。
+SM80 及以上设备的 量化主模型投影（输入宽度为 256 的倍数）可分块解包后使用 cuBLASLt 计算，输入为 BF16，累加为 FP32。启用这条路径时，每张卡复用 128 MiB 的临时区，主卡与原有 32 MiB 工作区共用空间。各层复用预热时捕获的矩阵乘。预填充容量至少 128 行时，原生布局从 65 行起可复用预热的分块矩阵乘，下面的 16×256 分块布局从 192 行切换。单卡 GGUF 主模型搭配 GGUF 草稿时，草稿的特征和 KV 投影在预填充阶段也可复用该工作区。解码和推测验证仍按实际行数执行。
 
 SM80 及以上设备可在加载时将 Q4_K、Q4_0、Q8_0 投影直接重排成 16 行、256 列的分块。各块保留原始量化值和缩放信息，占用字节数不变，无需转换模型文件。解码和验证用 Tensor Core 计算整数权重与 BF16 激活的点积，在 FP32 中应用缩放和最小值修正。相邻同类型的 QKV 和 GateUp 投影可合并执行。此路径不适用于嵌入、视觉和候选表。`--gguf-a8` 保留原生 GGUF 布局，避免把重排后的权重传给 A8 内核。计算顺序发生变化时，分数接近的候选可能交换排名。
 
