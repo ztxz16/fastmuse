@@ -100,7 +100,8 @@ int main() try {
         auto variant = w;
         variant.quantMethod = format;
         auto choices = search<Muse>(automatic, variant, gpu, host);
-        require(!choices.empty() && choices.front().precision == "auto", "unexpected FP8 override");
+        require(!choices.empty() && choices.front().precision == (variant.quantMethod == "gguf" ? "bf16" : "auto"),
+                "unexpected default precision");
         auto forced = automatic;
         forced.precision = "fp8";
         bool invalid = false;
@@ -110,6 +111,37 @@ int main() try {
             invalid = true;
         }
         require(invalid, "incompatible precision accepted");
+    }
+    auto gg = w;
+    gg.quantMethod = "gguf";
+    gg.preferredPrecision = "a8";
+    auto activation = [&](Request request, const char *expected) {
+        auto choices = search<Muse>(request, gg, gpu, host);
+        require(!choices.empty() && choices.front().precision == expected, "wrong GGUF precision");
+        mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, request, choices, 0);
+        require(std::count(mapped.storage.begin(), mapped.storage.end(), "--gguf-a8") ==
+                    (choices.front().precision == "a8"), "wrong GGUF activation flag");
+    };
+    activation(automatic, Muse::sm == 120 ? "a8" : "bf16");
+    auto largerBatch = automatic;
+    largerBatch.batch = 3;
+    activation(largerBatch, "bf16");
+    if (Muse::sm >= 75) {
+        auto fp8Kv = automatic;
+        fp8Kv.kv = "fp8";
+        activation(fp8Kv, "bf16");
+    }
+    auto selected = automatic;
+    selected.precision = "bf16";
+    activation(selected, "bf16");
+    gg.preferredPrecision.clear();
+    activation(automatic, "bf16");
+    selected.precision = "a8";
+    activation(selected, "a8");
+    try {
+        search<Muse>(selected, w, gpu, host);
+        return 1;
+    } catch (const std::invalid_argument &) {
     }
     auto pair = automatic;
     pair.cards = 2;

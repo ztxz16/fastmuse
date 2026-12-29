@@ -12,15 +12,16 @@ namespace fhlaunch {
 struct Muse : LaunchDefaults {
     static constexpr const char *name = "fastmuse", *method = "dflash2", *port = "--serve";
     static constexpr bool modelId = true;
+    static constexpr bool ggufActivations = true;
     static constexpr int sm = FASTMUSE_SM, depth = 7;
     static inline const std::string description =
         R"({"schema":1,"engine":"fastmuse","family":"muse_glimmer","sm":)" + std::to_string(sm) +
-        R"(,"formats":["fp8","int4","nvfp4","gguf","w8a8"],"kv":["bf16","fp8"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8"],"parallel":["tp"],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
+        R"(,"formats":["fp8","int4","nvfp4","gguf","w8a8"],"kv":["bf16","fp8"],"memory":["strict"],"speculative":["dflash2"],"precision":["fp8","bf16","a8"],"parallel":["tp"],"limits":{"concurrency":64,"chunk":8192,"threads":64,"draft_tokens":7,"resident":false,"threshold":false,"experts":false},"protocols":["chat/completions"]})";
     static constexpr const char *help =
         " MODEL --hub [--dry-run] [--port 8000] [--candidate 0|1|2]\n"
         "  --profile auto|chat|agent|api|long --context 8K --concurrency 2 --devices 0\n"
         "  --gpu-memory 48G --host-memory 8G --memory auto|strict --kv auto|bf16|fp8\n"
-        "  --precision auto|fp8 --prefix-cache auto|on|off --chunk N --threads N\n"
+        "  --precision auto|fp8|bf16|a8 (bf16/a8: GGUF activations) --prefix-cache auto|on|off --chunk N --threads N\n"
         "  --speculative auto|off|dflash2 --draft-tokens auto|1..7\n"
         "Omit options for automatic planning. DFlash2 uses FASTLLM_HUB_FASTMUSE_DFLASH_DIR.\n";
     static Weights inspect(const Path &dir) {
@@ -29,12 +30,29 @@ struct Muse : LaunchDefaults {
         Weights w;
         const bool gguf = gg::modelFile(dir);
         Format format = Format::FP8;
-        auto inspectFile = [](const Path &file, bool assistant, Size &size) {
-            gg::Reader reader(gg::resolve(file, assistant ? "dflash" : ""));
+        auto inspectFile = [&](const Path &file, bool assistant, Size &size) {
+            const auto path = gg::resolve(file, assistant ? "dflash" : "");
+            gg::Reader reader(path);
             Size bytes = 0;
             for (const auto &[name, tensor] : reader.tensors) bytes += tensor.bytes;
             require(bytes > 0, "empty GGUF weights");
             size = mib(bytes);
+            // Match the tested single-file GSQ-RCO layout, including the assistant
+            // when present. Other quantizers also publish files named IQ3_S.
+            if (sm == 120 && reader.files.size() == 1) {
+                const auto &names = reader.strings;
+                const auto type = reader.numbers.find("general.file_type");
+                auto matches = [&](const char *name, int format, uintmax_t length) {
+                    return names.count("general.name") && names.at("general.name") == name &&
+                           type != reader.numbers.end() && type->second == format &&
+                           std::filesystem::file_size(path) == length;
+                };
+                if (!assistant && matches("Muse Glimmer 1.5 30B GSQ-RCO", 26, 13442362880ULL))
+                    w.preferredPrecision = "a8";
+                if (assistant && !matches("Muse Glimmer 1.5 30B Assistant", 15, 1883988992ULL))
+                    w.preferredPrecision.clear();
+            } else if (assistant)
+                w.preferredPrecision.clear();
             return gg::validateGGUF(reader, assistant, false);
         };
         if (gguf) {
@@ -104,7 +122,8 @@ struct Muse : LaunchDefaults {
         require(r.batch <= fastmuse::MaxBatch && r.chunk <= 8192 && r.threads <= 64 && r.width <= 7,
                 "excessive engine limits");
         require((r.kv == "auto" || r.kv == "bf16" || r.kv == "fp8") &&
-                    (r.precision == "auto" || (r.precision == "fp8" && (w.quantMethod.empty() || w.quantMethod == "fp8"))),
+                    (r.precision == "auto" || (r.precision == "fp8" && (w.quantMethod.empty() || w.quantMethod == "fp8")) ||
+                     (w.quantMethod == "gguf" && (r.precision == "bf16" || r.precision == "a8"))),
                 "incompatible Muse precision or KV");
         require(r.spec == "off" || r.spec == "auto" || (r.spec == "dflash2" && w.draftLimit > 0),
                 "draft not available");
@@ -119,6 +138,13 @@ struct Muse : LaunchDefaults {
         if (fp8)
             p.arg("--kv-cache-dtype", p.dtype);
         p.precision = w.quantMethod.empty() || w.quantMethod == "fp8" ? "fp8" : "auto";
+        if (w.quantMethod == "gguf") {
+            const bool automatic = r.precision == "auto" && sm == 120 && w.preferredPrecision == "a8" &&
+                                   !fp8 && p.batch <= 2 && p.context <= 131072;
+            p.precision = r.precision == "a8" || automatic ? "a8" : "bf16";
+            if (p.precision == "a8")
+                p.args.push_back("--gguf-a8");
+        }
         p.fixed = w.fixed + 80;
         if (w.quantMethod == "w8a8") {
             p.arg("--tp", 1); // Second index in the remapped visible pair.
