@@ -1909,7 +1909,7 @@ void warmDense(Device &d, int m, int outputs) {
     if (d.gg.prefill || d.nvTarget || fp8Panel(d, m)) {
         auto &l = d.model.layer[0];
         int first = d.nvTarget ? panelRows(MmaPrefillMin) : d.gg.prefill ? GGPrefillMin : LongPanelMin;
-        for (int n = first; n <= m; n = panelRows(n + 1)) {
+        for (int n = first; n <= m; n = panelRows(n + 1, d.gg.prefill)) {
             if (d.sent) {
                 warmPair(d, n, true);
                 continue;

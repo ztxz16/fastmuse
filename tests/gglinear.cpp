@@ -299,8 +299,9 @@ bool checkEmbedding() {
 #ifndef FASTMUSE_SM75
 // Replay a ragged mixed projection into the second half of a TP destination.
 // Compare with the original WMMA kernel, including the untouched first half.
+template <int rows = 257>
 bool checkPrefill(Type left, Type right, bool tiled = false) {
-    constexpr int cols = 128, stride = 4 * cols, rows = 257, padded = panelRows(rows);
+    constexpr int cols = 128, stride = 4 * cols, padded = panelRows(rows, true);
     static_assert(padded <= bucket(rows));
     Device d{};
     d.gg.prefill = true;
@@ -367,7 +368,7 @@ bool checkPrefill(Type left, Type right, bool tiled = false) {
         // The smallest tail that fits in a 128-row bucket reuses the graph.
         // The adjacent 64-row case must not touch a single padded output.
         constexpr int tail = GGPrefillMin / 2 + 1;
-        static_assert(panelRows(tail) == bucket(tail) && panelRows(tail - 1) > bucket(tail - 1));
+        static_assert(panelRows(tail, true) == bucket(tail) && panelRows(tail - 1, true) > bucket(tail - 1));
         std::vector<uint16_t> paddedTail(GGPrefillMin * stride);
         ok &= run(GGPrefillMin, true);
         seal();
@@ -420,8 +421,10 @@ int main(int argc, char **argv) {
         return 77;
     Device d{};
 #ifndef FASTMUSE_SM75
+    static_assert(panelRows(1100, true) == 1152 && panelRows(1100) == 1280);
+    static_assert(panelRows(2048, true) == 2048 && panelRows(2049, true) == panelRows(2049));
     if (!projectionOnly && (!checkPrefill(Q4_K, Q8_0) || !checkPrefill(Q2_0, IQ3_XXS) ||
-                            !checkPrefill(IQ2_S, IQ3_S) || !checkPrefill(Q4_0, Q4_0)))
+                            !checkPrefill<1100>(IQ2_S, IQ3_S) || !checkPrefill<1100>(Q4_0, Q4_0)))
         return 1;
 #endif
     constexpr Type stripes[] = {Q3_K, Q6_K, Q4_0};

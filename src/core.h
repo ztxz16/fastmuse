@@ -337,8 +337,10 @@ constexpr int GGPrefillMin = 128, MmaPrefillMin = 192;
 constexpr int Fp8DownTile64Min = 65;
 #endif
 // Round within the power-of-two allocation. Inactive rows stay out of KV.
-constexpr int panelRows(int m) {
-    int step = m <= 1024 ? 128 : (m <= 2048 ? 256 : 512);
+// Four extra GGUF sizes keep 128-row granularity through 2048 without
+// growing the set of prewarmed graphs for other weight formats.
+constexpr int panelRows(int m, bool gguf = false) {
+    const int step = m > 2048 ? 512 : (m > 1024 && !gguf ? 256 : 128);
     return (m + step - 1) / step * step;
 }
 constexpr size_t PanelBytes = 128u << 20;

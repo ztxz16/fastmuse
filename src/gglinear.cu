@@ -486,7 +486,7 @@ bool ggLinear(Device &d, const void *weights, B *x, B *y, int m, int n, int k, G
 #ifndef FASTMUSE_SM75
     // A 65..127 row tail already has a 128-row allocation. Reuse that
     // prewarmed binding, without enabling extra workspace for small contexts.
-    const bool tiledPrefill = opts.prefill && d.gg.prefill && panelRows(m) <= bucket(m);
+    const bool tiledPrefill = opts.prefill && d.gg.prefill && panelRows(m, true) <= bucket(m);
 #endif
     for (int offset = 0; offset < n; ++part) {
         require(part != d.gg.parts.end() && part->second.cols == k && part->second.rows <= n - offset,

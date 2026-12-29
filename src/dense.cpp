@@ -113,7 +113,7 @@ void Plan::launch(Device &d, B *x, B *w, B *y, cudaGraphExec_t *record) {
 }
 cudaGraphExec_t panelGemm(Device &d, B *x, B *y, int rows, int n, int k, int stride) {
     auto &store = *d.plans;
-    int m = panelRows(rows);
+    int m = panelRows(rows, d.gg.prefill);
     DensePlans::Key key{x, y, m, n, k, stride};
     auto it = store.prefill.find(key);
     if (it != store.prefill.end())
