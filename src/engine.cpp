@@ -463,8 +463,7 @@ struct Engine::Impl {
         require(!c.fp8Kv, "FP8 KV requires SM75 or newer");
 #endif
         const GGFiles files(c);
-        require(!c.ggufA8 || (!c.cpu && (files.target || files.assistant)), "--gguf-a8 requires CUDA and GGUF");
-        d.gg.a8 = c.ggufA8;
+        d.gg.a8 = c.ggufA8 && (files.target || files.assistant);
         if (files.target)
             d.gg.target = GGLayout::Native;
         if (files.assistant)

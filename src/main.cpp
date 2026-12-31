@@ -28,7 +28,8 @@ void usage() {
          "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
-         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--host-embedding] [--host-draft] [--gguf-a8]\n"
+         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--host-embedding] [--host-draft]\n"
+         "    [--gguf-a8 | --no-gguf-a8]  INT8 activations for eligible GGUF projections (default on)\n"
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] "
 #endif
@@ -122,8 +123,8 @@ int main(int argc, char **argv) try {
             c.hostEmbedding = true;
         else if (flag == "--host-draft")
             c.hostDraft = true;
-        else if (flag == "--gguf-a8")
-            c.ggufA8 = true;
+        else if (flag == "--gguf-a8" || flag == "--no-gguf-a8")
+            c.ggufA8 = flag == "--gguf-a8";
         else if (flag == "--no-graph")
             c.graphs = false;
         else if (flag == "--full-kv")

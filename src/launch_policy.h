@@ -139,11 +139,11 @@ struct Muse : LaunchDefaults {
             p.arg("--kv-cache-dtype", p.dtype);
         p.precision = w.quantMethod.empty() || w.quantMethod == "fp8" ? "fp8" : "auto";
         if (w.quantMethod == "gguf") {
-            const bool automatic = r.precision == "auto" && sm == 120 && w.preferredPrecision == "a8" &&
-                                   !fp8 && p.batch <= 2 && p.context <= 131072;
+            const bool automatic = r.precision == "auto" &&
+                                   (sm == 75 || (sm == 120 && w.preferredPrecision == "a8" &&
+                                                 !fp8 && p.batch <= 2 && p.context <= 131072));
             p.precision = r.precision == "a8" || automatic ? "a8" : "bf16";
-            if (p.precision == "a8")
-                p.args.push_back("--gguf-a8");
+            p.args.push_back(p.precision == "a8" ? "--gguf-a8" : "--no-gguf-a8");
         }
         p.fixed = w.fixed + 80;
         if (w.quantMethod == "w8a8") {

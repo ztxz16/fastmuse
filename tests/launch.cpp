@@ -96,11 +96,12 @@ int main() try {
     require(!longPlans.empty() && longPlans.front().context == 1048576 &&
                 longPlans.front().width == 7 && longPlans.front().draft == longWeights.draft + 720,
             "1M DFlash2 ring and features");
+    constexpr auto fallback = Muse::sm == 75 ? "a8" : "bf16";
     for (const auto *format : {"int4", "nvfp4", "gguf"}) {
         auto variant = w;
         variant.quantMethod = format;
         auto choices = search<Muse>(automatic, variant, gpu, host);
-        require(!choices.empty() && choices.front().precision == (variant.quantMethod == "gguf" ? "bf16" : "auto"),
+        require(!choices.empty() && choices.front().precision == (variant.quantMethod == "gguf" ? fallback : "auto"),
                 "unexpected default precision");
         auto forced = automatic;
         forced.precision = "fp8";
@@ -121,21 +122,23 @@ int main() try {
         mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, request, choices, 0);
         require(std::count(mapped.storage.begin(), mapped.storage.end(), "--gguf-a8") ==
                     (choices.front().precision == "a8"), "wrong GGUF activation flag");
+        require(std::count(mapped.storage.begin(), mapped.storage.end(), "--no-gguf-a8") ==
+                    (choices.front().precision == "bf16"), "wrong GGUF BF16 flag");
     };
-    activation(automatic, Muse::sm == 120 ? "a8" : "bf16");
+    activation(automatic, Muse::sm == 120 ? "a8" : fallback);
     auto largerBatch = automatic;
     largerBatch.batch = 3;
-    activation(largerBatch, "bf16");
+    activation(largerBatch, fallback);
     if (Muse::sm >= 75) {
         auto fp8Kv = automatic;
         fp8Kv.kv = "fp8";
-        activation(fp8Kv, "bf16");
+        activation(fp8Kv, fallback);
     }
     auto selected = automatic;
     selected.precision = "bf16";
     activation(selected, "bf16");
     gg.preferredPrecision.clear();
-    activation(automatic, "bf16");
+    activation(automatic, fallback);
     selected.precision = "a8";
     activation(selected, "a8");
     try {

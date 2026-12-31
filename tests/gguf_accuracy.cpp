@@ -80,6 +80,7 @@ int main(int argc, char **argv) try {
     for (auto &s : references)
         s.scores.resize(Vocab);
     std::vector<float> scores(Vocab);
+    config.ggufA8 = false;
     Config quantized = config;
     quantized.ggufA8 = true;
     Engine baseline(config), candidate(quantized);

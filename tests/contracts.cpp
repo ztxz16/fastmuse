@@ -157,6 +157,7 @@ bool testMetadata() {
 
 // Exercise the file reader without downloading weights or requiring a GPU.
 bool testGGUF() {
+    static_assert(Config{}.ggufA8, "GGUF activation quantization must be on by default");
     namespace fs = std::filesystem;
     struct Files {
         fs::path dir;
