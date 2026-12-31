@@ -1,5 +1,4 @@
 #include "core.h"
-#include <algorithm>
 #include "tree.h"
 #include <array>
 #include <algorithm>
@@ -89,7 +88,7 @@ uint32_t checksum(const uint16_t *src, int stride) {
 // Compare with the original no-workspace dot path, including a final odd
 // 256-column block, two-byte aligned rows and strided partial outputs.
 template <int k = 3 * K, size_t Count> bool checkShort(const Type (&types)[Count], bool a8) {
-    constexpr int cols = 19, stride = cols * Count + 8, rows = 9;
+    constexpr int cols = 19, stride = cols * Count + 8, rows = FASTMUSE_SM == 75 ? 17 : 9;
     Device d{};
     Allocation arena;
     std::vector<uint8_t> src;
@@ -155,14 +154,19 @@ template <int k = 3 * K, size_t Count> bool checkShort(const Type (&types)[Count
         auto run = [&](B *scratch, auto &out) {
             d.t.blasSpace = scratch;
             d.gg.a8 = a8 && scratch != nullptr;
-            // Nine rows must bypass both short paths.
-            const auto &values = (scratch || m > 8) ? input : reference;
+            // The last row count must bypass the A8 short path.
+            const auto &values = (scratch || m == rows) ? input : reference;
             // Compare aligned IQ GEMV against its 8-byte aligned BF16 fallback.
             auto *in = x + (!a8 && scratch && m == 1 ? 4 : 0);
             GPU(cudaMemcpy(in, values.data(), values.size() * sizeof(B), cudaMemcpyHostToDevice));
             GPU(cudaMemset(y, 0, out.size() * sizeof(B)));
-            if (!ggLinear(d, w, in, y + 3, m, cols * std::size(types), k, {stride}))
-                return false;
+            // Keep the reference on the original dot path; the larger native
+            // fallback may round the weights to half before multiplication.
+            int step = !scratch && a8 && m < rows ? 8 : m;
+            for (int i = 0; i < m; i += step)
+                if (!ggLinear(d, w, in + i * k, y + 3 + i * stride, std::min(m - i, step),
+                              cols * std::size(types), k, {stride}))
+                    return false;
             GPU(cudaMemcpy(out.data(), y, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
             return true;
         };
@@ -197,6 +201,9 @@ bool checkTree() {
     return leaf == 4 && calls == 3 && out.count == 3 && out.ids[0] == 8 && out.ids[1] == 9 && out.ids[2] == 11;
 }
 
+#endif
+
+#if FASTMUSE_SM >= 75
 // Use the native projection as an independent reference. Distinct rows and
 // blocks expose the direction of the GGUF rotary permutation. One-hot inputs
 // visit every coefficient, including a partial final activation tile.
@@ -223,7 +230,10 @@ bool checkMma() {
     uint8_t *raw;
     GPU(cudaHostAlloc(reinterpret_cast<void **>(&raw), cols * rowBytes(Q8_0, inner), cudaHostAllocMapped));
     std::vector<uint16_t> ref(cols * inner), out(ref.size());
-    for (auto type : {Q4_0, Q4_K, Q8_0}) {
+    for (const auto &fixture : cases) {
+        auto type = fixture.type;
+        if (!GGPart::canTile(type, inner))
+            continue;
         size_t pitch = rowBytes(type, inner);
         std::vector<uint8_t> native(pitch * cols);
         for (int i = 0; i < cols; ++i) {
@@ -243,8 +253,9 @@ bool checkMma() {
         d.gg.parts[a] = {type, cols, inner};
         d.gg.parts[b] = {type, cols, inner, true};
         auto project = [&](uint8_t *w, int rows, auto &result) {
-            for (int r = 0; r < inner; r += rows)
-                if (!ggLinear(d, w, x + r * inner, y + r * cols, std::min(rows, inner - r), cols, inner))
+            int count = int(result.size() / cols);
+            for (int r = 0; r < count; r += rows)
+                if (!ggLinear(d, w, x + r * inner, y + r * cols, std::min(rows, count - r), cols, inner))
                     return false;
             GPU(cudaMemcpy(result.data(), y, result.size() * sizeof(B), cudaMemcpyDeviceToHost));
             return true;
@@ -257,9 +268,177 @@ bool checkMma() {
                 return false;
             }
         }
+#if FASTMUSE_SM == 75
+        d.gg.a8 = true;
+        // A one-hot group is represented exactly as (127, scale=1/127).
+        for (int rows : {8, 9, 15, 16}) {
+            if (!project(b, rows, out) || out != ref) {
+                fprintf(stderr, "GGUF tiled A8 projection type %d rows %d failed\n", type, rows);
+                return false;
+            }
+        }
+        // Non-integral inputs expose a silent half fallback or a second
+        // K16 lane exchange when the same weights serve both tiles.
+        std::vector<B> dense(16 * inner);
+        for (size_t i = 0; i < dense.size(); ++i)
+            dense[i] = B(float(int(i * 73 % 257) - 128) / 131.f);
+        GPU(cudaMemcpy(x, dense.data(), dense.size() * sizeof(B), cudaMemcpyHostToDevice));
+        std::vector<uint16_t> narrow(16 * cols), wide(narrow.size());
+        if (!project(b, 8, narrow))
+            return false;
+        for (int rows = 9; rows <= 16; ++rows) {
+            if (!project(b, rows, wide) || narrow != wide) {
+                fprintf(stderr, "GGUF paired A8 projection type %d rows %d failed\n", type, rows);
+                return false;
+            }
+        }
+        GPU(cudaMemcpy(x, input.data(), dense.size() * sizeof(B), cudaMemcpyHostToDevice));
+        d.gg.a8 = false;
+#endif
     }
     GPU(cudaFreeHost(raw));
     return true;
+}
+#endif
+
+#if FASTMUSE_SM == 75
+// One hot input per row, including a partial 128-row block. Check the
+// FP16 panel, both INT8 scale widths and the affine correction against
+// the independent dequantization hashes. Guard both sides of each row.
+bool checkTuringPanels() {
+    constexpr int rows = GgIntMin + 1, cols = 1024, stride = cols + 16;
+    Device d{};
+    d.gg.target = GGLayout::Native;
+    createPlans(d);
+    Layout layout(1, 4096, rows, 0);
+    Allocation pool;
+    uint8_t *packed;
+    B *x, *y;
+    auto bind = [&] {
+        planTuring(d, pool, layout, false, false, false);
+        packed = pool.take<uint8_t>(cols * rowBytes(Q8_0, Q));
+        x = pool.take<B>(rows * Q);
+        y = pool.take<B>(rows * stride);
+    };
+    bind();
+    pool.reserve();
+    bind();
+    std::vector<B> input(rows * Q, B(0.f));
+    for (int i = 0; i < rows; i++)
+        input[i * Q + (i * K + i % K) % Q] = B(1.f);
+    GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
+    std::vector<uint16_t> out(rows * stride);
+    uint8_t *raw;
+    GPU(cudaHostAlloc(reinterpret_cast<void **>(&raw), cols * rowBytes(Q8_0, Q), cudaHostAllocMapped));
+    bool ok = true;
+    std::vector<uint16_t> reference;
+    for (auto fixture : cases) {
+        Type type = fixture.type;
+        if (!GGPart::canTile(type, Q))
+            continue;
+        size_t bytes = cols * rowBytes(type, Q);
+        for (size_t j = 0; j < bytes; j += rowBytes(type, K))
+            fill(raw + j, type);
+        loadGGMma(type, raw, packed, bytes, Q, 0, d.stream);
+        d.gg.parts[packed] = {type, cols, Q, true};
+        for (bool a8 : {false, true}) {
+            d.gg.a8 = a8;
+            GPU(cudaMemset(y, 0xcc, out.size() * sizeof(B)));
+            if (!ggLinear(d, packed, x, y + 8, rows, cols, Q, {stride, true}))
+                return false;
+            GPU(cudaMemcpy(out.data(), y, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
+            if (!a8)
+                reference = out;
+            for (int j = 0; j < cols; ++j) {
+                const uint16_t *p = out.data() + 8 + j;
+                bool match;
+                if (a8 && ggGroupSize(type)) {
+                    // The one-hot input has an A8 scale of 1/127. Applying this
+                    // scale and skipping the FP16 intermediate can each change
+                    // the last bit of BF16 rounding on these fixtures.
+                    auto ordered = [](uint16_t v) { return v & 0x8000 ? -int(v & 0x7fff) : int(v); };
+                    match = true;
+                    for (int i = 0; i < rows; ++i) {
+                        int ref = ordered(reference[i * stride + 8 + j]);
+                        match &= std::abs(ordered(p[i * stride]) - ref) <= 1;
+                    }
+                } else {
+                    match = checksum(p, stride) == fixture.fp16Hash &&
+                            checksum(p + K * stride, stride) == fixture.fp16Hash &&
+                            p[(rows - 1) * stride] == p[0];
+                }
+                if (!match) {
+                    fprintf(stderr, "SM75 panel type=%d a8=%d col=%d mismatch\n", type, a8, j);
+                    ok = false;
+                    break;
+                }
+            }
+            for (int i = 0; i < rows; i++)
+                for (int j = 0; j < 8; j++)
+                    ok &= out[i * stride + j] == 0xcccc && out[i * stride + cols + 8 + j] == 0xcccc;
+        }
+    }
+    // Exercise both halves at the largest IQ2 code and multiplier. The raw
+    // K32 dot is +/-5,417,312 and cannot be converted with a mantissa bias.
+    // Q6_K also needs signed (including -128) integer coefficients.
+    std::fill(input.begin(), input.end(), B(0.f));
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < 32; ++j)
+            input[i * Q + j] = B(float(i % 3 - 1));
+    GPU(cudaMemcpy(x, input.data(), input.size() * sizeof(B), cudaMemcpyHostToDevice));
+    for (auto type : {IQ2_S, Q6_K, Q2_K, Q4_K, Q5_K}) {
+        auto pitch = rowBytes(type, Q);
+        std::memset(raw, 0, cols * pitch);
+        for (int j = 0; j < cols; ++j) {
+            auto *p = raw + j * pitch;
+            if (type == IQ2_S) {
+                p[1] = 0x3c;
+                std::memset(p + 2, 255, 4);
+                p[66] = p[74] = 255;
+            } else if (type == Q6_K) {
+                // All codes are -32. Alternate signs on the second half.
+                p[192] = 128;
+                p[193] = (j & 1) ? 127 : 128;
+                p[209] = 0x3c;
+            } else if (type == Q2_K) {
+                // For each K16, the exact value is scale * code - minimum.
+                p[0] = 0xf3;
+                p[1] = 0x25;
+                std::memset(p + 16, 3, 32);
+                p[81] = p[83] = 0x3c;
+            } else {
+                p[1] = p[3] = 0x3c;
+                p[4] = 2;
+                p[8] = 5;
+                std::memset(p + (type == Q4_K ? 16 : 48), 3, 32);
+            }
+        }
+        loadGGMma(type, raw, packed, cols * pitch, Q, 0, d.stream);
+        d.gg.parts[packed] = {type, cols, Q, true};
+        d.gg.a8 = true;
+        GPU(cudaMemset(y, 0xcc, out.size() * sizeof(B)));
+        if (!ggLinear(d, packed, x, y + 8, rows, cols, Q, {stride, true}))
+            return false;
+        GPU(cudaMemcpy(out.data(), y, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < cols; ++j) {
+            int result = type == IQ2_S  ? 32 * 43 * 31 / 8
+                         : type == Q6_K ? 16 * 32 * ((j & 1) ? 1 : 256)
+                         : type == Q2_K ? 16 * ((3 * 3 - 15) + (5 * 3 - 2))
+                                        : 32 * (2 * 3 - 5);
+            for (int i = 0; i < rows; ++i) {
+                B value;
+                std::memcpy(&value, &out[i * stride + 8 + j], sizeof(B));
+                if (float(value) != float(B(float((i % 3 - 1) * result)))) {
+                    fprintf(stderr, "SM75 dense group type=%d row=%d col=%d got=%f expected=%d\n", type, i, j,
+                            float(value), (i % 3 - 1) * result);
+                    return false;
+                }
+            }
+        }
+    }
+    GPU(cudaFreeHost(raw));
+    freePlans(d);
+    return ok;
 }
 #endif
 
@@ -444,7 +623,15 @@ int main(int argc, char **argv) {
         !checkShort<26 * K>(octets, true) || !checkShort(iq, false))
         return 1;
 #if FASTMUSE_SM >= 80
-    if (!checkTree() || !checkMma() || (!projectionOnly && !checkPrefill(Q4_K, Q8_0, true)))
+    if (!checkTree() || (!projectionOnly && !checkPrefill(Q4_K, Q8_0, true)))
+        return 1;
+#endif
+#if FASTMUSE_SM >= 75
+    if (!checkMma())
+        return 1;
+#endif
+#if FASTMUSE_SM == 75
+    if (!projectionOnly && !checkTuringPanels())
         return 1;
 #endif
     Allocation a;

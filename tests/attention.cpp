@@ -1,4 +1,5 @@
 #include "core.h"
+#include <bit>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -115,7 +116,7 @@ bool checkMask(bool local) {
 // Distinct impulses make slot aliasing visible. Exercise short and long
 // sequences together, including empty KV splits and a wrapped sliding window.
 bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true, bool fp8 = false,
-                bool prompt = false) {
+                bool prompt = false, bool native = false) {
     const int starts[] = {count == 1 ? 131072 : 5 * Window + 13, 0, 30, 2 * Window + 17};
     // Two equal unaligned spans between a full group and a one-row tail.
     const int sizes[] = {513, 5, 5, 1};
@@ -133,6 +134,8 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
     Device d{};
     d.batch = count;
     d.nvTarget = nv;
+    if (native)
+        d.gg.target = GGLayout::Native;
     Layer l{};
     l.fp8 = fp8;
     l.cap = local ? Window + bucket(n) : starts[0] + n;
@@ -177,7 +180,8 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
         int length = rows[i].pos + 1;
         float ref = .5f * amplitude * (rows[i].slot + 1) / (local ? std::min(Window, length) : length);
         for (int j = 0; j < 16 * channels; ++j) {
-            float got = float(out[i * Q + j]);
+            // Generic GGUF shards feed BF16 directly to the next projection.
+            float got = native ? float(std::bit_cast<B>(out[i * Q + j])) : float(out[i * Q + j]);
             if (!std::isfinite(got) || std::fabs(got - ref) > .005f * ref) {
                 std::fprintf(stderr, "local=%d shard=%d width=%d row=%d col=%d got=%g expected=%g\n",
                              local, shard, width, i, j, got, ref);
@@ -296,6 +300,14 @@ int main() {
         if (!checkMask<Native>(local))
             return 1;
 #ifdef FASTMUSE_SM75
+#if FASTMUSE_SM == 75
+        for (int width : {1, 4, 8})
+            for (bool fp8 : {false, true})
+                if (!(local && fp8) && !checkBatch(local, true, width, 1, false, fp8, false, true))
+                    return 1;
+        if (!checkBatch(local, true, 0, 4, false, false, true, true))
+            return 1;
+#endif
         if (!local && (!checkBatch(false, true, 8, 1) || !checkBatch(false, false, 1, 1)))
             return 1;
         if (!local) {

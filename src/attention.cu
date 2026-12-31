@@ -580,7 +580,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     // A short append to a long prefix would launch only ceil(m/4) blocks
     // per KV head. Reuse the verifier's split-KV reduction for a single run.
     const int pairs = m * Heads;
-    const bool halfOutput = Heads == 1 ? !d.w8a8 && !d.fqTarget : d.nvTarget;
+    const bool halfOutput = Heads == 1 ? !d.w8a8 && !d.fqTarget && d.gg.target != GGLayout::Native : d.nvTarget;
     const bool splitPrompt = fp8 && batch.prompt && batch.runs <= 1 && q8GroupOffset < 0 &&
                              a.blasSpace && m >= 4 && pairs <= 256 && batch.prompt[0].pos >= 16384;
     // A CTA shares KV across four queries. Bound the tail of every
@@ -610,7 +610,8 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         }
         // Short TP prompts have too little parallelism after sharing KV.
         if (longest >= AttentionPrefillMin &&
-            (fp8 || Heads == 2 || d.fqTarget || (m >= 384 && maxEnd > Window))) {
+            (fp8 || Heads == 2 || d.fqTarget || d.gg.target == GGLayout::Native ||
+             (m >= 384 && maxEnd > Window))) {
             start = 0;
             for (int i = 0; i < runs; ++i) {
                 int end = endRow(i);
@@ -659,7 +660,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     }
 #endif
 #ifdef FASTMUSE_SM75
-    const bool splitShard = Heads == 1 && (d.gg.target == GGLayout::Q8Tiles || d.nvTarget);
+    const bool splitShard = Heads == 1 && (d.gg.target != GGLayout::None || d.nvTarget);
     if (splitShard && m <= 8)
         splits = m <= 4 ? 16 : 8;
     if (m == 1 && l.cap > Window / 2)

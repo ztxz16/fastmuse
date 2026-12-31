@@ -1,8 +1,8 @@
 namespace {
 // Quantize 32 consecutive values across four lanes. Each lane contributes
 // eight values. Pad only to a 16-row tile, never read beyond the input.
-template <bool Mirror, typename T = __half>
-__device__ __forceinline__ void storeGroup(uint4 v, Q8Tile *dst, Q8Tile *peer, int r) {
+template <bool Mirror, typename T = __half, class Tile = Q8Tile>
+__device__ __forceinline__ void storeGroup(uint4 v, Tile *dst, Tile *peer, int r) {
     int lane = threadIdx.x & 3;
     float a[8], maxv = 0.f;
     if constexpr (std::is_same_v<T, __half>) {
@@ -28,16 +28,23 @@ __device__ __forceinline__ void storeGroup(uint4 v, Q8Tile *dst, Q8Tile *peer, i
     }
     maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 2));
     maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffff, maxv, 1));
+    constexpr bool wide = std::is_same_v<Tile, GGIntTile>;
     float inv = maxv ? 127.f / maxv : 0.f;
+    float scale = maxv / 127.f;
     uint2 z;
 #pragma unroll
     for (int i = 0; i < 8; i++)
-        reinterpret_cast<signed char *>(&z)[i] = __float2int_rn(a[i] * inv);
+        reinterpret_cast<signed char *>(&z)[i] =
+            wide ? (scale ? __float2int_rn(a[i] / scale) : 0) : __float2int_rn(a[i] * inv);
     reinterpret_cast<uint2 *>(dst->q[r])[lane] = z;
     if constexpr (Mirror)
         reinterpret_cast<uint2 *>(peer->q[r])[lane] = z;
     if (lane == 0) {
-        uint16_t s = __half_as_ushort(__float2half_rn(maxv * (1.f / 127.f)));
+        std::conditional_t<wide, float, uint16_t> s;
+        if constexpr (wide)
+            s = scale;
+        else
+            s = __half_as_ushort(__float2half_rn(maxv * (1.f / 127.f)));
         dst->d[r] = s;
         if constexpr (Mirror)
             peer->d[r] = s;
@@ -46,7 +53,7 @@ __device__ __forceinline__ void storeGroup(uint4 v, Q8Tile *dst, Q8Tile *peer, i
 template <int K> __global__ void quantGroups(const B *x, Q8Tile *out, int m) {
     int row = blockIdx.x * 16 + threadIdx.x / 16, group = blockIdx.y * 4 + (threadIdx.x % 16) / 4;
     uint4 v = *reinterpret_cast<const uint4 *>(x + size_t(min(row, m - 1)) * K + group * 32 + (threadIdx.x & 3) * 8);
-    storeGroup<false, B>(v, out + blockIdx.x * (K / 32) + group, nullptr, row % 16);
+    storeGroup<false, B, Q8Tile>(v, out + blockIdx.x * (K / 32) + group, nullptr, row % 16);
 }
 
 // Each warp owns 32 x 32 outputs. Register accumulators are FP32;
@@ -227,22 +234,31 @@ template <int I2F_Pairs> __device__ __forceinline__ bool mmq8UseBias(int i, int 
 }
 
 __device__ __forceinline__ void immaInit(int d[2], unsigned a, unsigned b, int init) {
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};"
-                 : "=r"(d[0]), "=r"(d[1])
-                 : "r"(a), "r"(b), "r"(init), "r"(init));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};"
+        : "=r"(d[0]), "=r"(d[1])
+        : "r"(a), "r"(b), "r"(init), "r"(init));
 }
+
+// Two alternating 128 x 32 INT8 panels for both operands, plus the
+// activation and weight scales for each stage. A short weight group
+// uses two independent scales for the two halves of the dot product.
+constexpr int GgScaleCount = 256;
+constexpr int GgProductShared = 16384 + 2 * GgScaleCount * sizeof(float);
+template <class Tile> using GgActivation = std::conditional_t<std::is_same_v<Tile, Q8Tile>, Q8Tile, GGIntTile>;
 
 // Four warps, 64x64 results each. Interleave IMMA and conversion of the
 // previous row. PipeMode 0 uses the simple loop, 1 overlaps rows and 2 also
 // moves the inter-tile barrier between the two halves of the warp tile.
-template <int K, bool Product, bool Dual>
-__global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a, const Q8Tile *__restrict__ w,
-                                                    B *__restrict__ local, B *__restrict__ remote, int m, int n,
-                                                    int stride) {
+template <int K, bool Product, bool Dual, class Tile = Q8Tile>
+__global__ __launch_bounds__(128, 2) void mmq8_128t(const GgActivation<Tile> *__restrict__ a,
+                                                    const Tile *__restrict__ w, B *__restrict__ local,
+                                                    B *__restrict__ remote, int m, int n, int stride,
+                                                    const float *offsets = nullptr, float factor = .125f) {
     constexpr int Rows = 128, Cols = 128, Width = Product ? Cols / 2 : Cols;
     constexpr int Groups = K / 32;
-    constexpr int Group = Product ? 4 : 8;
-    constexpr int PipeMode = K == Q ? 1 : (!Product && K == H ? 2 : 0);
+    constexpr int Group = Product && std::is_same_v<Tile, Q8Tile> ? 4 : 8;
+    constexpr bool Split = std::is_same_v<Tile, GGShortTile>;
+    constexpr int PipeMode = !std::is_same_v<Tile, Q8Tile> ? 0 : K == Q ? 1 : (!Product && K == H ? 2 : 0);
     constexpr int I2F_Pairs = K == Q ? 16 : (!Product && K == H ? 18 : 14);
     constexpr bool MidBar = PipeMode == 2;
     static_assert(Groups >= 2 && Groups % 2 == 0);
@@ -255,27 +271,29 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
     const int wm = warp >> 1, wn = warp & 1;
 
     extern __shared__ uint4 sm[];
-    float *scales = reinterpret_cast<float *>(sm + 1024); // 2 * 256 floats = 2048 B
+    float *scales = reinterpret_cast<float *>(sm + 1024);
     auto dataAddr = [&](int r, int c) -> unsigned {
         return unsigned(__cvta_generic_to_shared(sm + r * 2 + (c ^ ((r >> 2) & 1))));
     };
 
     const int r0 = tid >> 1, r1 = r0 + 64, col = tid & 1, inT = r0 & 15;
     const int t0 = r0 >> 4, t1 = r1 >> 4;
-    const Q8Tile *pa0 = a + min(bm * 8 + t0, (m - 1) / 16) * Groups;
-    const Q8Tile *pa1 = a + min(bm * 8 + t1, (m - 1) / 16) * Groups;
+    const auto *pa0 = a + min(bm * 8 + t0, (m - 1) / 16) * Groups;
+    const auto *pa1 = a + min(bm * 8 + t1, (m - 1) / 16) * Groups;
     const int w0Idx = bn * (Width / 16) + t0;
     const int w1Idx = bn * (Width / 16) + (Product ? ((t1 - 4) + n / 32) : t1);
-    const Q8Tile *pw0 = w + w0Idx * Groups;
-    const Q8Tile *pw1 = w + w1Idx * Groups;
+    const Tile *pw0 = w + w0Idx * Groups;
+    const Tile *pw1 = w + w1Idx * Groups;
 
     const uint8_t *pA0 = reinterpret_cast<const uint8_t *>(pa0->q[inT]) + col * 16;
     const uint8_t *pA1 = reinterpret_cast<const uint8_t *>(pa1->q[inT]) + col * 16;
     const uint8_t *pB0 = reinterpret_cast<const uint8_t *>(pw0->q[inT]) + col * 16;
     const uint8_t *pB1 = reinterpret_cast<const uint8_t *>(pw1->q[inT]) + col * 16;
-    const uint8_t *pS0 = reinterpret_cast<const uint8_t *>(((col == 0) ? pa0 : pw0)->d + inT);
-    const uint8_t *pS1 = reinterpret_cast<const uint8_t *>(((col == 0) ? pa1 : pw1)->d + inT);
-
+    auto *pS0 = pw0->d + inT;
+    auto *pS1 = pw1->d + inT;
+    auto *pS2 = pa0->d + inT;
+    auto *pS3 = pa1->d + inT;
+    static_assert(sizeof(Tile) == sizeof(*pa0));
     const unsigned stA0 = dataAddr(r0, col);
     auto permA = [](int r) { return (r & ~31) + (r & 7) * 4 + ((r & 31) >> 3); };
     auto permB = [](int r) { return 128 + (r & ~31) + ((r >> 1) & 3) * 8 + ((r >> 3) & 3) * 2 + (r & 1); };
@@ -288,21 +306,35 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
 
     float acc[8][8][2] = {};
     uint4 rA0, rA1, rB0, rB1;
-    uint16_t rS0, rS1;
+    using Scale = std::conditional_t<std::is_same_v<Tile, Q8Tile>, uint16_t, float>;
+    Scale rS0, rS1;
 
+    auto get = [](const uint8_t *p) {
+        if constexpr (std::is_same_v<Tile, Q8Tile>) {
+            return __ldg(reinterpret_cast<const uint4 *>(p));
+        } else {
+            uint4 a;
+            asm("ld.global.cg.v4.u32 {%0,%1,%2,%3},[%4];"
+                : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                : "l"(p));
+            return a;
+        }
+    };
     auto fetch = [&]() {
-        rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
-        rA1 = __ldg(reinterpret_cast<const uint4 *>(pA1));
-        rB0 = __ldg(reinterpret_cast<const uint4 *>(pB0));
-        rB1 = __ldg(reinterpret_cast<const uint4 *>(pB1));
-        rS0 = __ldg(reinterpret_cast<const uint16_t *>(pS0));
-        rS1 = __ldg(reinterpret_cast<const uint16_t *>(pS1));
-        pA0 += sizeof(Q8Tile);
-        pA1 += sizeof(Q8Tile);
-        pB0 += sizeof(Q8Tile);
-        pB1 += sizeof(Q8Tile);
-        pS0 += sizeof(Q8Tile);
-        pS1 += sizeof(Q8Tile);
+        rA0 = get(pA0);
+        rA1 = get(pA1);
+        rB0 = get(pB0);
+        rB1 = get(pB1);
+        rS0 = __ldg(col ? pS0 : pS2);
+        rS1 = __ldg(col ? pS1 : pS3);
+        pA0 += sizeof(*pa0);
+        pA1 += sizeof(*pa1);
+        pB0 += sizeof(Tile);
+        pB1 += sizeof(Tile);
+        pS0 += sizeof(Tile) / sizeof(Scale);
+        pS2 += sizeof(*pa0) / sizeof(Scale);
+        pS1 += sizeof(Tile) / sizeof(Scale);
+        pS3 += sizeof(*pa1) / sizeof(Scale);
     };
     auto put = [&](unsigned noff, int nst) {
         unsigned sb = stA0 + noff;
@@ -310,14 +342,52 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
         fp8StU4(sb + 2048u, rA1);
         fp8StU4(sb + 4096u, rB0);
         fp8StU4(sb + 6144u, rB1);
-        float *scDst = scales + nst * 256 + sr0;
-        scDst[0] = __half2float(__ushort_as_half(rS0));
-        scDst[64] = __half2float(__ushort_as_half(rS1));
+        float *scDst = scales + nst * GgScaleCount + sr0;
+        if constexpr (std::is_same_v<Tile, Q8Tile>) {
+            scDst[0] = __half2float(__ushort_as_half(rS0));
+            scDst[64] = __half2float(__ushort_as_half(rS1));
+        } else {
+            scDst[0] = rS0;
+            scDst[64] = rS1;
+        }
     };
 
     // The 32-term INT8 dot product fits inside +/- 2^19. Biasing the
     // accumulator at 1.5 * 2^23 makes each integer step one FP32 ULP.
     constexpr int Offset = 0x4b400000;
+    // Signed K16 multipliers can exceed the bias trick's exact range.
+    // Combine both INT32 products before converting to FP32.
+    auto splitDot = [&](int nb, const unsigned al[8], const unsigned ah[8], const unsigned bl[4],
+                        const unsigned bh[4], const float s[8], const float t[4][2], bool doPut, unsigned noff,
+                        int nst) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (doPut && j == 2)
+                put(noff, nst);
+#pragma unroll
+            for (int b = 0; b < 8; b += 4) {
+                int lo[4][2], hi[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    immaInit(lo[r], al[b + r], bl[j], 0);
+                    immaInit(hi[r], ah[b + r], bh[j], 0);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        unsigned bits = __float_as_uint(t[j][a]);
+                        int p = int(int8_t(bits >> 16));
+                        int h = int(int8_t(bits >> 24));
+                        int sum = p * lo[r][a] + h * hi[r][a];
+                        float d = __half2float(__ushort_as_half(bits));
+                        acc[b + r][nb * 4 + j][a] += float(sum) * s[b + r] * d;
+                    }
+                }
+            }
+        }
+    };
+
     auto doHalfStd = [&](int nb, const unsigned al[8], const unsigned ah[8], const unsigned bl[4],
                          const unsigned bh[4], const float s[8], const float t[4][2], bool doPut, int putRow,
                          unsigned noff, int nst) {
@@ -344,6 +414,43 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
                     (bias ? __int_as_float(v[z][0]) - __int_as_float(Offset) : float(v[z][0])) * sc0[z];
                 acc[i][nb * 4 + z][1] +=
                     (bias ? __int_as_float(v[z][1]) - __int_as_float(Offset) : float(v[z][1])) * sc1[z];
+            }
+        }
+    };
+
+    // Interleave the two conversion paths with IMMA, keeping four
+    // partial rows live per column on SM75.
+    auto doCol = [&](int nb, const unsigned al[8], const unsigned ah[8], const unsigned bl[4],
+                     const unsigned bh[4], const float s[8], const float t[4][2], bool doPut, unsigned noff,
+                     int nst) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (doPut && j == 2)
+                put(noff, nst);
+#pragma unroll
+            for (int b = 0; b < 8; b += 4) {
+                int v[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const bool bias = mmq8UseBias<5>(Product ? j : b + r, Product ? b + r : j);
+                    immaInit(v[r], al[b + r], bl[j], bias ? Offset : 0);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                        : "+r"(v[r][0]), "+r"(v[r][1])
+                        : "r"(ah[b + r]), "r"(bh[j]));
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const bool bias = mmq8UseBias<5>(Product ? j : b + r, Product ? b + r : j);
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        const float d = t[j][a];
+                        float dot = bias ? __fmaf_rn(__int_as_float(v[r][a]), d, -__int_as_float(Offset) * d)
+                                         : float(v[r][a]) * d;
+                        acc[b + r][nb * 4 + j][a] += dot * s[b + r];
+                    }
+                }
             }
         }
     };
@@ -411,7 +518,7 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
         const int st = j & 1;
         const unsigned off = unsigned(st) * 8192u;
         const unsigned noff = off ^ 8192u;
-        const float *sc = scales + st * 256;
+        const float *sc = scales + st * GgScaleCount;
         const bool hasNext = (j + 1 < Groups);
         const bool hasNext2 = (j + 2 < Groups);
 
@@ -432,6 +539,11 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
         *reinterpret_cast<float4 *>(s) = *reinterpret_cast<const float4 *>(sc + sOffA0);
         *reinterpret_cast<float4 *>(s + 4) = *reinterpret_cast<const float4 *>(sc + sOffA0 + 32);
 
+        if constexpr (Split) {
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                s[i] *= factor;
+        }
         if constexpr (MidBar) {
             {
                 unsigned bl[4], bh[4];
@@ -467,7 +579,11 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
                 const float *tb = sc + sOffB0 + nb * 64;
                 *reinterpret_cast<float4 *>(&t[0][0]) = *reinterpret_cast<const float4 *>(tb);
                 *reinterpret_cast<float4 *>(&t[2][0]) = *reinterpret_cast<const float4 *>(tb + 4);
-                if constexpr (PipeMode == 1)
+                if constexpr (Split) {
+                    splitDot(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, noff, st ^ 1);
+                } else if constexpr (!std::is_same_v<Tile, Q8Tile>)
+                    doCol(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, noff, st ^ 1);
+                else if constexpr (PipeMode == 1)
                     doHalfPipe(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, 4, noff, st ^ 1);
                 else
                     doHalfStd(nb, al, ah, bl, bh, s, t, nb == 1 && hasNext, 4, noff, st ^ 1);
@@ -477,6 +593,24 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
         }
     }
 
+    if constexpr (!Product && std::is_same_v<Tile, GGIntTile>) {
+        // Offsets are the low-rank product of the block minima and
+        // the dequantized sums within the corresponding input groups.
+        if (offsets) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = bm * Rows + wm * 64 + (lane >> 2) + i * 8;
+                int c = bn * Cols + wn * 32 + 2 * (lane & 3);
+                const float *row = offsets + min(m - 1, r) * n + c;
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    float2 p = *reinterpret_cast<const float2 *>(row + (l & 3) * 8 + (l / 4) * 64);
+                    acc[i][l][0] += p.x;
+                    acc[i][l][1] += p.y;
+                }
+            }
+        }
+    }
     // Single-pass epilogue with packed 32-bit SMEM stores (STS.32)
     __syncthreads();
     auto *tile = reinterpret_cast<B *>(sm);
@@ -492,10 +626,15 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
                 B x0 = B(acc[i][l][0]), y0 = B(acc[i][l + 4][0]);
                 B x1 = B(acc[i][l][1]), y1 = B(acc[i][l + 4][1]);
                 float fx0 = float(x0), fx1 = float(x1);
-                float v0 = float(B(fx0 / (1.f + __expf(-fx0)) * float(y0)));
-                float v1 = float(B(fx1 / (1.f + __expf(-fx1)) * float(y1)));
-                *reinterpret_cast<__half2 *>(reinterpret_cast<__half *>(tile) + r * Width + swiz(r, c)) =
-                    __float22half2_rn(make_float2(v0, v1));
+                if constexpr (std::is_same_v<Tile, Q8Tile>) {
+                    float v0 = float(B(fx0 / (1.f + __expf(-fx0)) * float(y0)));
+                    float v1 = float(B(fx1 / (1.f + __expf(-fx1)) * float(y1)));
+                    *reinterpret_cast<__half2 *>(reinterpret_cast<__half *>(tile) + r * Width + swiz(r, c)) =
+                        __float22half2_rn(make_float2(v0, v1));
+                } else {
+                    *reinterpret_cast<__nv_bfloat162 *>(tile + r * Width + swiz(r, c)) = __floats2bfloat162_rn(
+                        fx0 / (1.f + expf(-fx0)) * float(y0), fx1 / (1.f + expf(-fx1)) * float(y1));
+                }
             }
         }
         __syncthreads();
@@ -504,7 +643,14 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
             int idx = k * 128 + tid, r = idx >> 3, c = (idx & 7) * 8, gr = bm * Rows + r;
             uint4 v = *reinterpret_cast<uint4 *>(tile + r * Width + swiz(r, c));
             int tileIndex = (bm * (Rows / 16) + r / 16) * (stride / 32) + bn * (Width / 32) + c / 32;
-            if ((gr & ~15) < m)
+            // All four lanes in an activation group share the row predicate.
+            if ((gr & ~15) >= m)
+                continue;
+            if constexpr (!std::is_same_v<Tile, Q8Tile>)
+                storeGroup<Dual, B, GGIntTile>(
+                    v, reinterpret_cast<GGIntTile *>(local) + tileIndex,
+                    Dual ? reinterpret_cast<GGIntTile *>(remote) + tileIndex : nullptr, r & 15);
+            else
                 storeGroup<true>(v, reinterpret_cast<Q8Tile *>(local) + tileIndex,
                                  reinterpret_cast<Q8Tile *>(remote) + tileIndex, r & 15);
         }
@@ -536,10 +682,10 @@ __global__ __launch_bounds__(128, 2) void mmq8_128t(const Q8Tile *__restrict__ a
     }
 }
 
-template <bool Product> constexpr int Q8SharedBytes = Product ? 18432 : 32768;
+template <bool Product> constexpr int Q8SharedBytes = Product ? GgProductShared : 32768;
 
 template <int K, bool Product, bool Dual> void initQ8Projection() {
-    auto fn = mmq8_128t<K, Product, Dual>;
+    auto fn = mmq8_128t<K, Product, Dual, Q8Tile>;
     GPU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Q8SharedBytes<Product>));
     GPU(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
 }

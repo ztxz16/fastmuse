@@ -270,6 +270,13 @@ __global__ __launch_bounds__(32 * mmqWarps<T, Tile>) void mmq(
     constexpr auto f = format(T);
     // Neighboring groups reuse the same super-block metadata.
     constexpr int warps = mmqWarps<T, Tile>;
+#if FASTMUSE_SM == 75
+    // Native (untiled) GGUF weights use contiguous A8 rows on Turing.
+    int first = blockIdx.y * 8;
+    x += first * blocks;
+    out.data += first * out.stride;
+    m = min(8, m - first);
+#endif
     constexpr bool pair = (Tile && isIQ<T> && f.block == 256) ||
                           (FASTMUSE_SM >= 80 && (T == IQ1_S || T == IQ1_M || T == IQ2_XXS ||
                                                 T == IQ2_XS || T == IQ3_S));
@@ -403,7 +410,7 @@ __global__ __launch_bounds__(32 * mmqWarps<T, Tile>) void mmq(
 #endif
 
 // A concatenated projection can reuse the prepared input until its layout changes.
-enum class InputLayout { None, Stripes, A8, A8Separate };
+enum class InputLayout { None, Stripes, A8, A8Separate, TileHalf, TileA8 };
 
 template <Type T>
 void linearA8(const uint8_t *w, size_t pitch, const B *x, Output out, int m, int n, int k,
@@ -434,7 +441,7 @@ void linearA8(const uint8_t *w, size_t pitch, const B *x, Output out, int m, int
         mmq<T, true><<<(n + 15) / 16, 32 * mmqWarps<T, true>, 0, stream>>>(w, pitch, packed, out, m, n, k / 32);
 #endif
     else
-        mmq<T><<<(n + 15) / 16, 128, 0, stream>>>(w, pitch, packed, out, m, n, k / 32);
+        mmq<T><<<dim3((n + 15) / 16, (m + 7) / 8), 128, 0, stream>>>(w, pitch, packed, out, m, n, k / 32);
 #else
     else if (m <= 4)
         mmvq<T, 4><<<grid, 128, 0, stream>>>(w, pitch, packed, out, m, n, k / 32);

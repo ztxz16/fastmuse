@@ -152,6 +152,40 @@ struct Workspace {
     int *indices;
     void *blasSpace;
 };
+#if FASTMUSE_SM == 75
+constexpr int GgPanelMin = 128, GgIntMin = 512;
+// Spacing of affine offsets, independent of the signed-byte scale
+// grouping below. Q2_K's two multipliers fold into the packed bytes.
+inline constexpr int ggOffsetStep(gguf::Type t) {
+    return t == gguf::Q2_K ? 16 : (t == gguf::Q4_K || t == gguf::Q5_K ? 32 : 0);
+}
+// Number of weights per scale after lossless unpacking to signed bytes.
+inline constexpr int ggGroupSize(gguf::Type t) {
+    using namespace gguf;
+    switch (t) {
+    case Q2_K:
+    case Q4_K:
+    case Q5_K:
+    case IQ3_XXS:
+    case IQ3_S:
+    case IQ2_XXS:
+    case IQ1_S:
+    case IQ4_XS:
+    case Q3_K:
+    case Q2_0:
+    case Q8_0:
+        return 32;
+    case IQ2_S:
+    case IQ2_XS:
+    case IQ1_M:
+    case Q6_K:
+        return 16;
+    default:
+        return 0;
+    }
+}
+#endif
+
 // Keys are the original device pointers. A logical QKV/GateUp matrix may
 // contain a different GGML block type at each projection boundary.
 struct GGPart {
@@ -159,8 +193,13 @@ struct GGPart {
     int rows, cols;
     bool mma = false;
     static constexpr bool canTile(gguf::Type t, int k) {
-        return FASTMUSE_SM >= 80 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0) && k > 0 &&
-               k <= H * DraftLayers && k % 256 == 0;
+        if (k <= 0 || k > H * DraftLayers || k % 256)
+            return false;
+#if FASTMUSE_SM == 75
+        return ggGroupSize(t) != 0;
+#else
+        return FASTMUSE_SM >= 80 && (t == gguf::Q4_K || t == gguf::Q4_0 || t == gguf::Q8_0);
+#endif
     }
     const uint8_t *host = nullptr;
 };
@@ -216,7 +255,8 @@ struct Device {
 };
 // Legacy FP8 and NVFP4 use architecture-specific exchange buffers.
 inline bool pairedTarget(const Device &d) {
-    return d.sent && (FASTMUSE_SM >= 80 || d.fqTarget);
+    return d.sent &&
+           (FASTMUSE_SM >= 80 || d.fqTarget || (FASTMUSE_SM == 75 && d.gg.target == GGLayout::Native));
 }
 inline bool stridedColumns(const Device &d) {
     return d.fqTarget || d.gg.target == GGLayout::Native;
@@ -391,7 +431,7 @@ struct GGOptions {
     bool gelu = false, add = false;
 };
 bool ggLinear(Device &, const void *weights, B *x, B *y, int rows, int n, int k, GGOptions = {});
-#if FASTMUSE_SM >= 80
+#if FASTMUSE_SM >= 75
 void loadGGMma(gguf::Type, const void *, void *, size_t bytes, int k, int rope, cudaStream_t);
 #endif
 void loadFqTiles(const void *src, void *dst, int groups, int rows, bool draft, cudaStream_t stream);
@@ -458,6 +498,23 @@ void draftLinear(Device &, B *x, B *w, B *y, int m, int n, int k, int stride);
 void vocabLinear(Device &, B *x, B *w, B *y, int rows, int stride);
 void draftGateUp(Device &, B *x, B *w, B *y, B *mirror, int m);
 #else
+// Temporary INT8 panel. Activations have one FP32 scale per K32;
+// K16 weights pack the FP16 base and two signed byte multipliers into one 32-bit slot.
+template <int Step> struct alignas(16) GGTile {
+    int8_t q[16][32];
+    float d[16];
+};
+using GGIntTile = GGTile<32>;
+using GGShortTile = GGTile<16>;
+void ggUnpackInt(gguf::Type, const uint8_t *, void *, int elements, int k, cudaStream_t,
+                 float *offsets = nullptr);
+void ggUnpackHalf(gguf::Type, const uint8_t *, void *, int elements, int k, cudaStream_t);
+bool ggProduct75(Device &, Matrix, int m, B *mirror, int offset, bool packOutput);
+bool ggCanDown75(const Device &, Matrix, int m);
+void ggGate75(Device &, int m, B *mirror, int offset);
+void ggDown75(Device &, Matrix, int m, B *y, B *mirror);
+bool ggPanel75(Device &, gguf::Type, const uint8_t *, size_t pitch, const B *x, B *y, int m, int n, int k,
+               int stride, B *mirror = nullptr, bool *grouped = nullptr);
 constexpr int Fp8Rows = 96, NvRows = 192;
 // The projection crossover is independent of the graph capture policy.
 inline int directTileRows(const Device &d) {
@@ -466,9 +523,12 @@ inline int directTileRows(const Device &d) {
 inline int turingRowLimit(const Device &d) {
     return d.sent || d.nvTarget ? directTileRows(d) : TuringSmallRows;
 }
-// A direct TP call and a fully packed single-card NVFP4 call never
-// replay nested cuBLAS plans, even when a projection changes tile size.
+// These layouts use allocation-free kernels even for wide verification.
+// The generic GGUF pair requires bidirectional P2P for full graph capture.
 inline bool tiledGraphs(const Device &d) {
+    if (d.gg.target == GGLayout::Native && (!d.peer || d.sent) &&
+        (!d.draft.fc || d.gg.draft == GGLayout::Native))
+        return true;
     return (d.sent && (d.nvTarget || blockFp8(d))) || (!d.peer && d.nvTarget && (!d.draft.fc || d.nvDraft));
 }
 inline bool packSmallQ8(GGLayout layout, int m) {

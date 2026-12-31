@@ -878,10 +878,44 @@ __global__ __launch_bounds__(64, 3) void draftGroupedMma(const B *__restrict__ q
         }
     }
 }
+static void draftAttention(Device &rank, const B *qkvBuf, const B *cacheBuf, const Row *anchors, int cap,
+                           int width, int m, B *outLocal, B *outMirror) {
+    int batch = m / width;
+    if (!rank.w8a8 && width <= 8) {
+        const int slots = partialSlotsTuring(rank);
+        auto runMma = [&](auto count) {
+            constexpr int splits = decltype(count)::value;
+            draftGroupedMma<splits><<<dim3(batch * 4, splits), 64, 0, rank.stream>>>(
+                qkvBuf, cacheBuf, anchors, cap, width, rank.t.partial);
+            draftMerge<splits, true><<<16 * m, 128, 0, rank.stream>>>(rank.t.partial, outLocal, outMirror);
+        };
+        if (batch == 1 && m * 32 <= slots)
+            return runMma(std::integral_constant<int, 32>{});
+        if (batch <= 2 && m * 16 <= slots)
+            return runMma(std::integral_constant<int, 16>{});
+        if (m * 8 <= slots)
+            return runMma(std::integral_constant<int, 8>{});
+    }
+    if (m <= 16) {
+        draftGrouped<4, true, 16><<<dim3(4 * m, 4), 256, 0, rank.stream>>>(
+            qkvBuf, cacheBuf, anchors, cap, width, outLocal, rank.t.partial, outMirror);
+        draftMerge<4, true><<<16 * m, 128, 0, rank.stream>>>(rank.t.partial, outLocal, outMirror);
+    } else {
+        draftGrouped<1, true, 16><<<4 * m, 256, 0, rank.stream>>>(qkvBuf, cacheBuf, anchors, cap, width,
+                                                                  outLocal, nullptr, outMirror);
+    }
+}
 #endif
 #else
 #include "draft_swa.cuh"
+#endif
+#if FASTMUSE_SM >= 75
 #include "draft_pair.cuh"
+// SM75 keeps the legacy FP8, INT4, NVFP4 and all-Q8 draft buffers.
+// Native GGUF uses the same paired projections as Ampere and newer.
+bool pairedDraft(const Device &d) {
+    return d.sent && (FASTMUSE_SM >= 80 || d.gg.target == GGLayout::Native);
+}
 #endif
 #ifndef FASTMUSE_SM75
 __global__ void top(const B *scores, Result *tmp) {
@@ -1478,6 +1512,8 @@ void initDraftTuring() {
 void appendDraft(Device &d, int m, int first, bool prefill) {
     auto &w = d.draft;
     auto &a = d.t;
+    if (pairedDraft(d))
+        return appendPair(d, m, false, first);
 #ifdef FASTMUSE_SM75
     if (d.sent) {
         auto &peer = *d.peer;
@@ -1530,8 +1566,6 @@ void appendDraft(Device &d, int m, int first, bool prefill) {
     }
     densePair(d, w.features + size_t(first) * DraftLayers * H, w.fc, w.otherFc, a.proj, m, H, H * DraftLayers);
 #else
-    if (d.sent)
-        return appendPair(d, m, false, first);
     dense(d, w.features + size_t(first) * DraftLayers * H, w.fc, a.proj, m, H, H * DraftLayers, prefill);
 #endif
     normalize<><<<m, 512, 0, d.stream>>>(a.proj, w.hiddenNorm, a.x);
@@ -1588,74 +1622,49 @@ void propose(Device &d, int batch, int width) {
 #endif
     else
         embed<<<m, 256, 0, stream>>>(d.model.embed, a.hidden, w.anchors, width, d.model.otherEmbed);
+    const bool paired = pairedDraft(d);
+    B *peerIn = paired ? d.peer->t.proj : nullptr;
+#ifdef FASTMUSE_SM75
+    if (d.sent && !paired)
+        peerIn = peerNormBuffer(d);
+#endif
     for (int li = 0; li < DraftLayers; ++li) {
         auto &l = w.layers[li];
         for (int j = 0; j < 2; j++) {
 #ifdef FASTMUSE_SM75
-            B *peerIn = d.sent ? peerNormBuffer(d) : nullptr;
             const bool packQ8 = d.sent && !l.kernel[j] && packSmallQ8(d.gg.draft, m);
 #else
-            B *peerIn = d.sent ? d.peer->t.proj : nullptr;
             constexpr bool packQ8 = false;
 #endif
             if (packQ8)
                 normalize<false, true><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, a.proj, 0, peerIn);
             else
-                normalize<><<<m, 512, 0, stream>>>(a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0,
-                                                   (FASTMUSE_SM >= 80 && l.kernel[j]) ? nullptr : peerIn);
+                normalize<><<<m, 512, 0, stream>>>(
+                    a.hidden, j ? l.post : l.pre, l.kernel[j] ? a.x : a.proj, 0,
+                    paired && l.kernel[j] ? nullptr : peerIn);
             if (l.kernel[j]) {
                 densePair(d, a.x, l.kernel[j], l.otherKernel[j], w.dynamic, m, Dynamic, H, peerIn != nullptr);
                 convolve<<<dim3(H / ConvColumns, m), ConvThreads, 0, stream>>>(a.x, w.dynamic, l.base[j],
                                                                                a.proj, width, 0, peerIn);
             }
-#if FASTMUSE_SM >= 80
-            if (d.sent)
+            if (paired) {
                 draftBlock(d, li, m, width, j != 0);
-            else
-#endif
-                if (!j) {
+            } else if (!j) {
 #ifdef FASTMUSE_SM75
                 if (d.sent) {
                     auto &peer = *d.peer;
-                    auto runDraftAttn = [&](Device &rank, B *qkvBuf, B *cacheBuf, B *outLocal, B *outMirror) {
-                        if (!d.w8a8 && width <= 8) {
-                            const int slots = partialSlotsTuring(rank);
-                            auto runMma = [&](auto count) {
-                                constexpr int splits = decltype(count)::value;
-                                draftGroupedMma<splits><<<dim3(batch * 4, splits), 64, 0, rank.stream>>>(
-                                    qkvBuf, cacheBuf, w.anchors, w.capacity, width, rank.t.partial);
-                                draftMerge<splits, true><<<16 * m, 128, 0, rank.stream>>>(
-                                    rank.t.partial, outLocal, outMirror);
-                            };
-                            if (batch == 1 && m * 32 <= slots)
-                                return runMma(std::integral_constant<int, 32>{});
-                            if (batch <= 2 && m * 16 <= slots)
-                                return runMma(std::integral_constant<int, 16>{});
-                            if (m * 8 <= slots)
-                                return runMma(std::integral_constant<int, 8>{});
-                        }
-                        if (m <= 16) {
-                            draftGrouped<4, true, 16><<<dim3(4 * m, 4), 256, 0, rank.stream>>>(
-                                qkvBuf, cacheBuf, w.anchors, w.capacity, width, outLocal, rank.t.partial,
-                                outMirror);
-                            draftMerge<4, true>
-                                <<<16 * m, 128, 0, rank.stream>>>(rank.t.partial, outLocal, outMirror);
-                        } else {
-                            draftGrouped<1, true, 16><<<4 * m, 256, 0, rank.stream>>>(
-                                qkvBuf, cacheBuf, w.anchors, w.capacity, width, outLocal, nullptr, outMirror);
-                        }
-                    };
                     forkPeer(d);
                     draftLinear(peer, peerIn, l.otherQkv, peer.t.packed, m, DraftQKV / 2, H, DraftQKV / 2, packQ8);
                     positions<false, true><<<dim3(m, 6), 128, 0, peer.stream>>>(
                         peer.t.packed, l.qnorm, l.knorm, nullptr, w.anchors, w.capacity, width);
-                    runDraftAttn(peer, peer.t.packed, peer.draft.layers[li].cache, peer.t.mid + Q / 2,
-                                 a.attention + Q / 2);
+                    draftAttention(peer, peer.t.packed, peer.draft.layers[li].cache, w.anchors, w.capacity,
+                                   width, m, peer.t.mid + Q / 2, a.attention + Q / 2);
                     GPU(cudaSetDevice(d.device));
                     draftLinear(d, a.proj, l.qkv, a.packed, m, DraftQKV / 2, H, DraftQKV / 2, packQ8);
                     positions<false, true><<<dim3(m, 6), 128, 0, stream>>>(a.packed, l.qnorm, l.knorm, nullptr,
                                                                            w.anchors, w.capacity, width);
-                    runDraftAttn(d, a.packed, l.cache, a.attention, peer.t.mid);
+                    draftAttention(d, a.packed, l.cache, w.anchors, w.capacity, width, m, a.attention,
+                                   peer.t.mid);
                     exchangeBarrier(d);
                     GPU(cudaSetDevice(peer.device));
                     draftLinear(peer, peer.t.mid, l.otherO, a.proj + H / 2, m, H / 2, Q, H);
@@ -1695,7 +1704,7 @@ void propose(Device &d, int batch, int width) {
 #endif
     int n = m - batch;
 #ifdef FASTMUSE_SM75
-    if (d.sent && !d.fqTarget) {
+    if (d.sent && !pairedTarget(d)) {
         auto &peer = *d.peer;
 #if FASTMUSE_SM == 70
         const bool halfOut = n > 1 && d.gg.draft == GGLayout::None;
@@ -1943,6 +1952,11 @@ void warmDense(Device &d, int m, int outputs) {
         if (!w.fc)
             continue;
 
+#if FASTMUSE_SM >= 75
+        if (pairedDraft(d)) {
+            appendPair(d, n, true);
+        } else
+#endif
 #ifdef FASTMUSE_SM75
         if (d.sent) {
             auto &peer = *d.peer;
@@ -1981,8 +1995,6 @@ void warmDense(Device &d, int m, int outputs) {
 #else
         if (draftPanels && n >= GGPrefillMin && n > outputs)
             continue;
-        if (d.sent)
-            appendPair(d, n, true);
         else
 #endif
         {
@@ -1997,8 +2009,8 @@ void warmDense(Device &d, int m, int outputs) {
                 densePair(d, t.x, l.kernel[0], l.otherKernel[0], w.dynamic, n, Dynamic, H);
                 densePair(d, t.x, l.kernel[1], l.otherKernel[1], w.dynamic, n, Dynamic, H);
             }
-#if FASTMUSE_SM >= 80
-            if (d.sent) {
+#if FASTMUSE_SM >= 75
+            if (pairedDraft(d)) {
                 draftBlock(d, int(&l - w.layers), n, 0, false);
                 draftBlock(d, int(&l - w.layers), n, 0, true);
                 continue;

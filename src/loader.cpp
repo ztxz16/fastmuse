@@ -689,8 +689,10 @@ struct Import {
                     dst = mapped ? mapTensor(t, &host) : alloc.take<uint8_t>(rows * stride);
                     if (!base)
                         base = dst;
-                    // A8 and mapped reads both consume the original GGUF blocks.
-                    if (!vision && !mapped && !gg.a8 && rows % 16 == 0 && GGPart::canTile(t.type, k))
+                    // SM75 can read a single tiled weight layout for both activation
+                    // types. Other A8 kernels and mapped reads use file order.
+                    if (!vision && !mapped && (FASTMUSE_SM == 75 || !gg.a8) && rows % 16 == 0 &&
+                        GGPart::canTile(t.type, k))
                         storage = GGLayout::MmaTiles;
                     if (dst)
                         (rank ? other->gg : gg)
@@ -774,8 +776,8 @@ struct Import {
             if (dflash2) {
                 for (int j = 0; j < 2; ++j) {
                     auto key = p + (j ? "ffn_conv_" : "attn_conv_");
-                    assign(ggMatrix(r, H, {{key + "proj", Dynamic}}, FASTMUSE_SM < 80), l.kernel[j],
-                           l.otherKernel[j]);
+                    const bool split = FASTMUSE_SM < 80 && (FASTMUSE_SM != 75 || gg.draft != GGLayout::Native);
+                    assign(ggMatrix(r, H, {{key + "proj", Dynamic}}, split), l.kernel[j], l.otherKernel[j]);
                     const auto &base = r.tensor(key + "base", {2, 2, H});
                     require(gguf::format(base.type).block == 1, "Expected floating convolution kernel");
                     l.base[j] = arena.take<B>(4 * H);
@@ -880,12 +882,11 @@ struct Import {
         // Mapped tile transfers need only a few readers per PCIe link.
         // Bound the pinned footprint even on hosts with many cores.
         const bool mapped =
-#if FASTMUSE_SM >= 80
+#if FASTMUSE_SM >= 75
             files.target || files.assistant ||
 #endif
-            primary.fqTarget || primary.nvTarget || primary.nvDraft ||
-            gg.target == GGLayout::Q8Tiles || gg.draft == GGLayout::Q8Tiles ||
-            gg.projector == GGLayout::Q8Tiles;
+            primary.fqTarget || primary.nvTarget || primary.nvDraft || gg.target == GGLayout::Q8Tiles ||
+            gg.draft == GGLayout::Q8Tiles || gg.projector == GGLayout::Q8Tiles;
         const int threads = mapped || files.target || files.assistant ? std::min(c.threads, 8) : c.threads;
         auto device = [&](const Job &j) {
             if (c.cpu) return -1;
@@ -940,7 +941,7 @@ struct Import {
                 }
                 if (c.cpu)
                     return;
-#if FASTMUSE_SM >= 80
+#if FASTMUSE_SM >= 75
                 if (j.layout == GGLayout::MmaTiles) {
                     loadGGMma(j.type, buf, j.dst, j.bytes, j.cols, j.rope, window.stream);
                     return;

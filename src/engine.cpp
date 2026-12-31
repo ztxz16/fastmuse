@@ -234,8 +234,8 @@ struct Engine::Impl {
         int packed = paired ? Packed / 2 : Packed, temporaryRows = m;
 #ifdef FASTMUSE_SM75
         if (d.sent) {
-            // Legacy fused prefill writes directly into mid. The paired INT4
-            // path keeps full rows. Draft warmup still joins both QKV shards.
+            // Legacy fused prefill writes directly into mid. Paired INT4 and
+            // GGUF paths keep full rows. Draft warmup still joins both QKV shards.
             if (!paired)
                 temporaryRows = std::min(m, std::max(turingRowLimit(d), int(outputs)));
             packed = c.draft ? std::max(Packed / 2, DraftQKV) : Packed / 2;
@@ -245,7 +245,7 @@ struct Engine::Impl {
         a.proj = space.take<B>(m * H);
         a.attention = space.take<B>(temporaryRows * Q);
 #if FASTMUSE_SM == 75
-        // Direct TP fuses both feed-forward products into GateUp.
+        // Paired shards need the unfused GateUp buffer for short rows.
         if (paired || (!d.sent && (d.peer || !d.nvTarget || (c.draft && !d.nvDraft))))
 #endif
             a.gateup = space.take<B>(temporaryRows * (paired ? F : 2 * F));
@@ -275,7 +275,8 @@ struct Engine::Impl {
             a.choices = space.take<Result>(outputs * SampleTop);
             planSampling(space, a);
 #ifdef FASTMUSE_SM75
-            if (d.gg.target != GGLayout::Native || (c.draft && d.gg.draft == GGLayout::None))
+            if (FASTMUSE_SM == 75 || d.gg.target != GGLayout::Native ||
+                (c.draft && d.gg.draft == GGLayout::None))
                 planTuring(d, space, layout, d.peer != nullptr, d.sent != nullptr, false);
 #endif
         }
@@ -336,7 +337,8 @@ struct Engine::Impl {
         const bool bidirectional = canWrite && enablePeer(d.device, peer.device);
         GPU(cudaSetDevice(peer.device));
 #ifdef FASTMUSE_SM75
-        const bool direct = bidirectional && selectTuringTP(files, d.gg);
+        const bool ggPair = FASTMUSE_SM == 75 && files.target && (!config.draft || files.assistant);
+        const bool direct = bidirectional && (selectTuringTP(files, d.gg) || ggPair);
 #else
         const bool direct = bidirectional;
 #endif
@@ -364,7 +366,8 @@ struct Engine::Impl {
             else if (direct || d.gg.target == GGLayout::Native || d.nvTarget || d.fqTarget)
                 peer.t.blasSpace = peerSpace.take<char>(BlasBytes);
 #endif
-            peer.t.x = peerSpace.take<B>(m * (direct && FASTMUSE_SM >= 80 ? H : F));
+            peer.t.x = peerSpace.take<B>(
+                m * (direct && (FASTMUSE_SM >= 80 || d.gg.target == GGLayout::Native) ? H : F));
             int projected = direct ? m * H : (!staged && strided ? 0 : m * F);
 #if FASTMUSE_SM == 70
             if (direct)
@@ -373,17 +376,19 @@ struct Engine::Impl {
             auto &a = peer.t;
             a.proj = projected ? peerSpace.take<B>(projected) : nullptr;
             if (direct) {
-                a.mid = (FASTMUSE_SM >= 80 || d.fqTarget) ? peerSpace.take<B>(m * F) : a.x;
+                a.mid = (FASTMUSE_SM >= 80 || d.fqTarget || d.gg.target == GGLayout::Native)
+                            ? peerSpace.take<B>(m * F)
+                            : a.x;
                 peer.draft.capacity = layout.draftKv;
             }
 #ifdef FASTMUSE_SM75
-            if (d.gg.target != GGLayout::Native)
+            if (FASTMUSE_SM == 75 || d.gg.target != GGLayout::Native)
                 planTuring(peer, peerSpace, layout, true, direct, true);
 #endif
             if (direct) {
                 const size_t outputs = bucket(layout.outputs);
 #ifdef FASTMUSE_SM75
-                if (!d.fqTarget) {
+                if (!d.fqTarget && d.gg.target != GGLayout::Native) {
                     a.packed = a.proj;
                     a.hidden = peerSpace.take<B>(std::min(m, directTileRows(d)) * H);
                 } else
@@ -652,10 +657,20 @@ void Engine::warm() {
     }
     if (s.config.media) {
         encodeFrame(s.d, 0, 0, 2, 2);
+        // Native GGUF selects different dot and tile kernels for the vision
+        // blocks (4*M patches) and the projection after folding (M features).
+        // Touch both before the allocation guard forbids lazy module loading.
+        if (s.d.gg.projector == GGLayout::Native) {
+            for (int features : {2, 3, 5, 8, 9, 33}) {
+                if (features > s.d.vision.limit)
+                    break;
+                encodeFrame(s.d, 0, 0, 2, features * 2);
+            }
+        }
         GPU(cudaStreamSynchronize(s.d.stream));
     }
     warmDense(s.d, s.layout.rows, bucket(s.layout.outputs));
-    // Only direct P2P links can fork and join both streams in a graph.
+    // Host-staged transfers cannot participate in graph capture.
     const bool capture = s.config.graphs && !s.d.stage;
     shortlist(s.d, s.layout.outputs);
     sampleGpu(s.d, 0, 1, {1.f, .95f, 0, 123});
@@ -702,6 +717,17 @@ void Engine::warm() {
         warmRows(turingRowLimit(s.d) + 1);
     }
     constexpr int prefillRows = Q8MmaMinRows;
+#if FASTMUSE_SM == 75
+    if (s.d.gg.target == GGLayout::Native) {
+        // The normal attention and Q8 shapes warm aligned and partial
+        // panels respectively. Smaller chunks can still have a tail.
+        static_assert(GgPanelMin == AttentionPrefillMin && prefillRows % 128);
+        if (maxRows < prefillRows)
+            warmRows(GgPanelMin + 1);
+        if (s.d.gg.a8)
+            warmRows(GgIntMin);
+    }
+#endif
 #else
     // A later layer can use a different quantization than the first one.
     const int prefillRows = s.d.gg.prefill ? GGPrefillMin : 192;

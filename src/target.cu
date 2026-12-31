@@ -304,6 +304,11 @@ void pairedVocab(Device &d, int rows, bool draft) {
     auto projectHead = [&](Device &r, B *weight, int stride) {
         if (r.fqTarget)
             fqLinear(r, r.t.selected, weight, r.t.scores, rows, cols, H, stride);
+#if FASTMUSE_SM == 75
+        else if (r.gg.target == GGLayout::Native)
+            require(ggLinear(r, weight, r.t.selected, r.t.scores, rows, cols, H, {stride}),
+                    "Missing GGUF vocabulary head");
+#endif
         else
             dense(r, r.t.selected, weight, r.t.scores, rows, cols, H);
     };
@@ -408,7 +413,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
         forkPeer(d);
         GPU(cudaSetDevice(d.device));
-    } else if (d.sent && !d.fqTarget && m > turingRowLimit(d)) {
+    } else if (d.sent && !pairedTarget(d) && m > turingRowLimit(d)) {
         auto &peer = *d.peer;
         copyRowsToPeer(d, m);
         forkPeer(d);
@@ -466,7 +471,7 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         if (!d.fqTarget && (d.sent || (!d.peer && d.gg.target == GGLayout::None)) && next)
             return parallelNorm(d, m, post, next, capture, peerCapture);
 #elif defined(FASTMUSE_SM75)
-        if (d.sent && !d.fqTarget && next) {
+        if (d.sent && !pairedTarget(d) && next) {
             if (m > turingRowLimit(d) || d.nvTarget || blockFp8(d))
                 parallelNorm(d, m, post, next, capture, peerCapture, prefill);
             else if (packSmallQ8(d.gg.target, m)) {
@@ -550,7 +555,15 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
 #elif defined(FASTMUSE_SM75)
         else if (d.sent)
             parallelFfn(d, l, m, prefill, nextNorm);
-        else if (d.nvTarget && !d.peer) {
+        else if (!d.peer && ggProduct75(d, l.gateup, m, nullptr, 0, false)) {
+            project(d, l.down, t.mid, t.proj, m, prefill);
+        } else if (!d.peer && ggCanDown75(d, l.down, m)) {
+            if (!ggProduct75(d, l.gateup, m, nullptr, 0, true)) {
+                project(d, l.gateup, t.x, t.gateup, m, prefill);
+                ggGate75(d, m, nullptr, 0);
+            }
+            ggDown75(d, l.down, m, t.proj, nullptr);
+        } else if (d.nvTarget && !d.peer) {
             nvProject(d, t.x, l.gateup.w, t.mid, m, 2 * F, H, F, nullptr, true, true);
             project(d, l.down, t.mid, t.proj, m, prefill);
         }
@@ -565,11 +578,10 @@ void target(Device &d, int m, int outputs, AttentionBatch batch) {
         }
         // Capture the unnormalised residual after layers 1, 13, 25, 37 and 49.
         B *capture = (d.draft.loaded() && i % 12 == 1) ? d.draft.features + (i / 12) * H : nullptr;
-#ifdef FASTMUSE_SM75
         B *peerCapture = (capture && d.sent) ? d.peer->draft.features + (i / 12) * H : nullptr;
+#ifdef FASTMUSE_SM75
         finish(l.out, nextNorm, capture, peerCapture);
 #else
-        B *peerCapture = (capture && d.sent) ? d.peer->draft.features + (i / 12) * H : nullptr;
         finish(l.out, i + 1 < L ? model.layer[i + 1].pre : nullptr, capture, peerCapture);
 #endif
     }

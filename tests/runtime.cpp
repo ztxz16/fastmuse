@@ -165,7 +165,8 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (tp && (FASTMUSE_SM >= 80 || format == meta::Format::FractionalQ4)) {
+    if (tp && (FASTMUSE_SM >= 80 || format == meta::Format::FractionalQ4 ||
+               (FASTMUSE_SM == 75 && gguf::modelFile(c.model)))) {
         // Keep the window and prompts fixed. Compare the uncaptured peer
         // stream path, including mixed sampling and draft verification.
         c.window = true;

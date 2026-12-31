@@ -8,6 +8,10 @@ namespace fastmuse {
 // Preserve the checkpoint formats. K/V are stored in the same FP16
 // representation the attention MMA consumes, avoiding repeated conversion.
 // Turing tensor cores accept FP16 inputs and accumulate in FP32.
+
+// All GGUF projections share enough space for half of the FP16 Down weights.
+constexpr size_t GgPanelElements = size_t(H / 2) * F;
+
 struct DensePlans {
     cublasHandle_t blas{};
     cublasLtHandle_t lt{};
@@ -87,6 +91,7 @@ struct DensePlans {
     }
     __half *weight{}, *input{}, *shared{};
     float *output{};
+    bool ggPanel{};
     int maxPartialRows{};
     size_t partialFloats{};
 };
@@ -621,10 +626,11 @@ __launch_bounds__(256, 2) void fp8GemmBf16_128(const __half *__restrict__ A, con
     }
 }
 
-template <int GroupM, int K_CONST, bool DualWrite, bool TailM>
+template <int GroupM, int K_CONST, bool DualWrite, bool TailM, bool HalfW = false, bool Product = false>
 __global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__ A, const B *__restrict__ W,
                                                            B *__restrict__ outLocal, B *__restrict__ outRemote,
                                                            int M, int N, int dstStride, int startCol) {
+    static_assert(!Product || (HalfW && K_CONST == H));
     constexpr int BM = 128, BN = 128, K = K_CONST, K64 = K / 64;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wm = warp >> 2, wn = warp & 3;
@@ -643,7 +649,7 @@ __global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__
     {
         int bm, bn;
         fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
-        int mBase = bm * BM, nBase = bn * BN;
+        int mBase = bm * BM, nBase = bn * (Product ? BN / 2 : BN);
         if constexpr (TailM) {
             int r0 = min(mBase + (tid >> 2), M - 1);
             int r1 = min(mBase + (tid >> 2) + 64, M - 1);
@@ -668,18 +674,19 @@ __global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__
         static_cast<uint32_t>(__cvta_generic_to_shared(&main.sB[0][wRowLocal0][fp8Swiz4(wRowLocal0, wKCol)]));
     const uint32_t baseLdA = static_cast<uint32_t>(
         __cvta_generic_to_shared(&main.sA[0][wm * 64 + lane][fp8Swiz4(wm * 64 + lane, 0)]));
-    const uint32_t baseLdB = static_cast<uint32_t>(
-        __cvta_generic_to_shared(&main.sB[0][wn * 32 + lane][fp8Swiz4(wn * 32 + lane, 0)]));
+    const int bRow = Product ? wn * 16 + (lane & 15) + (lane >> 4) * 64 : wn * 32 + lane;
+    const uint32_t baseLdB =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&main.sB[0][bRow][fp8Swiz4(bRow, 0)]));
 
     {
         uint4 rA0 = __ldg(reinterpret_cast<const uint4 *>(pA0));
         uint4 rW0 = __ldg(reinterpret_cast<const uint4 *>(pW0));
         fp8StU4(stsA0, bf16x8ToHalf(rA0));
-        fp8StU4(stsB0, bf16x8ToHalf(rW0));
+        fp8StU4(stsB0, (HalfW ? rW0 : bf16x8ToHalf(rW0)));
         uint4 rA1 = __ldg(reinterpret_cast<const uint4 *>(TailM ? pA1 : (pA0 + size_t(64) * K)));
-        uint4 rW1 = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(64) * K));
+        uint4 rW1 = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(Product ? N / 2 : 64) * K));
         fp8StU4(stsA0 + 4096u, bf16x8ToHalf(rA1));
-        fp8StU4(stsB0 + 4096u, bf16x8ToHalf(rW1));
+        fp8StU4(stsB0 + 4096u, (HalfW ? rW1 : bf16x8ToHalf(rW1)));
     }
     __syncthreads();
 
@@ -706,13 +713,13 @@ __global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__
                 fp8StU4(stsA0 + nst, bf16x8ToHalf(rA));
                 rA = __ldg(reinterpret_cast<const uint4 *>((TailM ? pA1 : (pA0 + size_t(64) * K)) + nextAOff));
             }
-            if (ks == 2 && doNext) {
-                fp8StU4(stsB0 + nst, bf16x8ToHalf(rW));
-                rW = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(64) * K + nextWOff));
+            if (ks == (HalfW ? 1 : 2) && doNext) {
+                fp8StU4(stsB0 + nst, (HalfW ? rW : bf16x8ToHalf(rW)));
+                rW = __ldg(reinterpret_cast<const uint4 *>(pW0 + size_t(Product ? N / 2 : 64) * K + nextWOff));
             }
-            if (ks == 3 && doNext) {
+            if (ks == (HalfW ? 2 : 3) && doNext) {
                 fp8StU4(stsA0 + nst + 4096u, bf16x8ToHalf(rA));
-                fp8StU4(stsB0 + nst + 4096u, bf16x8ToHalf(rW));
+                fp8StU4(stsB0 + nst + 4096u, (HalfW ? rW : bf16x8ToHalf(rW)));
             }
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
@@ -757,6 +764,42 @@ __global__ __launch_bounds__(256, 2) void bf16GemmBf16_128(const B *__restrict__
     fp8TileCoord<GroupM>((M + 127) >> 7, N >> 7, bm, bn);
     int mBase = bm * BM, nBase = bn * BN;
     const int g = lane >> 2, t = lane & 3;
+    if constexpr (Product) {
+        // Columns 0..15 of a warp are gate values and 16..31 are up values.
+        // Match the standalone BF16 projection and SwiGLU rounding points.
+        __syncthreads();
+        auto *tile = reinterpret_cast<B(*)[72]>(dynRaw);
+        auto product = [](float a, float b) {
+            float v = float(B(a));
+            return B(v / (1.f + expf(-v)) * float(B(b)));
+        };
+#pragma unroll
+        for (int mi = 0; mi < 4; mi++) {
+#pragma unroll
+            for (int ni = 0; ni < 2; ni++) {
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    int row = wm * 64 + mi * 16 + g + r * 8, col = wn * 16 + ni * 8 + 2 * t;
+                    auto z = acc[mi][ni] + r * 2, u = acc[mi][ni + 2] + r * 2;
+                    *reinterpret_cast<__nv_bfloat162 *>(&tile[row][col]) =
+                        __nv_bfloat162(product(z[0], u[0]), product(z[1], u[1]));
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 4; it++) {
+            int row = it * 32 + tid / 8, col = tid % 8 * 8;
+            if (!TailM || mBase + row < M) {
+                auto v = *reinterpret_cast<const uint4 *>(&tile[row][col]);
+                int pos = (mBase + row) * dstStride + bn * 64 + col;
+                *reinterpret_cast<uint4 *>(outLocal + pos) = v;
+                if constexpr (DualWrite)
+                    *reinterpret_cast<uint4 *>(outRemote + pos) = v;
+            }
+        }
+        return;
+    }
     const int eCol = tid & 15, eRowBase = tid >> 4;
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
@@ -832,8 +875,8 @@ void createPlans(Device &d) {
     GPU(cublasSetStream(d.plans->blas, d.stream));
 }
 // Head-sharded TP uses the same activation and KV layout for both networks.
-// A mixed GGUF uses the native block kernels instead. The vision encoder runs
-// independently on rank zero, so it may use either representation.
+// Mixed GGUF text pairs can share the head split, while keeping their
+// own per-tensor representation. The vision encoder runs on rank zero.
 bool selectTuringTP(const GGFiles &files, GGWeights &weights) {
     auto supportsTiles = [](const gguf::Reader &reader) {
         for (auto &[name, tensor] : reader.tensors)
@@ -874,6 +917,15 @@ void planTuring(Device &d, Allocation &arena, const Layout &layout, bool peer, b
     // the smaller rank. Match the existing partial buffer in engine.cpp.
     p.maxPartialRows = std::max(m, 64);
     p.partialFloats = size_t(p.maxPartialRows) * (secondary ? 16 : 32) * (D + 2);
+    if (d.gg.target == GGLayout::Native && (!layout.depth || d.gg.draft == GGLayout::Native)) {
+        // Dequantize one panel per GEMM instead of expanding the same weights
+        // once per 64 prompt rows. The scratch area is shared by all layers.
+        if (m >= GgPanelMin) {
+            p.ggPanel = true;
+            p.weight = arena.take<__half>(GgPanelElements);
+        }
+        return;
+    }
     if (direct) {
         // Direct GEMMs read packed weights. A single stripe suffices for the
         // initial permutation. Only non-tiled selectors can require cuBLAS.
@@ -2148,6 +2200,337 @@ void nvProject(Device &d, const B *x, const void *weights, B *out, int m, int n,
 }
 #include "w8a8.cuh"
 #include "mmq8.cuh"
+
+namespace {
+template <bool Gate = false, bool Dual = false>
+__global__ void groupActivations(const B *x, GGIntTile *out, int m, int k, GGIntTile *other = nullptr) {
+    constexpr int rows = 16;
+    const int r = threadIdx.x / 4, j = threadIdx.x % 4;
+    int row = min(int(blockIdx.y) * rows + r, m - 1);
+    const int width = Dual ? k / 2 : k;
+    auto in = reinterpret_cast<const uint4 *>(x + row * width * (Gate ? 2 : 1)) + blockIdx.x * 4 + j;
+    uint4 inputs = __ldg(in);
+    if constexpr (Gate) {
+        uint4 up = __ldg(in + width / 8);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            auto p = bf162ToFloat2Fast(reinterpret_cast<const unsigned *>(&inputs)[i]);
+            auto u = bf162ToFloat2Fast(reinterpret_cast<const unsigned *>(&up)[i]);
+            reinterpret_cast<__nv_bfloat162 *>(&inputs)[i] =
+                __floats2bfloat162_rn(p.x / (1.f + expf(-p.x)) * u.x, p.y / (1.f + expf(-p.y)) * u.y);
+        }
+    }
+    int tile = blockIdx.y * (k / 32) + blockIdx.x;
+    storeGroup<Dual, B, GGIntTile>(inputs, out + tile, Dual ? other + tile : nullptr, r);
+}
+template <int K, bool Dual, class Tile>
+void intTiles(Device &d, GGIntTile *a, Tile *w, B *y, B *mirror, int m, int n, int stride, const float *offsets,
+              float factor) {
+    int grid = ((m + 127) / 128) * (n / 128);
+    mmq8_128t<K, false, Dual, Tile>
+        <<<grid, 128, 32768, d.stream>>>(a, w, y, mirror, m, n, stride, offsets, factor);
+}
+template <int Step> __global__ void inputSums(const GGIntTile *a, float *y, int m, int k) {
+    const int group = blockIdx.x * 2 + (threadIdx.x / 128);
+    int row = blockIdx.y * 16 + (threadIdx.x % 128) / 8;
+    const int idx = threadIdx.x % 8;
+    const auto &tile = a[blockIdx.y * (k / 32) + group];
+    const int r = row % 16;
+    const int *src = reinterpret_cast<const int *>(tile.q[r]);
+    int sum = __dp4a(src[idx], 0x01010101, 0);
+#pragma unroll
+    for (int delta = Step / 8; delta; delta >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, delta, Step / 4);
+    if (row < m && idx % (Step / 4) == 0)
+        y[row * (k / Step) + group * (32 / Step) + idx / (Step / 4)] = float(sum) * tile.d[r];
+}
+
+// For weights w = d*q + offset, add sum_g offset[g] * sum_{i in g} x[i].
+// The inner dimension is K/16 or K/32. Preserve the full FP32 group sums.
+__global__ __launch_bounds__(256, 2) void affineBias(const float *__restrict__ a, const float *__restrict__ b,
+                                                     float *__restrict__ out, int m, int n, int rank) {
+    const int t = threadIdx.x, row = blockIdx.y * 128, col = blockIdx.x * 128;
+    int r = t / 16, c = t % 16;
+    __shared__ float as[16][132], bs[16][132];
+    float z[8][8] = {};
+    int r0 = t / 4, j = (t % 4) * 4;
+    int r1 = r0 + 64;
+    const float *x0 = a + min(row + r0, m - 1) * rank + j;
+    const float *x1 = a + min(row + r1, m - 1) * rank + j;
+    const float *y0 = b + (col + r0) * rank + j;
+    const float *y1 = b + (col + r1) * rank + j;
+#pragma unroll 1
+    for (int p = 0; p < rank; p += 16) {
+        float4 ax = *reinterpret_cast<const float4 *>(x0 + p);
+        float4 ay = *reinterpret_cast<const float4 *>(x1 + p);
+        float4 bx = *reinterpret_cast<const float4 *>(y0 + p);
+        float4 by = *reinterpret_cast<const float4 *>(y1 + p);
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            as[j + i][r0] = reinterpret_cast<float *>(&ax)[i];
+            as[j + i][r1] = reinterpret_cast<float *>(&ay)[i];
+            bs[j + i][r0] = reinterpret_cast<float *>(&bx)[i];
+            bs[j + i][r1] = reinterpret_cast<float *>(&by)[i];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            float a0[8], b0[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                a0[k] = as[i][r * 4 + k % 4 + (k / 4) * 64];
+                b0[k] = bs[i][c * 4 + k % 4 + (k / 4) * 64];
+            }
+#pragma unroll
+            for (int v = 0; v < 8; v++)
+#pragma unroll
+                for (int u = 0; u < 8; u++)
+                    z[v][u] += a0[v] * b0[u];
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        int m0 = row + r * 4 + v % 4 + (v / 4) * 64;
+        if (m0 < m) {
+            auto *dst = reinterpret_cast<float4 *>(out + m0 * n + col + c * 4);
+            dst[0] = make_float4(z[v][0], z[v][1], z[v][2], z[v][3]);
+            dst[16] = make_float4(z[v][4], z[v][5], z[v][6], z[v][7]);
+        }
+    }
+}
+
+// Reuse activations for contiguous projections. Weight panels grow from the
+// front. Keep the activation tiles at the same address for all weight types.
+// For affine blocks the two FP32 matrices and the correction also live in
+// this arena. A prepacked FFN input already lives in the intermediate buffer.
+template <class Tile>
+void groupedPanel(Device &d, gguf::Type type, const uint8_t *w, size_t pitch, const B *x, B *y, int m, int n,
+                  int k, int stride, B *mirror, bool *grouped, GGIntTile *packed = nullptr) {
+    auto weights = reinterpret_cast<Tile *>(d.plans->weight);
+    constexpr size_t capacity = GgPanelElements * sizeof(__half);
+    static_assert(H % 512 == 0 && Q % 512 == 0 && F % 512 == 0);
+    const int step = ggOffsetStep(type);
+    const int rank = step ? k / step : 0;
+    // Packed Down inputs already live in mid. Otherwise the FFN input and
+    // weights must share the same workspace, so slice the input into 2K rows.
+    const int chunk = packed && !step ? m : (k == F && !packed ? 2048 : 4096);
+    const float factor = type == gguf::Q6_K ? 1.f : .125f;
+    for (int row = 0; row < m; row += chunk) {
+        const int len = std::min(m - row, chunk), rows = (len + 15) / 16;
+        const size_t actBytes = packed ? 0 : size_t(rows) * (k / 32) * sizeof(GGIntTile);
+        const size_t reserved = actBytes + size_t(len) * rank * sizeof(float);
+        const size_t perCol = size_t(k / 32) * sizeof(Tile) / 16 + (step ? (rank + len) * sizeof(float) : 0);
+        require(reserved + 128 * perCol <= capacity, "GGUF panel too small");
+        const size_t available = capacity - reserved;
+        const int cols = packed && !step ? H / 2 : std::min(n, int(available / perCol) / 128 * 128);
+        auto *base = reinterpret_cast<uint8_t *>(weights);
+        auto *sums = reinterpret_cast<float *>(base + available);
+        auto *act =
+            packed ? packed + row / 16 * (k / 32) : reinterpret_cast<GGIntTile *>(base + capacity - actBytes);
+        if (!packed && (!grouped || !*grouped || m > chunk))
+            groupActivations<><<<dim3(k / 32, rows), 64, 0, d.stream>>>(x + row * k, act, len, k);
+        if (grouped)
+            *grouped = m <= chunk;
+        if (step == 16)
+            inputSums<16><<<dim3(k / 64, rows), 256, 0, d.stream>>>(act, sums, len, k);
+        else if (step == 32)
+            inputSums<32><<<dim3(k / 64, rows), 256, 0, d.stream>>>(act, sums, len, k);
+        for (int col = 0; col < n; col += cols) {
+            const int cnt = std::min(cols, n - col);
+            auto *bias = step ? reinterpret_cast<float *>(weights + size_t(cnt) * k / 512) : nullptr;
+            auto *off = step ? bias + rank * cnt : nullptr;
+            ggUnpackInt(type, w + col * pitch, weights, cnt * k, k, d.stream, bias);
+            if (step)
+                affineBias<<<dim3(cnt / 128, (len + 127) / 128), 256, 0, d.stream>>>(sums, bias, off, len, cnt,
+                                                                                     rank);
+            auto *y0 = y + row * stride + col;
+            auto *y1 = mirror ? mirror + row * stride + col : nullptr;
+            if (k == H)
+                intTiles<H, false>(d, act, weights, y0, y1, len, cnt, stride, off, factor);
+            else if (k == Q && mirror)
+                intTiles<Q, true>(d, act, weights, y0, y1, len, cnt, stride, off, factor);
+            else if (k == Q)
+                intTiles<Q, false>(d, act, weights, y0, y1, len, cnt, stride, off, factor);
+            else if (mirror)
+                intTiles<F, true>(d, act, weights, y0, y1, len, cnt, stride, off, factor);
+            else
+                intTiles<F, false>(d, act, weights, y0, y1, len, cnt, stride, off, factor);
+        }
+    }
+}
+template <int K, bool Dual = false, bool Product = false>
+void packedHalfGemm(Device &d, const B *x, B *y, int m, int n, int stride, B *mirror) {
+    int grid = ((m + 127) / 128) * (n / 128);
+    auto w = reinterpret_cast<const B *>(d.plans->weight);
+    if (m % 128)
+        bf16GemmBf16_128<4, K, Dual, true, true, Product>
+            <<<grid, 256, 32768, d.stream>>>(x, w, y, mirror, m, n, stride, 0);
+    else
+        bf16GemmBf16_128<4, K, Dual, false, true, Product>
+            <<<grid, 256, 32768, d.stream>>>(x, w, y, mirror, m, n, stride, 0);
+}
+} // namespace
+
+// Each CTA reads corresponding gate and up columns from two slices.
+// A8 outputs are already in the K32 layout expected by the Down panel.
+bool ggProduct75(Device &d, Matrix w, int m, B *mirror, int offset, bool packed) {
+    B *x = d.t.x, *dst = d.t.mid;
+    if (m < GgPanelMin || d.gg.target != GGLayout::Native || (d.gg.a8 && m >= GgIntMin && !packed) ||
+        !d.plans || !d.plans->ggPanel || w.k != H || (w.n != 2 * F && w.n != F))
+        return false;
+    auto first = d.gg.parts.find(w.w);
+    if (first == d.gg.parts.end() || !first->second.mma || first->second.rows != w.n / 2 ||
+        first->second.cols != H)
+        return false;
+    auto second = std::next(first);
+    if (second == d.gg.parts.end() || !second->second.mma || second->second.rows != w.n / 2 ||
+        second->second.cols != H)
+        return false;
+    constexpr int width = GgPanelElements / (2 * H);
+    static_assert(width % 64 == 0 && (F / 2) % width == 0);
+    if (packed) {
+        int step = ggGroupSize(first->second.type);
+        if (!step || step != ggGroupSize(second->second.type) || ggOffsetStep(first->second.type) ||
+            ggOffsetStep(second->second.type))
+            return false;
+        // Fused K16 Gate/Up uses one implicit 1/8 factor on both halves.
+        // Q6_K uses unscaled signed coefficients, so use independent panels.
+        if (first->second.type == gguf::Q6_K || second->second.type == gguf::Q6_K)
+            return false;
+        auto run = [&](auto *weights) {
+            using Tile = std::remove_pointer_t<decltype(weights)>;
+            constexpr int slice = 4096;
+            constexpr int capacity = GgPanelElements * sizeof(__half) / sizeof(GGIntTile);
+            static_assert((2 * width / 16 * sizeof(Tile) + slice / 16 * sizeof(GGIntTile)) * (H / 32) <=
+                          capacity * sizeof(GGIntTile));
+            auto *act = reinterpret_cast<GGIntTile *>(weights) + capacity - (slice / 16) * (H / 32);
+            for (int row = 0; row < m; row += slice) {
+                int len = std::min(m - row, slice);
+                groupActivations<>
+                    <<<dim3(H / 32, (len + 15) / 16), 64, 0, d.stream>>>(x + row * H, act, len, H);
+                for (int i = 0; i < w.n / 2; i += width) {
+                    auto unpack = [&](auto it, Tile *p) {
+                        auto t = it->second.type;
+                        ggUnpackInt(t, static_cast<const uint8_t *>(it->first) + i * gguf::rowBytes(t, H), p,
+                                    width * H, H, d.stream);
+                    };
+                    unpack(first, weights);
+                    unpack(second, weights + width / 16 * (H / 32));
+                    int idx = row / 16 * (F / 32) + (i + offset) / 32;
+                    auto shift = [&](B *p) {
+                        return reinterpret_cast<B *>(reinterpret_cast<GGIntTile *>(p) + idx);
+                    };
+                    int blocks = ((len + 127) / 128) * (2 * width / 128);
+                    if (mirror)
+                        mmq8_128t<H, true, true, Tile><<<blocks, 128, GgProductShared, d.stream>>>(
+                            act, weights, shift(dst), shift(mirror), len, 2 * width, F);
+                    else
+                        mmq8_128t<H, true, false, Tile><<<blocks, 128, GgProductShared, d.stream>>>(
+                            act, weights, shift(dst), nullptr, len, 2 * width, F);
+                }
+            }
+        };
+        if (step == 16)
+            run(reinterpret_cast<GGShortTile *>(d.plans->weight));
+        else
+            run(reinterpret_cast<GGIntTile *>(d.plans->weight));
+        return true;
+    }
+    dst += offset;
+    if (mirror)
+        mirror += offset;
+    auto panel = d.plans->weight;
+    for (int i = 0; i < w.n / 2; i += width) {
+        auto unpack = [&](auto it, __half *p) {
+            auto t = it->second.type;
+            ggUnpackHalf(t, static_cast<const uint8_t *>(it->first) + i * gguf::rowBytes(t, H), p, width * H, H,
+                         d.stream);
+        };
+        unpack(first, panel);
+        unpack(second, panel + width * H);
+        if (mirror)
+            packedHalfGemm<H, true, true>(d, x, dst + i, m, 2 * width, F, mirror + i);
+        else
+            packedHalfGemm<H, false, true>(d, x, dst + i, m, 2 * width, F, nullptr);
+    }
+    return true;
+}
+
+bool ggCanDown75(const Device &d, Matrix w, int m) {
+    if (!d.gg.a8 || d.gg.target != GGLayout::Native || m < GgIntMin || !d.plans || !d.plans->ggPanel)
+        return false;
+    auto p = d.gg.parts.find(w.w);
+    return p != d.gg.parts.end() && p->second.mma && ggGroupSize(p->second.type) && p->second.rows == w.n &&
+           w.k == F && (w.n == H || w.n == H / 2);
+}
+
+// A K32 quantized gate output fits in the usual BF16 intermediate. Both
+// ranks consume the same tiles without re-quantizing the exchanged values.
+void ggGate75(Device &d, int m, B *remote, int offset) {
+    static_assert(size_t(GgIntMin + 15) * sizeof(GGIntTile) <= GgIntMin * 16 * 32 * sizeof(B));
+    auto dst = reinterpret_cast<GGIntTile *>(d.t.mid) + offset / 32;
+    if (remote)
+        groupActivations<true, true><<<dim3(F / 64, (m + 15) / 16), 64, 0, d.stream>>>(
+            d.t.gateup, dst, m, F, reinterpret_cast<GGIntTile *>(remote) + offset / 32);
+    else
+        groupActivations<true><<<dim3(F / 32, (m + 15) / 16), 64, 0, d.stream>>>(d.t.gateup, dst, m, F);
+}
+void ggDown75(Device &d, Matrix w, int m, B *y, B *mirror) {
+    auto type = d.gg.parts.find(w.w)->second.type;
+    auto a = reinterpret_cast<GGIntTile *>(d.t.mid);
+    const size_t pitch = gguf::rowBytes(type, F);
+    if (ggGroupSize(type) == 16)
+        groupedPanel<GGShortTile>(d, type, w.w, pitch, nullptr, y, m, w.n, F, H, mirror, nullptr, a);
+    else
+        groupedPanel<GGIntTile>(d, type, w.w, pitch, nullptr, y, m, w.n, F, H, mirror, nullptr, a);
+}
+
+bool ggPanel75(Device &d, gguf::Type type, const uint8_t *w, size_t pitch, const B *x, B *y, int m, int n,
+               int k, int stride, B *mirror, bool *grouped) {
+    if (m < GgPanelMin || !d.plans || !d.plans->ggPanel || stride % 8 || n % 128 ||
+        reinterpret_cast<uintptr_t>(y) % 16)
+        return false;
+    if (mirror && k != Q && k != F)
+        return false;
+    int width;
+    if (k == H || k == Q)
+        width = H;
+    else if (k == F)
+        width = H / 2;
+    else if (k == H * DraftLayers)
+        width = H / 4;
+    else
+        return false;
+    if (d.gg.a8 && m >= GgIntMin && k != H * DraftLayers && ggGroupSize(type) &&
+        (n >= 1024 || (grouped && *grouped))) {
+        if (ggGroupSize(type) == 16)
+            groupedPanel<GGShortTile>(d, type, w, pitch, x, y, m, n, k, stride, mirror, grouped);
+        else
+            groupedPanel<GGIntTile>(d, type, w, pitch, x, y, m, n, k, stride, mirror, grouped);
+        return true;
+    }
+    if (grouped)
+        *grouped = false;
+    for (int col = 0; col < n; col += width) {
+        int count = std::min(n - col, width);
+        ggUnpackHalf(type, w + col * pitch, d.plans->weight, count * k, k, d.stream);
+        if (mirror) {
+            if (k == Q)
+                packedHalfGemm<Q, true>(d, x, y + col, m, count, stride, mirror + col);
+            else
+                packedHalfGemm<F, true>(d, x, y + col, m, count, stride, mirror + col);
+        } else if (k == H)
+            packedHalfGemm<H>(d, x, y + col, m, count, stride, nullptr);
+        else if (k == Q)
+            packedHalfGemm<Q>(d, x, y + col, m, count, stride, nullptr);
+        else if (k == F)
+            packedHalfGemm<F>(d, x, y + col, m, count, stride, nullptr);
+        else
+            packedHalfGemm<H * DraftLayers>(d, x, y + col, m, count, stride, nullptr);
+    }
+    return true;
+}
 
 // Each CTA reads a contiguous 64-block run from a mapped, double-buffered
 // input window. The first device write is to the final TP tile, including

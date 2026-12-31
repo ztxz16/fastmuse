@@ -96,6 +96,8 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
     const bool packed = !verify && packActivation(d, m, batch.decode);
 #endif
 #if FASTMUSE_SM == 75
+    const bool a8Gate =
+        ffn && ggCanDown75(d, shard(l.down, false), m) && ggCanDown75(peer, shard(l.down, true), m);
     const bool fused = d.fqTarget && !batch.decode && m > 64;
 #endif
     auto first = [&](Device &r, Device &other, bool right) {
@@ -104,6 +106,8 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
         const int offset = right ? (ffn ? F : Q) / 2 : 0;
         int done = 0;
 #if FASTMUSE_SM == 75
+        if (ffn && ggProduct75(r, w, m, other.t.mid, offset, a8Gate))
+            return;
         if (ffn && fused) {
             done = fqPaired(r, w, a.x, a.mid + offset, other.t.mid + offset, m);
             if (done == m)
@@ -124,6 +128,12 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
             a.scales = scales + m * (offset / 128);
         }
         if (ffn) {
+#if FASTMUSE_SM == 75
+            if (a8Gate) {
+                ggGate75(r, m, other.t.mid, offset);
+                return;
+            }
+#endif
             if (packed)
                 groupQuant<true, true>
                     <<<(m * (F / 2) + 511) / 512, 128, 0, r.stream>>>(a.gateup, a.quant, a.scales, m, F / 2);
@@ -161,6 +171,17 @@ void pairedBlock(Device &d, int layer, int m, bool ffn, AttentionBatch batch, co
 #if FASTMUSE_SM == 75
         if (fused)
             done = fqPaired(r, w, in, a.proj + offset, other.t.proj + offset, m);
+        else if (a8Gate) {
+            ggDown75(r, w, m, a.proj + offset, other.t.proj + offset);
+            done = m;
+        } else if (r.gg.target == GGLayout::Native && m >= GgPanelMin) {
+            auto part = r.gg.parts.find(w.w);
+            if (part != r.gg.parts.end() && part->second.mma && part->second.rows == w.n &&
+                ggPanel75(r, part->second.type, static_cast<const uint8_t *>(part->first),
+                          gguf::rowBytes(part->second.type, w.k), in, a.proj + offset, m, w.n, w.k, H,
+                          other.t.proj + offset))
+                done = m;
+        }
 #endif
         int tail = m - done;
         if (tail)
