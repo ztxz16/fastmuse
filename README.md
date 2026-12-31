@@ -125,7 +125,7 @@ I=/data/models/Muse-Glimmer-30B-w8a8-llmcompressor
 CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4096 --tokens 128 --draft "$D" --lookahead 7
 ```
 
-默认续写一段 Fibonacci 代码。`--chat` 加入关闭思考的单轮模板，`--ids` 输出首路 token ID，`--no-eos` 固定输出长度。`--batch N` 在命令行重复同一提示词，适合微基准。测试不同请求请使用 HTTP 或 `build/concurrent`。
+默认以贪心方式续写一段 Fibonacci 代码。`--chat` 使用单轮直接回答模板和主模型采样配置，可加 `--greedy` 强制贪心。`--ids` 输出首路 token ID，`--no-eos` 固定输出长度。`--batch N` 在命令行重复同一提示词，适合微基准。测试不同请求请使用 HTTP 或 `build/concurrent`。
 
 ### Muse Glimmer 1.5 NVFP4
 
@@ -194,7 +194,8 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 - 服务只监听回环地址。支持 `/health`、`/v1/models`、`/v1/capabilities`、`/metrics` 和 `/v1/chat/completions`。每个 HTTP 连接处理一个请求，发送 JSON 请求时请提供 Content-Length。
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
-- 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content`、`temperature`、`top_p`、`top_k`、`seed`。HTTP 默认使用 high 思考强度，`reasoning_effort` 可取 none、low、medium、high。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
+- 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content` 和 `seed`。HTTP 与 CLI 聊天从主模型 `generation_config.json` 或 GGUF 的 `general.sampling.*` 读取参数，缺失时按 `temperature=1`、`top_p=0.95`、`top_k=64` 补齐。`do_sample=false` 默认贪心。HTTP 请求逐项覆盖默认值，显式 `temperature=0` 使用贪心，`top_k=0` 关闭 top-k 截断。
+- HTTP 的 `reasoning_effort` 支持 none、low、medium、high。Glimmer 1.5 还支持 xhigh，默认 xhigh，四档思考强度依次为 8、32、256、512。旧模板默认 high。none 或 `enable_thinking=false` 沿用直接回答模式。1.5 未指定输出上限时最多生成 8192 个 token，并按剩余上下文截短。思考也占用输出预算，可查看 `finish_reason` 区分自然结束和长度截断。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
 - 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。

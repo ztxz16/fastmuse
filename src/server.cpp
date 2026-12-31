@@ -133,9 +133,10 @@ struct Client {
             return;
         }
         if (piece == message) {
-            if (route.view().find("to=self") != View::npos)
+            if (route.view().ends_with("to=self"))
                 channel = Reasoning;
-            else if (route.view().find("to=") != View::npos && route.view().find("to=user") == View::npos)
+            else if (route.view().find("to=") != View::npos && !route.view().ends_with("to=user") &&
+                     !route.view().ends_with("to=commentary"))
                 channel = Tool;
             else
                 channel = Answer;
@@ -158,6 +159,7 @@ struct Client {
 struct Server {
     Config c;
     Tokenizer &codec;
+    const ChatDefaults defaults = codec.chatDefaults();
     Engine engine;
     Media media;
     View model;
@@ -177,6 +179,9 @@ struct Server {
         : c(cfg), codec(t), engine(cfg), media(engine, c.media), model(name), clients(httpClients(c.batch)),
           events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(c.chunk) {
         const size_t inputBytes = httpInputBytes(c.context);
+        fprintf(stderr, "chat defaults: temperature=%g top_p=%g top_k=%d reasoning_effort=%s\n",
+                defaults.sampling.temperature, defaults.sampling.topP, defaults.sampling.topK,
+                defaults.glimmer15 ? "xhigh" : "high");
         for (auto &client : clients)
             client.allocate(c.media ? 16 * MiB : inputBytes);
         prompt.allocate(inputBytes + MiB);
@@ -302,10 +307,9 @@ struct Server {
                 x.error(400);
                 return;
             }
+            const bool defaultLimit = defaults.glimmer15 && field(doc, "max_tokens").IsNull() &&
+                                      field(doc, "max_completion_tokens").IsNull();
             x.limit = integer(doc, "max_tokens", integer(doc, "max_completion_tokens", 256));
-            x.sampler.temperature = real(doc, "temperature", 0);
-            x.sampler.topP = real(doc, "top_p", 1);
-            x.sampler.topK = integer(doc, "top_k", 0);
             const auto &seed = field(doc, "seed");
             if (!seed.IsNull() && !seed.IsInt64()) {
                 x.error(400);
@@ -326,10 +330,10 @@ struct Server {
             }
             media.used = 0;
             media.slot = slot;
-            if (x.limit <= 0 || x.limit >= c.context || x.sampler.temperature < 0 ||
-                x.sampler.temperature > 2 || x.sampler.topP <= 0 || x.sampler.topP > 1 || x.sampler.topK < 0 ||
-                x.sampler.topK > Vocab || integer(doc, "n", 1) != 1 ||
-                !chat(prompt, doc, scratch.get() + 8 * MiB, &media)) {
+            if ((!defaultLimit && (x.limit <= 0 || x.limit >= c.context)) ||
+                !sampling(x.sampler, doc, defaults.sampling) ||
+                integer(doc, "n", 1) != 1 ||
+                !chat(prompt, doc, scratch.get() + 8 * MiB, &media, defaults.glimmer15)) {
                 x.error(400);
                 return;
             }
@@ -337,10 +341,13 @@ struct Server {
             int *dst = incoming.data();
             dst[0] = 200000;
             x.prompt = codec.encode(prompt.view(), dst + 1, c.context - 1, true) + 1;
+            // The 1.5 reasoning channel alone can consume the old 256-token limit.
+            if (defaultLimit)
+                x.limit = std::min(8192, c.context - x.prompt);
             int features = 0;
             for (int i = 0; i < x.prompt; i++)
                 features += dst[i] == 200092 || dst[i] == 200091;
-            if (features != media.used || x.prompt < 2 || x.prompt + x.limit > c.context) {
+            if (features != media.used || x.prompt < 2 || x.limit <= 0 || x.prompt + x.limit > c.context) {
                 x.error(400);
                 return;
             }

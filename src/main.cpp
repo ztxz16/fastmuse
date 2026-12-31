@@ -1,7 +1,7 @@
 #include "fastmuse.h"
 #include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
-#include "media.h"
+#include "chat.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +24,7 @@ int number(std::string_view text, int lo, int hi) {
     return n;
 }
 void usage() {
-    puts("fastmuse MODEL [--prompt TEXT | --prompt-file FILE] [--chat] [--tokens N]\n"
+    puts("fastmuse MODEL [--prompt TEXT | --prompt-file FILE] [--chat [--greedy]] [--tokens N]\n"
          "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
@@ -53,7 +53,7 @@ int main(int argc, char **argv) try {
     bool hasPrompt = false;
     const char *mediaFile = nullptr;
     bool video = false;
-    bool pathStats = false, chat = false, printIds = false, stop = true;
+    bool pathStats = false, chat = false, greedy = false, printIds = false, stop = true;
     int steps = 128, port = 0;
     std::string_view modelName = "fastmuse";
     for (int i = 2; i < argc; i++) {
@@ -117,6 +117,8 @@ int main(int argc, char **argv) try {
             steps = number(next(), 1, MaxContext);
         else if (flag == "--chat")
             chat = true;
+        else if (flag == "--greedy")
+            greedy = true;
         else if (flag == "--no-eos")
             stop = false;
         else if (flag == "--host-embedding")
@@ -140,6 +142,8 @@ int main(int argc, char **argv) try {
     if (mediaFile || c.mmproj || c.media)
         throw std::runtime_error("This Windows build supports text inference only");
 #endif
+    if (greedy && (!chat || port))
+        throw std::runtime_error("--greedy requires CLI chat");
     if (promptFile) {
         if (hasPrompt || port)
             throw std::runtime_error("--prompt-file cannot be combined with --prompt or --serve");
@@ -162,21 +166,36 @@ int main(int argc, char **argv) try {
     auto codecDone = Clock::now();
     Engine engine(c);
     engine.warm();
+    const auto defaults = codec.chatDefaults();
     int features = 0;
+    http::Buffer markup;
+    if (chat) {
+        markup.allocate(2 * prompt.size() + 2 * http::MiB);
+        markup.add("<|start|>system<|message|>");
+        if (defaults.glimmer15) {
+            http::system15(markup);
+            markup.add("\n\nReasoning strength: 512.");
+            http::recipients15(markup, {});
+        } else {
+            markup.add("You are a helpful AI assistant.\nKnowledge cutoff: "
+                       "2026-01-04.\n\nReasoning strength: none.\n\n# Valid recipients: \"self\", "
+                       "\"user\".<|eot|>");
+        }
+        markup.add("<|start|>user<|message|>");
+    }
     if (mediaFile) {
         http::Media media(engine, c.media);
-        http::Buffer markup;
-        markup.allocate(2 * http::MiB);
         if (!media.append(markup, mediaFile, video, true))
             throw std::runtime_error("Cannot decode media or budget exceeded");
-        prompt = std::string(markup.view()) + prompt;
         features = media.used;
     }
-    if (chat)
-        prompt = "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: "
-                 "2026-01-04.\n\nReasoning strength: none.\n\n# Valid recipients: \"self\", "
-                 "\"user\".<|eot|><|start|>user<|message|>" +
-                 prompt + "<|eot|><|start|>assistant to=user<|message|>";
+    if (chat) {
+        http::chatText(markup, prompt);
+        markup.add("<|eot|><|start|>assistant to=user<|message|>");
+        if (markup.bad)
+            throw std::runtime_error("Chat prompt exceeds buffer");
+        prompt.assign(markup.view());
+    }
     std::vector<int> ids(c.context), out(c.batch * steps);
     ids[0] = 200000;
     int length = codec.encode(prompt, ids.data() + 1, c.context - 1, chat) + 1;
@@ -198,6 +217,15 @@ int main(int argc, char **argv) try {
     std::vector<Row> packed(c.chunk);
     std::vector<Step> generated(c.batch);
     Row anchors[MaxBatch];
+    Sampling samplers[MaxBatch], *params[MaxBatch];
+    bool sample = chat && !greedy && defaults.sampling.temperature > 0;
+    if (sample) {
+        auto seed = uint64_t(Clock::now().time_since_epoch().count());
+        for (int i = 0; i < c.batch; ++i) {
+            samplers[i] = defaults.sampling;
+            samplers[i].state = seed + i + 1;
+        }
+    }
     int counts[MaxBatch]{};
     fprintf(stderr, "ready_ms=%.2f engine_bytes=%zu\n",
             std::chrono::duration<double, std::milli>(Clock::now() - start).count(), engine.bytes());
@@ -218,7 +246,11 @@ int main(int argc, char **argv) try {
                 for (int j = 0; j < size; j++)
                     packed[i * size + j] = {ids[pos + j], b + i, pos + j, featureIndex[pos + j]};
             bool last = pos + size == length;
-            auto result = engine.forward(packed.data(), n * size, last ? n : 0);
+            if (sample && last)
+                for (int i = 0; i < n; ++i)
+                    params[i] = &samplers[b + i];
+            auto result = engine.forward(packed.data(), n * size, last ? n : 0, nullptr,
+                                         sample && last ? params : nullptr);
             if (last)
                 for (int i = 0; i < n; i++) {
                     int id = result[i].token;
@@ -231,7 +263,10 @@ int main(int argc, char **argv) try {
     int candidates[MaxLookahead + 1]{}, replays = 0;
     auto first = Clock::now();
     while (live) {
-        int width = engine.step(anchors, live, generated.data());
+        if (sample)
+            for (int i = 0; i < live; ++i)
+                params[i] = &samplers[anchors[i].slot];
+        int width = engine.step(anchors, live, generated.data(), sample ? params : nullptr);
         if (pathStats && c.adaptiveDraft) {
             candidates[width - 1]++;
             replays += engine.lastGraphReplay();

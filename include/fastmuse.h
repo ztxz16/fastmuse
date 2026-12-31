@@ -28,6 +28,10 @@ struct Sampling {
     int topK = 0;
     uint64_t state = 12345;
 };
+struct ChatDefaults {
+    Sampling sampling{1.f, .95f, 64};
+    bool glimmer15 = false;
+};
 struct Step {
     int ids[MaxLookahead + 1]{};
     int count = 0;
@@ -70,6 +74,7 @@ class Tokenizer {
   public:
     explicit Tokenizer(const char *model);
     ~Tokenizer();
+    ChatDefaults chatDefaults() const;
     int encode(std::string_view text, int *out, int capacity, bool specials = false) const;
     std::string_view piece(int token) const;
 

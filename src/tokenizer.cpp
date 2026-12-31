@@ -1,6 +1,7 @@
 #include "fastmuse.h"
 #include "metadata.h"
 #include "gguf.h"
+#include "generation.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -53,6 +54,7 @@ struct Edge {
 };
 } // namespace
 struct Tokenizer::Impl {
+    ChatDefaults defaults;
     std::array<std::string, Vocab> pieces;
     std::unordered_map<View, int> special;
     std::unordered_map<uint64_t, Merge> merges;
@@ -94,6 +96,7 @@ struct Tokenizer::Impl {
         };
         if (gguf::modelFile(dir)) {
             gguf::Reader reader(gguf::resolve(dir), true);
+            defaults = meta::chatDefaults(reader.strings, reader.numbers);
             // Meta's Glimmer 1.5 GGUF calls the same BPE split pattern inkling2.
             const auto &pre = reader.strings.at("tokenizer.ggml.pre");
             if (reader.strings.at("general.architecture") != "muse-glimmer" ||
@@ -113,6 +116,7 @@ struct Tokenizer::Impl {
             pattern =
                 R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
         } else {
+            defaults = meta::chatDefaults(dir);
             auto root = meta::load(std::filesystem::path(dir) / "tokenizer.json");
             auto &model = field(root, "model");
             auto &tokens = field(model, "vocab");
@@ -233,6 +237,9 @@ Tokenizer::Tokenizer(const char *model) : p(std::make_unique<Impl>()) {
     p->load(model);
 }
 Tokenizer::~Tokenizer() = default;
+ChatDefaults Tokenizer::chatDefaults() const {
+    return p->defaults;
+}
 int Tokenizer::encode(View s, int *out, int cap, bool specials) const {
     if (cap <= 0 || !out)
         return -1;

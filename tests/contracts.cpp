@@ -1,6 +1,7 @@
 #include "layout.h"
 #include "draft_width.h"
 #include "gguf.h"
+#include "generation.h"
 #include "metadata.h"
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +49,23 @@ std::filesystem::path tempDir() {
             return path;
     }
     throw std::runtime_error("Cannot create test directory");
+}
+
+bool testGenerationConfig() {
+    const auto path = tempDir();
+    const auto file = path / "generation_config.json";
+    std::ofstream(path / "config.json") << R"({"text_config":{"max_position_embeddings":1048576}})";
+    auto d = meta::chatDefaults(path);
+    bool ok = d.glimmer15 && d.sampling.topK == 64 && d.sampling.temperature == 1 && d.sampling.topP == .95f;
+    std::ofstream(file) << R"({"do_sample":true,"temperature":0.6,"top_p":0.8,"top_k":0})";
+    auto s = meta::chatDefaults(path).sampling;
+    ok &= s.temperature == .6f && s.topP == .8f && s.topK == 0;
+    std::ofstream(file) << R"({"do_sample":false,"temperature":1})";
+    ok &= meta::chatDefaults(path).sampling.temperature == 0;
+    std::ofstream(file) << R"({"top_k":1.5})";
+    ok &= rejects([&] { meta::chatDefaults(path); });
+    std::filesystem::remove_all(path);
+    return ok;
 }
 
 bool testDraftConfig() {
@@ -373,6 +391,10 @@ bool testLayout() {
 }
 } // namespace
 int main() {
+    if (!testGenerationConfig()) {
+        std::fprintf(stderr, "Generation config checks failed\n");
+        return 1;
+    }
     if (!testDraftLogits()) {
         std::fprintf(stderr, "DFlash2 logit checks failed\n");
         return 1;

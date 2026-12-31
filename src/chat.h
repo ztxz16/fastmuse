@@ -1,10 +1,78 @@
 #pragma once
 #include "media.h"
+#include <chrono>
 
 namespace fastmuse::http {
+inline bool sampling(Sampling &out, const Json &body, const Sampling &defaults) {
+    out.temperature = real(body, "temperature", defaults.temperature);
+    out.topP = real(body, "top_p", defaults.topP);
+    out.topK = integer(body, "top_k", defaults.topK);
+    return out.temperature >= 0 && out.temperature <= 2 && out.topP > 0 && out.topP <= 1 &&
+           out.topK >= 0 && out.topK <= Vocab;
+}
+// Mirror the Glimmer text template without interpreting Jinja in the request path.
+inline void chatText(Buffer &p, View s) {
+    size_t start = 0;
+    for (size_t i = s.find('<'); i != View::npos; i = s.find('<', i + 1)) {
+        View tail = s.substr(i);
+        if (tail.starts_with("<|") || tail.starts_with("<image>") || tail.starts_with("<video>")) {
+            p.add(s.substr(start, i + 1 - start));
+            p.add(" ");
+            start = i + 1;
+        }
+    }
+    p.add(s.substr(start));
+}
+inline bool validToolName(View name) {
+    return !name.empty() && name.find_first_of(" \"<>\n\r\t") == View::npos;
+}
+inline View strengthValue(View effort, bool v15) {
+    if (effort.empty())
+        effort = v15 ? "xhigh" : "high";
+    if (effort == "none")
+        return effort;
+    if (effort == "low")
+        return v15 ? "8" : effort;
+    if (effort == "medium")
+        return v15 ? "32" : effort;
+    if (effort == "high")
+        return v15 ? "256" : effort;
+    return v15 && effort == "xhigh" ? "512" : View{};
+}
+inline void system15(Buffer &p) {
+    p.add("You are an open source large language model trained by Meta Superintelligence Labs"
+          "\n\nKnowledge cutoff: 2026-02-28.");
+    // UTC date without invoking the libc timezone/locale initialization after seal().
+    using namespace std::chrono;
+    year_month_day date(floor<days>(system_clock::now()));
+    p.add("\n\nCurrent date: ");
+    p.num(int(date.year()));
+    p.add(unsigned(date.month()) < 10 ? "-0" : "-");
+    p.num(unsigned(date.month()));
+    p.add(unsigned(date.day()) < 10 ? "-0" : "-");
+    p.num(unsigned(date.day()));
+    p.add(".");
+}
+inline void recipients15(Buffer &p, View tool) {
+    p.add("\n\nUse the appropriate recipient for each message:\n\n"
+          "- \"self\": private reasoning and tool planning.\n"
+          "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+          "including messages sent to the user before or between tool calls.\n");
+    if (!tool.empty())
+        p.add("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    p.add("- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+          "question that waits for the user's reply; do not use for pre-tool updates or partial responses."
+          "\n\n# Valid recipients: \"self\", \"commentary\"");
+    if (!tool.empty()) {
+        p.add(", \"[func_name] (e.g., ");
+        p.add(tool);
+        p.add(")\"");
+    }
+    p.add(", \"user\".<|eot|>");
+}
 inline bool content(Buffer &p, const Json &value, Media *media = nullptr) {
     if (value.IsString()) {
-        p.add(str(value));
+        chatText(p, str(value));
         return true;
     }
     if (!value.IsArray())
@@ -18,51 +86,74 @@ inline bool content(Buffer &p, const Json &value, Media *media = nullptr) {
                 return false;
             continue;
         }
-        if (get(item, "type") != "text" || !field(item, "text").IsString())
+        if ((type != "text" && type != "input_text" && type != "output_text") || !field(item, "text").IsString())
             return false;
-        p.add(get(item, "text"));
+        chatText(p, get(item, "text"));
     }
     return true;
 }
-inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media) {
+inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media, bool v15) {
     const auto &messages = field(body, "messages"), &tools = field(body, "tools");
     if (!messages.IsArray() || messages.Empty() || (!tools.IsNull() && !tools.IsArray()))
         return false;
     bool hasTools = tools.IsArray() && !tools.Empty();
-    View strength = get(body, "reasoning_effort");
-    if (strength.empty())
-        strength = "high";
-    if (!flag(body, "enable_thinking", true))
-        strength = "none";
-    if (strength != "high" && strength != "medium" && strength != "low" && strength != "none")
+    const auto &opts = field(body, "chat_template_kwargs");
+    const auto &effort = field(body, "reasoning_effort").IsNull() ? field(opts, "reasoning_effort")
+                                                                  : field(body, "reasoning_effort");
+    if (!effort.IsNull() && !effort.IsString())
         return false;
+    bool thinking = flag(body, "enable_thinking", flag(opts, "enable_thinking", true));
+    View strength = strengthValue(thinking ? str(effort) : "none", v15);
+    if (strength.empty())
+        return false;
+    // "none" is a direct-answer extension, not a Glimmer 1.5 effort value.
+    v15 = v15 && strength != "none";
     View groups[64];
     int count = 0;
     p.clear();
     p.add("<|start|>system<|message|>");
     int first = 0;
-    if (get(messages[0], "role") == "system") {
+    if (v15)
+        system15(p);
+    if (get(messages[0], "role") == "system" || get(messages[0], "role") == "developer") {
+        if (v15)
+            p.add("\n\n");
         if (!content(p, field(messages[0], "content")))
             return false;
         first = 1;
-    } else
+    } else if (!v15)
         p.add("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.");
-    if (p.view().find("Reasoning strength:") == View::npos) {
-        p.add("\n\nReasoning strength: ");
-        p.add(strength);
-        p.add(".");
-    }
+    const bool hasStrength = p.view().find("Reasoning strength:") != View::npos;
+    auto addStrength = [&]() {
+        if (!hasStrength) {
+            p.add("\n\nReasoning strength: ");
+            p.add(strength);
+            p.add(".");
+        }
+    };
+    if (!v15)
+        addStrength();
     if (hasTools) {
         p.add("\n\nIn this environment you have access to a set of tools you can use to answer the user's "
               "question.\n\n"
               "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
               "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
               "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
-              "</atem:invoke>\n</atem:function_calls>\n\n// Tool metadata\n");
+              "</atem:invoke>\n</atem:function_calls>\n\n");
+        if (v15)
+            p.add("String and scalar parameters should be specified as is, while lists and objects should "
+                  "use JSON format. Note that spaces for string values are not stripped. The output is not "
+                  "expected to be valid XML and is parsed with regular expressions.\n"
+                  "Here are the functions available in JSONSchema format:\n");
+        p.add("// Tool metadata\n");
+        if (v15)
+            p.add("{\"name\": \"\", \"description\": \"\"}\n");
         for (auto &t : tools.GetArray()) {
             auto name = get(field(t, "function"), "name");
-            if (name.empty() || name.find_first_of(" \"<>\n\r\t") != View::npos)
+            if (!validToolName(name))
                 return false;
+            if (v15)
+                continue;
             auto ns = name.substr(0, name.find('.'));
             int i = 0;
             for (; i < count; i++)
@@ -85,38 +176,91 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media) {
             p.add(", \"description\": ");
             p.quoted(get(f, "description"));
             p.add(", \"parameters\": ");
-            json(p, field(f, "parameters"));
+            const auto &params = field(f, "parameters");
+            if (v15 && (params.IsNull() || (params.IsObject() && params.ObjectEmpty())))
+                p.add("{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
+            else {
+                json(p, params);
+                if (v15 && params.IsObject() && !params.HasMember("additionalProperties") && !p.bad) {
+                    --p.n;
+                    p.add(", \"additionalProperties\": false}");
+                }
+            }
             p.add("}");
         }
+        // Glimmer 1.5's ATEM few-shot examples are part of the tool prompt.
+        if (v15)
+            p.add(R"atem(
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.)atem");
     }
-    p.add("\n\n# Valid recipients: \"self\"");
-    for (int i = 0; i < count; i++) {
-        p.add(", \"");
-        p.add(groups[i]);
-        p.add(".*\"");
+    if (v15) {
+        addStrength();
+        recipients15(p, hasTools ? get(field(tools[0], "function"), "name") : View{});
+    } else {
+        p.add("\n\n# Valid recipients: \"self\"");
+        for (int i = 0; i < count; i++) {
+            p.add(", \"");
+            p.add(groups[i]);
+            p.add(".*\"");
+        }
+        p.add(", \"user\".<|eot|>");
     }
-    p.add(", \"user\".<|eot|>");
     for (unsigned i = first; i < messages.Size(); i++) {
         auto &msg = messages[i];
         auto role = get(msg, "role");
-        if (role == "user") {
-            p.add("<|start|>user<|message|>");
+        if (role == "user" || role == "system" || role == "developer") {
+            p.add("<|start|>");
+            p.add(role);
+            p.add("<|message|>");
             if (!content(p, field(msg, "content"), media))
                 return false;
             p.add("<|eot|>");
         } else if (role == "assistant") {
-            if (auto reasoning = get(msg, "reasoning_content"); !reasoning.empty()) {
+            auto reasoning = get(msg, "reasoning_content");
+            if (reasoning.empty())
+                reasoning = get(msg, "reasoning");
+            if (!reasoning.empty()) {
                 p.add("<|start|>assistant to=self<|message|>");
-                p.add(reasoning);
+                chatText(p, reasoning);
                 p.add("<|eom|>");
             }
             auto &calls = field(msg, "tool_calls");
             if (calls.IsArray() && !calls.Empty()) {
+                if (v15 && !get(msg, "content").empty()) {
+                    p.add("<|start|>assistant to=commentary<|message|>");
+                    chatText(p, get(msg, "content"));
+                    p.add("<|eom|>");
+                }
                 int idx = 0;
                 for (auto &call : calls.GetArray()) {
                     auto &f = field(call, "function");
                     auto name = get(f, "name");
-                    if (name.empty())
+                    if (!validToolName(name))
                         return false;
                     p.add("<|start|>assistant to=");
                     p.add(name);
@@ -143,19 +287,25 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media) {
                         p.add(str(it->name));
                         p.add("\">");
                         if (it->value.IsString())
-                            p.add(str(it->value));
+                            chatText(p, str(it->value));
                         else
                             json(p, it->value);
                         p.add("</atem:parameter>\n");
                     }
                     p.add("</atem:invoke>\n</atem:function_calls>");
-                    p.add(++idx == int(calls.Size()) ? "<|eot|>" : "<|eom|>");
+                    bool last = ++idx == int(calls.Size());
+                    bool more = i + 1 < messages.Size() && get(messages[i + 1], "role") == "assistant";
+                    p.add(last && !(v15 && more) ? "<|eot|>" : "<|eom|>");
                 }
             } else {
-                p.add("<|start|>assistant to=user<|message|>");
+                if (v15 && !reasoning.empty() && field(msg, "content").IsNull())
+                    continue;
+                bool commentary = v15 && get(msg, "recipient") == "commentary";
+                p.add(commentary ? "<|start|>assistant to=commentary<|message|>"
+                                 : "<|start|>assistant to=user<|message|>");
                 if (!content(p, field(msg, "content")))
                     return false;
-                p.add("<|eot|>");
+                p.add(commentary ? "<|eom|>" : "<|eot|>");
             }
         } else if (role == "tool") {
             auto name = get(msg, "name");
@@ -167,7 +317,7 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media) {
                             if (get(call, "id") == get(msg, "tool_call_id"))
                                 name = get(field(call, "function"), "name");
                 }
-            if (name.empty())
+            if (!validToolName(name))
                 return false;
             p.add("<|start|>tool ");
             p.add(name);
