@@ -34,6 +34,7 @@ int main() {
         d.t.blasSpace = a.take<char>(BlasBytes);
         d.t.results = a.take<Result>(rows);
         d.t.row = a.take<Row>(rows);
+        d.draft.candidates = a.take<Result>((rows - 1) * DraftTop);
     };
     allocate();
     a.reserve();
@@ -78,6 +79,34 @@ int main() {
             int id = sample(trial, ref.data(), Vocab);
             if (got[r].token != id || got[r].score != softcap(float(scores[r * Vocab + id]))) {
                 std::fprintf(stderr, "GPU draw mismatch at row %d k=%d p=%g: %d vs %d\n", r,
+                             s.topK, s.topP, got[r].token, id);
+                return 1;
+            }
+        }
+        Result chain[(rows - 1) * DraftTop]{};
+        auto rngState = s.state;
+        for (int r = 0; r < rows - 1; ++r) {
+            auto *q = chain + r * DraftTop;
+            for (int i = 0; i < DraftTop; ++i)
+                q[i] = {r == 2 ? 257 * i : i, 1.f};
+            nodes[r + 1].id = Proposal(q).draw(nextDraw(rngState));
+            nextDraw(rngState);
+        }
+        GPU(cudaMemcpy(d.t.row, nodes, sizeof(nodes), cudaMemcpyHostToDevice));
+        GPU(cudaMemcpy(d.draft.candidates, chain, sizeof(chain), cudaMemcpyHostToDevice));
+        sampleGpu(d, 0, rows, s, d.draft.candidates);
+        GPU(cudaMemcpy(got, d.t.results, rows * sizeof(Result), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < Vocab; ++i)
+                ref[i] = {i, softcap(float(scores[r * Vocab + i]))};
+            Sampling trial = s;
+            for (int i = 0; i < r; ++i)
+                acceptanceDraw(trial.state);
+            bool last = r == rows - 1;
+            int id = sample(trial, ref.data(), Vocab, last ? -1 : nodes[r + 1].id,
+                            last ? nullptr : chain + r * DraftTop);
+            if (got[r].token != id || got[r].score != softcap(float(scores[r * Vocab + id]))) {
+                std::fprintf(stderr, "GPU rejection mismatch at row %d k=%d p=%g: %d vs %d\n", r,
                              s.topK, s.topP, got[r].token, id);
                 return 1;
             }

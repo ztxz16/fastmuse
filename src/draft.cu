@@ -1,5 +1,6 @@
 #include "device.cuh"
 #include "tree.h"
+#include "sampling.h"
 #include "ggdecode.cuh"
 #include "q8.cuh"
 #include <type_traits>
@@ -9,7 +10,7 @@
 #include <cub/block/block_radix_sort.cuh>
 namespace fastmuse {
 namespace {
-constexpr int Tile = 2048, Tiles = (Vocab + Tile - 1) / Tile, Top = 16;
+constexpr int Tile = 2048, Tiles = (Vocab + Tile - 1) / Tile, Top = DraftTop;
 __device__ float sumWarp(float x) {
     for (int i = 16; i; i >>= 1)
         x += __shfl_xor_sync(0xffffffff, x, i);
@@ -962,12 +963,16 @@ __global__ void mergeTop(const Result *tmp, Result *out, DraftLogits logits = {}
         out[row * K + threadIdx.x] = {ids[0], DraftScores ? logits(vals[0]) : vals[0]};
 }
 template <bool Branch = false>
-__global__ void selectDraft(const B *pred, const B *succ, const B *features, const Result *top16,
-                            const Row *anchors, Row *proposals, int width, gguf::Type codeType) {
+__global__ void selectDraft(const B *pred, const B *succ, const B *features, Result *top16,
+                            const Row *anchors, Row *proposals, int width, gguf::Type codeType,
+                            const Sampling *sampling) {
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int start = blockIdx.x * width;
     Row anchor = anchors[blockIdx.x];
-    if (!pred) {
+    const Sampling sampler = sampling[blockIdx.x];
+    const bool random = sampler.temperature > 0.f;
+    uint64_t state = sampler.state;
+    if (!pred && !random) {
         if (tid < width)
             proposals[start + tid] = tid ? Row{top16[(blockIdx.x * (width - 1) + tid - 1) * Top].token,
                                                anchor.slot, anchor.pos + tid}
@@ -985,7 +990,7 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
     }
     __syncthreads();
     for (int i = 1; i < width; i++) {
-        int depth = Branch ? proposals[start + i - 1].pos - anchor.pos : i - 1;
+        int depth = Branch && !random ? proposals[start + i - 1].pos - anchor.pos : i - 1;
         int r = blockIdx.x * (width - 1) + depth;
         auto candidate = top16[r * Top + warp];
         float dot = 0;
@@ -1001,19 +1006,39 @@ __global__ void selectDraft(const B *pred, const B *succ, const B *features, con
             return float(base[token * Rank + j]);
 #endif
         };
-        for (int j = lane; j < Rank; j += 32) {
+        if (pred) {
+            for (int j = lane; j < Rank; j += 32) {
 #ifdef FASTMUSE_SM75
-            float fj = bf16ToFloatFast(__bfloat16_as_ushort(__ldg(features + r * Rank + j)));
-            dot += code(pred, previous, j) * fj * code(succ, candidate.token, j);
+                float fj = bf16ToFloatFast(__bfloat16_as_ushort(__ldg(features + r * Rank + j)));
+                dot += code(pred, previous, j) * fj * code(succ, candidate.token, j);
 #else
-            dot += code(pred, previous, j) * float(features[r * Rank + j]) * code(succ, candidate.token, j);
+                dot += code(pred, previous, j) * float(features[r * Rank + j]) * code(succ, candidate.token, j);
 #endif
+            }
+            dot = sumWarp(dot);
         }
-        dot = sumWarp(dot);
         if (!lane)
             scores[warp] = dot + candidate.score;
         __syncthreads();
-        if constexpr (Branch) {
+        if (random) {
+            // Sample a single conditional chain. Each next transition uses the
+            // sampled predecessor. The verifier reads these same 16 weights.
+            if (!warp) {
+                float logit = lane < Top ? scores[lane] : -INFINITY;
+                float best = logit;
+                for (int a = 16; a; a /= 2)
+                    best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, a));
+                Result *q = top16 + r * Top;
+                if (lane < Top)
+                    q[lane].score = expf((logit - best) / fmaxf(sampler.temperature, 1.e-6f));
+                __syncwarp();
+                if (!lane) {
+                    previous = Proposal(q).draw(nextDraw(state));
+                    nextDraw(state); // Reserved for accepting this position.
+                    proposals[start + i] = {previous, anchor.slot, anchor.pos + i};
+                }
+            }
+        } else if constexpr (Branch) {
             // Expand the last selected prefix. Keep unselected siblings available
             // when the top path reaches an uncertain transition. This ranking
             // only decides which tokens to verify, never which tokens to emit.
@@ -1180,6 +1205,7 @@ void draftPlan(Device &d, Allocation &space, const Layout &layout) {
         w.projection = space.take<B>(outputs * Rank);
     }
     w.anchors = space.take<Row>(d.batch);
+    w.sampling = space.take<Sampling>(d.batch);
     w.candidates = space.take<Result>(outputs * Top);
     w.tiles = space.take<Result>(outputs * Top * tileSlots);
 }
@@ -1742,7 +1768,7 @@ void propose(Device &d, int batch, int width) {
         joinPeer(d);
         mergeTop<2 * HalfTiles, Top, true><<<dim3(1, n), 256, 0, stream>>>(w.tiles, w.candidates, w.logits);
         selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row,
-                                               width, w.codeType);
+                                               width, w.codeType, w.sampling);
         return;
     }
 #endif
@@ -1793,12 +1819,12 @@ void propose(Device &d, int batch, int width) {
 #if FASTMUSE_SM >= 80
     if (tree::enabled(d, width)) {
         selectDraft<true><<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors,
-                                                     a.row, width, w.codeType);
+                                                     a.row, width, w.codeType, w.sampling);
         return;
     }
 #endif
     selectDraft<<<batch, 512, 0, stream>>>(w.pred, w.succ, w.projection, w.candidates, w.anchors, a.row, width,
-                                           w.codeType);
+                                           w.codeType, w.sampling);
 }
 
 #if FASTMUSE_SM >= 80

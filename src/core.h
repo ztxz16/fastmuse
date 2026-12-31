@@ -115,6 +115,7 @@ struct Draft {
     DraftLogits logits;
     int capacity = 0;
     Row *anchors;
+    Sampling *sampling;
     Result *candidates, *tiles;
 };
 struct VisionLayer {

@@ -51,6 +51,8 @@ struct Engine::Impl {
         Row *rows = nullptr;
         Result *results = nullptr;
         Result *choices = nullptr;
+        Sampling *sampling = nullptr;
+        Result *proposals = nullptr;
         int *indices = nullptr;
         B *logits = nullptr;
     } host;
@@ -93,7 +95,8 @@ struct Engine::Impl {
                 if (!s || s->temperature <= 0)
                     continue;
                 if (wide(*s))
-                    sampleGpu(d, i * width, width, *s);
+                    sampleGpu(d, i * width, width, *s,
+                              width > 1 ? d.draft.candidates + i * (width - 1) * DraftTop : nullptr);
                 else
                     small = true;
             }
@@ -123,13 +126,15 @@ struct Engine::Impl {
         }
         return Scores::Host;
     }
+    static void validateSampler(const Sampling &s) {
+        require(s.state && std::isfinite(s.temperature) && s.topP > 0 && s.topP <= 1, "Invalid sampler");
+    }
     Result select(Sampling *s, int index, Scores source = Scores::Host) {
         if (!s || s->temperature <= 0.f)
             return host.results[index];
-        require(s->state != 0 && s->topP > 0 && s->topP <= 1 && std::isfinite(s->temperature),
-                "Invalid sampler");
+        validateSampler(*s);
         if (source != Scores::Host && wide(*s)) {
-            // Only the path actually visited by tree::verify consumes draws.
+            // Ordinary GPU sampling consumes a single draw.
             nextDraw(s->state);
             return host.results[index];
         }
@@ -537,6 +542,10 @@ struct Engine::Impl {
 #endif
         GPU(cudaMemsetAsync(space.ptr, 0, space.used, d.stream));
         GPU(cudaMallocHost((void **)&host.choices, sizeof(Result) * SampleTop * layout.outputs));
+        if (c.draft) {
+            GPU(cudaMallocHost((void **)&host.sampling, sizeof(Sampling) * c.batch));
+            GPU(cudaMallocHost((void **)&host.proposals, sizeof(Result) * DraftTop * layout.outputs));
+        }
         std::vector<float> caps(Bf16Values);
         std::vector<uint16_t> order(Bf16Values);
         buildSamplingTables(caps.data(), order.data());
@@ -593,6 +602,10 @@ struct Engine::Impl {
             cudaFreeHost(host.indices);
         if (host.choices)
             cudaFreeHost(host.choices);
+        if (host.sampling)
+            cudaFreeHost(host.sampling);
+        if (host.proposals)
+            cudaFreeHost(host.proposals);
         if (host.results)
             cudaFreeHost(host.results);
         if (host.logits)
@@ -672,7 +685,16 @@ void Engine::warm() {
     // Host-staged transfers cannot participate in graph capture.
     const bool capture = s.config.graphs && !s.d.stage;
     shortlist(s.d, s.layout.outputs);
-    sampleGpu(s.d, 0, 1, {1.f, .95f, 0, 123});
+    // Touch the residual scan before sealing, even when the first wide
+    // request arrives long after narrow/greedy graph warmup.
+    if (s.config.draft && s.layout.outputs >= 2) {
+        std::fill_n(s.host.proposals, DraftTop, Result{0, 1.f});
+        GPU(cudaMemcpyAsync(s.d.draft.candidates, s.host.proposals, DraftTop * sizeof(Result),
+                            cudaMemcpyHostToDevice, s.d.stream));
+        sampleGpu(s.d, 0, 2, {1.f, .95f, 0, 123}, s.d.draft.candidates);
+    } else {
+        sampleGpu(s.d, 0, 1, {1.f, .95f, 0, 123});
+    }
 #ifdef FASTMUSE_SM75
     const bool allShapes = capture && tiledGraphs(s.d);
     auto captureRows = [&](int rows) { return capture && (allShapes || rows <= turingRowLimit(s.d)); };
@@ -827,15 +849,17 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         slots |= 1ull << a.slot;
         remaining = std::min(remaining, s.config.context - a.pos);
     }
+    const bool random = Impl::stochastic(batch, sampling);
     auto &plan = s.plans[batch];
     const auto &widths = plan.widths;
     int index = widths.fitting(remaining);
     DraftHistory::Costs *costs = nullptr;
     Clock::time_point start;
     if (s.config.adaptiveDraft && index) {
-        costs = &plan.costs[Impl::stochastic(batch, sampling)];
+        costs = &plan.costs[random];
         // A full first tree also measures which branches smaller trees lose.
-        if (batch != 1 || s.history[anchors[0].slot].round || !tree::enabled(s.d, widths.rows[index]))
+        if (random || batch != 1 || s.history[anchors[0].slot].round ||
+            !tree::enabled(s.d, widths.rows[index]))
             index = DraftHistory::choose(widths, index, plan.warmMs, *costs, s.history, anchors, batch);
         start = Clock::now();
     }
@@ -857,6 +881,16 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     }
     int m = width * batch;
     auto stream = s.d.stream;
+    // Pass per-lane settings as data, so a captured graph can switch between
+    // greedy and sampled requests, including a mixed batch or a reused slot.
+    for (int i = 0; i < batch; ++i) {
+        auto &spec = s.host.sampling[i];
+        spec = sampling && sampling[i] ? *sampling[i] : Sampling{};
+        if (spec.temperature > 0)
+            Impl::validateSampler(spec);
+    }
+    GPU(cudaMemcpyAsync(s.d.draft.sampling, s.host.sampling, batch * sizeof(Sampling),
+                        cudaMemcpyHostToDevice, stream));
     std::copy_n(anchors, batch, s.host.rows);
     for (int i = 0; i < m; i++)
         s.host.indices[i] = i;
@@ -867,6 +901,10 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
         s.draft(batch, width);
     flrt::paths::verification(m, s.replayed);
     auto source = s.fetchScores(batch, m, sampling);
+    if (source == Impl::Scores::Shortlist)
+        GPU(cudaMemcpyAsync(s.host.proposals, s.d.draft.candidates,
+                            size_t(batch) * (width - 1) * DraftTop * sizeof(Result),
+                            cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.rows, s.d.t.row, m * sizeof(Row), cudaMemcpyDeviceToHost, stream));
     GPU(cudaMemcpyAsync(s.host.results, s.d.t.results, m * sizeof(Result), cudaMemcpyDeviceToHost, stream));
     GPU(cudaStreamSynchronize(stream));
@@ -876,9 +914,37 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
     for (int i = 0; i < batch; ++i) {
         const Row *nodes = s.host.rows + i * width;
         auto &o = output[i];
-        int leaf = tree::verify(nodes, width, branching, o, [&](int j) {
-            return s.select(sampling ? sampling[i] : nullptr, i * width + j, source).token;
-        });
+        auto *spec = sampling ? sampling[i] : nullptr;
+        if (spec && spec->temperature > 0) {
+            o.count = 0;
+            const bool wide = Impl::wide(*spec);
+            const auto *proposals = s.host.proposals + i * (width - 1) * DraftTop;
+            for (int j = 0; j < width; ++j) {
+                const int row = i * width + j;
+                const bool bonus = j + 1 == width;
+                const int proposed = bonus ? -1 : nodes[j + 1].id;
+                int token;
+                if (wide) {
+                    token = s.host.results[row].token;
+                } else {
+                    auto *choices = s.host.choices + row * SampleTop;
+                    const Result *q = bonus ? nullptr : proposals + j * DraftTop;
+                    token = sample(*spec, choices, spec->topK, proposed, q);
+                }
+                o.ids[o.count++] = token;
+                if (token != proposed)
+                    break;
+            }
+            if (wide) {
+                // Rejected and fully accepted chains both end with a fresh draw.
+                for (int j = 0; j < std::min(o.count, width - 1); ++j)
+                    acceptanceDraw(spec->state);
+                nextDraw(spec->state);
+            }
+            continue;
+        }
+        int leaf = tree::verify(nodes, width, branching, o,
+                                [&](int j) { return s.host.results[i * width + j].token; });
         if (!branching)
             continue;
         unsigned path = tree::path(nodes[leaf]);

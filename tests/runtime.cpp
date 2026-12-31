@@ -93,17 +93,20 @@ size_t run(Config config, float *logits, Step *steps) {
         for (int b = 0; b < batch; ++b)
             rows[b] = {id[b], b, pos[b]};
         random[0].topK = 0;
-        uint64_t state = random[0].state;
+        uint64_t before[] = {random[0].state, random[1].state};
         int width = engine.step(rows.data(), batch, steps, samplers);
-        for (int i = 0; i < steps[0].count; ++i)
-            nextDraw(state);
-        if (state != random[0].state) {
-            unseal();
-            std::fprintf(stderr, "Unvisited draft nodes consumed random draws\n");
-            return 0;
-        }
         for (int b = 0; b < batch; ++b) {
             const auto &step = steps[b];
+            // Check both the GPU full vocabulary and host shortlist streams.
+            // One final draw supplies either the residual or the bonus.
+            int tested = std::min(step.count, width - 1);
+            for (int i = 0; i < 2 * tested + 1; ++i)
+                nextDraw(before[b]);
+            if (before[b] != random[b].state) {
+                unseal();
+                std::fprintf(stderr, "Wrong number of draft draws at slot %d\n", b);
+                return 0;
+            }
             if (width != config.lookahead + 1 || step.count < 1 || step.count > width ||
                 !std::all_of(step.ids, step.ids + step.count, [](int i) { return unsigned(i) < Vocab; })) {
                 unseal();

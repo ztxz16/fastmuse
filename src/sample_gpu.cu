@@ -23,17 +23,37 @@ __device__ float score(const float *caps, uint64_t key) {
     return caps[uint16_t(key >> 32)];
 }
 
+struct Cut {
+    double mass;
+    int keep;
+    double p;
+    float score;
+};
+
 // Keep the prefix sum within each tile. Only the tile totals need a second scan.
+template <bool Residual = false>
 __global__ void probabilities(const uint64_t *keys, const float *caps, int k, float temp,
-                              double *prefix, double *totals) {
+                              double *prefix, double *totals, Cut *cut = nullptr,
+                              const Result *draft = nullptr, const Row *proposal = nullptr) {
     using Scan = cub::BlockScan<double, Threads>;
     __shared__ typename Scan::TempStorage scratch;
     int i = blockIdx.x * Threads + threadIdx.x;
-    float weight = 0;
-    if (i < k)
-        weight = expf((score(caps, keys[i]) - score(caps, keys[0])) / fmaxf(temp, 1.e-6f));
+    double weight = 0;
+    if (i < (Residual ? cut->keep : k)) {
+        float value = score(caps, keys[i]);
+        weight = expf((value - score(caps, keys[0])) / fmaxf(temp, 1.e-6f));
+        if constexpr (Residual) {
+            int id = int(uint32_t(keys[i]));
+            weight /= cut->mass;
+            if (id == proposal->id) {
+                cut->p = weight;
+                cut->score = value;
+            }
+            weight = fmax(0., weight - Proposal(draft).probability(id));
+        }
+    }
     double sum;
-    Scan(scratch).InclusiveSum(double(weight), sum);
+    Scan(scratch).InclusiveSum(weight, sum);
     if (i < k)
         prefix[i] = sum;
     if (threadIdx.x == Threads - 1)
@@ -66,24 +86,43 @@ __device__ int locate(const double *prefix, const double *totals, int count, dou
     return lo;
 }
 
-__global__ void draw(const uint64_t *keys, const float *caps, const double *prefix, const double *totals,
-                     int k, Sampling s, const Row *nodes, int offset, Result *out) {
+__device__ Cut truncateP(const double *prefix, const double *totals, int k, float topP) {
     double mass = 0;
     for (int i = 0; i < (k + Threads - 1) / Threads; ++i)
         mass += totals[i];
-    if (s.topP < 1)
-        k = 1 + locate<false>(prefix, totals, k, mass * s.topP, mass);
-    // Siblings have the same logical position and therefore the same draw.
-    int depth = offset ? nodes[offset].pos - nodes[0].pos : 0;
+    if (topP < 1)
+        k = 1 + locate<false>(prefix, totals, k, mass * topP, mass);
+    return {mass, k, 0., 0.f};
+}
+
+__global__ void limitTarget(const double *prefix, const double *totals, int k, float topP, Cut *cut) {
+    *cut = truncateP(prefix, totals, k, topP);
+}
+
+__global__ void draw(const uint64_t *keys, const float *caps, const double *prefix, const double *totals,
+                     int k, Sampling s, const Row *nodes, int offset, Result *out,
+                     const Result *draft, const Cut *cut, bool verify) {
+    // Prior positions in a proposal chain use two draws each. The bonus
+    // position is a normal target draw at the end of that chain.
+    int depth = verify ? 2 * offset : (offset ? nodes[offset].pos - nodes[0].pos : 0);
     for (int i = 0; i < depth; ++i)
         nextDraw(s.state);
-    int index = locate<true>(prefix, totals, k, nextDraw(s.state) * mass, mass);
+    if (draft) {
+        int id = nodes[offset + 1].id;
+        if (acceptanceDraw(s.state) * Proposal(draft).probability(id) < cut->p) {
+            *out = {id, cut->score};
+            return;
+        }
+        k = cut->keep;
+    }
+    auto dist = truncateP(prefix, totals, k, draft ? 1.f : s.topP);
+    int index = locate<true>(prefix, totals, dist.keep, nextDraw(s.state) * dist.mass, dist.mass);
     uint64_t key = keys[index];
     *out = {int(uint32_t(key)), score(caps, key)};
 }
 } // namespace
 
-void sampleGpu(Device &d, int first, int width, Sampling s) {
+void sampleGpu(Device &d, int first, int width, Sampling s, const Result *chain) {
     auto &t = d.t;
     // The output projection has finished. Reuse its workspace one row at a
     // time, and reuse the unsorted keys for the CDF once the sort completes.
@@ -103,8 +142,15 @@ void sampleGpu(Device &d, int first, int width, Sampling s) {
         GPU(cub::DeviceRadixSort::SortKeysDescending(scratch, bytes, keys, sorted, Vocab, 48, 64, d.stream));
         probabilities<<<(k + Threads - 1) / Threads, Threads, 0, d.stream>>>(
             sorted, t.softcapTable, k, s.temperature, prefix, totals);
+        auto *cut = reinterpret_cast<Cut *>(scratch); // radix sort is finished
+        const Result *draft = chain && row + 1 < first + width ? chain + (row - first) * DraftTop : nullptr;
+        if (draft) {
+            limitTarget<<<1, 1, 0, d.stream>>>(prefix, totals, k, s.topP, cut);
+            probabilities<true><<<(k + Threads - 1) / Threads, Threads, 0, d.stream>>>(
+                sorted, t.softcapTable, k, s.temperature, prefix, totals, cut, draft, t.row + row + 1);
+        }
         draw<<<1, 1, 0, d.stream>>>(sorted, t.softcapTable, prefix, totals, k, s, t.row + first, row - first,
-                                    t.results + row);
+                                    t.results + row, draft, cut, chain != nullptr);
     }
     GPU(cudaGetLastError());
 }

@@ -28,9 +28,8 @@ inline bool enabled(const Device &d, int width) {
     return FASTMUSE_SM >= 80 && d.draft.pred && width >= 4 && width <= Width;
 }
 
-// A deterministic proposal consumes exactly one target draw. On a mismatch
-// that draw is already distributed as the residual. Sibling branches must
-// never advance the sampler or match children of a different prefix.
+// Greedy verification may follow siblings. Stochastic proposals use a
+// linear chain and are verified against their conditional probabilities.
 template <class Select>
 inline int verify(const Row *nodes, int width, bool branching, Step &out, Select select) {
     int current = 0;
