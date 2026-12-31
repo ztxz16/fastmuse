@@ -1,9 +1,45 @@
 #include "core.h"
 #include <mma.h>
+#include <cuda_fp16.h>
 namespace fastmuse {
 namespace {
 using namespace nvcuda;
 constexpr int W = VisionWidth;
+static_assert(sizeof(B) * VisionMLP * W <= BlasBytes && 3 * W <= VisionMLP);
+
+__device__ float e4m3(uint8_t code) {
+    if ((code & 127) == 127)
+        return __uint_as_float(0x7fc00000u);
+    // Rebase the exponent by eight, retaining E4M3 subnormals.
+    return __half2float(__ushort_as_half(((code & 127) << 7) | ((code & 128) << 8))) * 256.f;
+}
+
+__global__ void expandProjection(VisionProjection p, B *dst, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    int g = i / 32;
+    float w;
+    if (p.kind == VisionProjection::MXFP8) {
+        // E8M0 has no zero. Its lowest exponent represents 2^-127.
+        unsigned exponent = p.scales[g];
+        unsigned bits = exponent ? exponent << 23 : 1u << 22;
+        float scale = __uint_as_float(exponent == 255 ? 0x7fc00000u : bits);
+        w = e4m3(p.data[i]) * scale;
+    } else if (p.kind == VisionProjection::Symmetric8) {
+        w = int8_t(p.data[i]) * __half2float(reinterpret_cast<const __half *>(p.scales)[g]);
+    } else {
+        int v = (p.data[i / 2] >> (4 * (i % 2))) & 15;
+        if (p.kind == VisionProjection::Affine4) {
+            w = v * __half2float(reinterpret_cast<const __half *>(p.scales)[g]) +
+                __half2float(reinterpret_cast<const __half *>(p.minimum)[g]);
+        } else {
+            constexpr float e2m1[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+            w = (v & 8 ? -1.f : 1.f) * e2m1[v & 7] * e4m3(p.scales[i / 16]) * p.factor;
+        }
+    }
+    dst[i] = B(w);
+}
 __global__ void patches(const uint8_t *pixels, B *out, int width, int height, int cols) {
     int id = blockIdx.x;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) {
@@ -212,14 +248,25 @@ void encodeFrame(Device &d, int slot, int offset, int h, int w) {
     layerNorm<<<n, 256, 0, stream>>>(v.normal, v.hidden, v.pre, v.preBias);
     for (int i = 0; i < VisionDepth; i++) {
         const auto &l = v.layer[i];
+        // Use the idle language GEMM scratch on this stream. Q/K/V can
+        // use different formats and occupy consecutive rows in the same buffer.
+        auto weight = [&](int index, int size) {
+            if (l.weight[index])
+                return l.weight[index];
+            auto *base = static_cast<B *>(d.t.blasSpace);
+            for (int j = 0; j < (index ? 1 : 3); ++j)
+                expandProjection<<<(size + 255) / 256, 256, 0, stream>>>(
+                    l.packed[index ? index + 2 : j], base + j * size, size);
+            return base;
+        };
         layerNorm<<<n, 256, 0, stream>>>(v.hidden, v.normal, l.norm[0], l.shift[0]);
-        gemm(v.normal, l.weight[0], v.packed, W * 3, W, l.bias[0]);
+        gemm(v.normal, weight(0, W * W), v.packed, W * 3, W, l.bias[0]);
         rope<<<n, 256, 0, stream>>>(v.packed, w);
         attention<<<dim3(16, n), 128, 0, stream>>>(v.packed, v.att, h, w, i % 4 != 3 && i != 49);
-        gemm(v.att, l.weight[1], v.hidden, W, W, l.bias[1], false, true);
+        gemm(v.att, weight(1, W * W), v.hidden, W, W, l.bias[1], false, true);
         layerNorm<<<n, 256, 0, stream>>>(v.hidden, v.normal, l.norm[1], l.shift[1]);
-        gemm(v.normal, l.weight[2], v.mid, VisionMLP, W, l.bias[2], true);
-        gemm(v.mid, l.weight[3], v.hidden, W, VisionMLP, l.bias[3], false, true);
+        gemm(v.normal, weight(2, VisionMLP * W), v.mid, VisionMLP, W, l.bias[2], true);
+        gemm(v.mid, weight(3, VisionMLP * W), v.hidden, W, VisionMLP, l.bias[3], false, true);
     }
     layerNorm<<<n, 256, 0, stream>>>(v.hidden, v.normal, v.post, v.postBias);
     fold<<<n, 256, 0, stream>>>(v.normal, v.hidden, w);

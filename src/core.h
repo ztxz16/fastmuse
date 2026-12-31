@@ -118,7 +118,14 @@ struct Draft {
     Sampling *sampling;
     Result *candidates, *tiles;
 };
+// Checkpoint-order vision weights, expanded one projection at a time.
+struct VisionProjection {
+    enum Kind { Affine4, Symmetric8, NVFP4, MXFP8 } kind;
+    const uint8_t *data, *scales, *minimum;
+    float factor;
+};
 struct VisionLayer {
+    VisionProjection packed[6]{}; // Q, K, V, output, up, down
     B *norm[2], *shift[2], *weight[4], *bias[4];
 };
 struct Vision {

@@ -484,13 +484,13 @@ struct Engine::Impl {
                     "Context exceeds target limit");
         peer.fqTarget = d.fqTarget = targetFormat == meta::Format::FractionalQ4;
         peer.fqDraft = d.fqDraft = draftFormat == meta::Format::FractionalQ4;
-        require(!d.fqTarget || (!c.cpu && !c.media && !c.fp8Kv),
-                "Muse INT4 requires CUDA text inference with the trained global KV quantization");
+        require(!d.fqTarget || (!c.cpu && !c.fp8Kv),
+                "Muse INT4 requires CUDA inference with the trained global KV quantization");
         require(!d.fqDraft || d.fqTarget, "Muse INT4 assistant requires the INT4 target");
         require(!d.fqTarget || !c.draft || d.fqDraft, "Use the matching INT4 assistant with Muse INT4");
         bool w8a8 = targetFormat == meta::Format::W8A8;
         bool nvTarget = targetFormat == meta::Format::NVFP4, nvDraft = draftFormat == meta::Format::NVFP4;
-        require(!nvTarget || (!c.cpu && !c.media), "NVFP4 currently supports CUDA text inference only");
+        require(!nvTarget || !c.cpu, "NVFP4 requires CUDA inference");
         require(!nvDraft || (!files.target && !c.cpu), "NVFP4 assistant requires a CUDA safetensors target");
         peer.nvTarget = d.nvTarget = nvTarget;
         peer.nvDraft = d.nvDraft = nvDraft;

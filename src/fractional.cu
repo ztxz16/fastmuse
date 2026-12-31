@@ -43,8 +43,11 @@ __global__ void expand(const unsigned *q, const __half *s, const __half *z, B *d
         reinterpret_cast<B *>(&out)[j] = B((float((word >> (4 * j)) & 15u) + offset) * scale);
     reinterpret_cast<uint4 *>(dst)[i] = out;
 }
-__global__ void embed(const FqTile *w, const Row *rows, B *out, int width) {
+__global__ void embed(const FqTile *w, const Row *rows, B *out, int width,
+                      const B *features, int limit) {
     int r = blockIdx.x;
+    if (!width && copyFeature(rows[r], out + r * H, features, limit))
+        return;
     int id = width ? (r % width ? Mask : rows[r / width].id) : rows[r].id;
     for (int i = threadIdx.x; i < H / 8; i += blockDim.x) {
         const auto &tile = w[(id / 16) * (H / 256) + i / 32];
@@ -709,7 +712,7 @@ void loadFqTiles(const void *src, void *dst, int groups, int rows, bool draft, c
 }
 void fqEmbed(Device &rank, const Device &owner, const Row *rows, B *dst, int m, int width) {
     fq::embed<<<m, 256, 0, rank.stream>>>(reinterpret_cast<const FqTile *>(owner.model.embed), rows, dst,
-                                          width);
+                                          width, owner.vision.features, owner.vision.limit);
 }
 
 static int fqProject(Device &d, const B *input, const void *weights, B *y, int m, int n, int k, int stride,

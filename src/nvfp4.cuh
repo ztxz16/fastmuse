@@ -47,8 +47,11 @@ __device__ __forceinline__ uint4 fragment(const NvTile &tile, int row, int lane,
     }
     return result;
 }
-__global__ void embed(const NvTile *table, float factor, const Row *rows, B *y, int width) {
+__global__ void embed(const NvTile *table, float factor, const Row *rows, B *y, int width,
+                      const B *features, int limit) {
     int r = blockIdx.x;
+    if (!width && copyFeature(rows[r], y + r * H, features, limit))
+        return;
     int id = width ? (r % width ? Mask : rows[r / width].id) : rows[r].id;
     for (int i = threadIdx.x; i < H / 8; i += blockDim.x) {
         auto &tile = table[(id / 16) * (H / 32) + i / 4];
@@ -65,7 +68,8 @@ void loadNvTiles(const void *src, void *dst, int groups, int rows, cudaStream_t 
 }
 void nvEmbedding(Device &rank, const Device &d, const Row *rows, B *dst, int m, int width) {
     auto *base = reinterpret_cast<const NvTile *>(d.model.embed);
-    nv::embed<<<m, 256, 0, rank.stream>>>(base, d.nvScales.at(base), rows, dst, width);
+    nv::embed<<<m, 256, 0, rank.stream>>>(base, d.nvScales.at(base), rows, dst, width,
+                                            d.vision.features, d.vision.limit);
 }
 
 template <bool NV> __device__ __forceinline__ uint4 projectionChunk(const uint8_t *p) {

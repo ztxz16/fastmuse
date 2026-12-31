@@ -10,6 +10,17 @@
 #endif
 
 namespace fastmuse {
+// Only target rows may refer to vision features. The draft takes one anchor
+// per chain and fills its remaining positions with masks.
+__device__ inline bool copyFeature(const Row &row, B *out, const B *features, int limit) {
+    if (row.feature < 0)
+        return false;
+    const auto *src = features + (size_t(row.slot) * limit + row.feature) * H;
+    for (int i = threadIdx.x; i < H / 8; i += blockDim.x)
+        reinterpret_cast<uint4 *>(out)[i] = reinterpret_cast<const uint4 *>(src)[i];
+    return true;
+}
+
 #if FASTMUSE_SM >= 80
 __device__ __forceinline__ void mmaBF16(float4 &d, unsigned a, unsigned b, unsigned c, unsigned e, unsigned x,
                                         unsigned y) {

@@ -184,6 +184,19 @@ struct Import {
         }
         return result;
     }
+    float nvScale(const std::string &key) {
+        auto it = entries.find(key + "_scale_2");
+        if (it == entries.end())
+            throw std::invalid_argument("Missing NVFP4 scale: " + key + "_scale_2");
+        const auto &global = it->second;
+        float factor;
+        require(global.dtype == "F32" && global.size == 4 &&
+                    (global.shape.empty() || global.shape == std::vector<int>{1}) &&
+                    readExact(global.file->fd, &factor, 4, global.offset) && factor > 0.f &&
+                    std::isfinite(factor),
+                "Invalid NVFP4 weight_scale_2");
+        return factor;
+    }
     Matrix nvMatrix(int k, const std::vector<Part> &parts, bool split,
                     [[maybe_unused]] bool remote = false) {
         int n = 0;
@@ -214,16 +227,8 @@ struct Import {
                 auto key = name + ".weight";
                 auto &codes = tensor(key, "U8", rows, k / 2, size_t(rows) * k / 2);
                 auto &scales = tensor(key + "_scale", "F8_E4M3", rows, k / 16, size_t(rows) * k / 16);
-                auto it = entries.find(key + "_scale_2");
-                if (it == entries.end())
-                    throw std::invalid_argument("Missing NVFP4 scale: " + key + "_scale_2");
-                const auto &global = it->second;
-                float factor;
-                require(global.dtype == "F32" && global.size == 4 &&
-                            (global.shape.empty() || global.shape == std::vector<int>{1}) &&
-                            readExact(global.file->fd, &factor, 4, global.offset) && factor > 0.f &&
-                            std::isfinite(factor) && (!scale || factor == scale),
-                        "Invalid or inconsistent fused NVFP4 weight_scale_2");
+                auto factor = nvScale(key);
+                require(!scale || factor == scale, "Inconsistent fused NVFP4 weight_scale_2");
                 scale = factor;
                 int first = shardBegin(rank, ranks, n, offset, rows);
                 int local = shardBegin(rank + 1, ranks, n, offset, rows) - first;
@@ -435,6 +440,29 @@ struct Import {
             l.down = matrix(p + "mlp.", F, {{"down", H}});
         }
     }
+    // The official checkpoints mix two formats in each vision block.
+    // Store the original codes and scales once, even on a TP pair.
+    VisionProjection visionProjection(const std::string &name, int n, int k) {
+        auto raw = [&](const std::string &suffix, const char *type, int columns, int bytes = 1) {
+            auto &t = tensor(name + suffix, type, n, columns, size_t(n) * columns * bytes);
+            auto *dst = arena.take<char>(t.size);
+            if (dst)
+                for (size_t off = 0; off < t.size; off += WindowBytes)
+                    jobs.push_back({t.file->fd, t.offset + off, std::min(WindowBytes, t.size - off),
+                                    dst + off, false, false, 0});
+            return reinterpret_cast<uint8_t *>(dst);
+        };
+        using P = VisionProjection;
+        if (primary.fqTarget) {
+            auto *scale = raw("_scale", "F16", k / 32, 2);
+            if (entries.count(name + "_packed"))
+                return {P::Affine4, raw("_packed", "U8", k / 2), scale, raw("_min", "F16", k / 32, 2), 1.f};
+            return {P::Symmetric8, raw("", "I8", k), scale, nullptr, 1.f};
+        }
+        if (entries.count(name + "_scale_inv"))
+            return {P::MXFP8, raw("", "F8_E4M3", k), raw("_scale_inv", "U8", k / 32), nullptr, 1.f};
+        return {P::NVFP4, raw("", "U8", k / 2), raw("_scale", "F8_E4M3", k / 16), nullptr, nvScale(name)};
+    }
     void visionWeights(Vision &v) {
         constexpr int W = VisionWidth;
         auto vec = [&](const std::string &name, int n = VisionWidth) {
@@ -452,6 +480,7 @@ struct Import {
         v.fc1 = bf("model.vision_adapter.fc1.weight", 4096, 6144);
         v.fc2 = bf("model.vision_adapter.fc2.weight", 4096, 4096);
         v.project = bf("model.vision_projection.weight", H, 4096);
+        const bool packed = primary.fqTarget || primary.nvTarget;
         for (int i = 0; i < VisionDepth; i++) {
             auto prefix = root + "layers." + std::to_string(i) + ".";
             auto &l = v.layer[i];
@@ -460,19 +489,25 @@ struct Import {
                 l.norm[j] = vec(key + "weight");
                 l.shift[j] = vec(key + "bias");
             }
-            l.weight[0] = arena.take<B>(3 * W * W);
+            l.weight[0] = packed ? nullptr : arena.take<B>(3 * W * W);
             l.bias[0] = arena.take<B>(3 * W);
             int offset = 0;
             for (auto name : {"q_proj", "k_proj", "v_proj"}) {
                 auto key = prefix + "attn." + name;
-                add(key + ".weight", {W, W}, l.weight[0] ? l.weight[0] + offset * W : nullptr);
+                if (packed)
+                    l.packed[offset / W] = visionProjection(key + ".weight", W, W);
+                else
+                    add(key + ".weight", {W, W}, l.weight[0] ? l.weight[0] + offset * W : nullptr);
                 add(key + ".bias", {W}, l.bias[0] ? l.bias[0] + offset : nullptr);
                 offset += W;
             }
             int j = 1;
             for (auto name : {"attn.proj", "mlp.fc1", "mlp.fc2"}) {
                 int n = j == 2 ? VisionMLP : W, k = j == 3 ? VisionMLP : W;
-                l.weight[j] = bf(prefix + name + ".weight", n, k);
+                if (packed)
+                    l.packed[j + 2] = visionProjection(prefix + name + ".weight", n, k);
+                else
+                    l.weight[j] = bf(prefix + name + ".weight", n, k);
                 l.bias[j] = vec(prefix + name + ".bias", n);
                 j++;
             }

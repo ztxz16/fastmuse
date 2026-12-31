@@ -83,7 +83,7 @@ D15=/data/models/Muse-Glimmer-1.5-30B-assistant
     "$F" "$M4" --context 8192 --chunk 4096 --chat --prompt "介绍一下张量并行" --tokens 512 \
         --draft "$M4-assistant" --lookahead 15
 
-去掉最后两个选项即可普通解码。CUDA 文本推理支持固定和自适应草稿。SM70、75、80、86、89、90 和 120a 均可使用双卡。指定 `CUDA_VISIBLE_DEVICES=0,1` 并加上 `--device 0 --tp 1`。官方 INT4 支持单卡和 TP2。无双向 P2P 时自动按列分片。此配方不支持 CPU、图像输入、混用其他格式的草稿或另选 FP8 KV。
+去掉最后两个选项即可普通解码。Linux CUDA 支持文本、图片和视频，可配固定或自适应草稿。SM70、75、80、86、89、90 和 120a 均可使用双卡。指定 `CUDA_VISIBLE_DEVICES=0,1` 并加上 `--device 0 --tp 1`。官方 INT4 支持单卡和 TP2。无双向 P2P 时自动按列分片。此配方不支持 CPU、混用其他格式的草稿或另选 FP8 KV。
 
 主模型每 256 个权重使用一组原始 4 位编码、FP16 缩放和 FP16 小数偏移。所有投影输入按 token 动态量化到 INT8，包括词表投影。SM75 及以上使用 INT8 Tensor Core。SM70 在超过 64 行的预填充中用 FP16 Tensor Core 计算分组整数点积，INT4 编码和 INT8 激活都能由 FP16 精确表示，累加使用 FP32。小批次继续使用 DP4A。草稿保留 BF16 激活。SM80 及以上直接读取打包的草稿权重，SM70 和 SM75 加载时将草稿展开为一份 BF16 权重。每个矩阵在每张卡上仅存放本卡负责的部分。启用双向 P2P 时，双卡按注意力头切分目标和草稿 KV，按输出通道切分主要投影和词表头。SM70、75 的 INT4 整步图回放最多覆盖 16 行，更大批次直接执行。
 
@@ -129,7 +129,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$I" --tp 1 --context 8192 --chunk 4
 
 ### Muse Glimmer 1.5 NVFP4
 
-SM75 和 SM80 及以上后端均可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。支持单卡和双卡文本推理。使用 `--tp 1` 时根据两张可见卡之间的 P2P 能力自动选择并行方式。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
+SM75 和 SM80 及以上后端均可直接加载官方 [NVFP4 主模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) 和 [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)。支持单卡和双卡文本推理，Linux CUDA 还支持图片和视频。使用 `--tp 1` 时根据两张可见卡之间的 P2P 能力自动选择并行方式。主模型、草稿和分词器应使用同一版本。上下文受主模型、草稿模型各自声明的窗口和可用显存限制。
 
 ```bash
 V="$HOME/models/Muse-Glimmer-1.5-30B-NVFP4"
@@ -198,6 +198,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - HTTP 的 `reasoning_effort` 支持 none、low、medium、high。Glimmer 1.5 还支持 xhigh，默认 xhigh，四档思考强度依次为 8、32、256、512。旧模板默认 high。none 或 `enable_thinking=false` 沿用直接回答模式。1.5 未指定输出上限时最多生成 8192 个 token，并按剩余上下文截短。思考也占用输出预算，可查看 `finish_reason` 区分自然结束和长度截断。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
+- 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。 可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
 - 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 
 ## 执行与内存
