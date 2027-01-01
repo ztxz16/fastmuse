@@ -200,6 +200,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
 - 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。 可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
 - 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
+- SM75 双卡启用直接 TP 且支持双向 P2P 时，原生 BF16 视觉塔默认按注意力头和投影输出行并行计算。每行点积的累加顺序保持不变。可设置 `FASTMUSE_VISION_TP=0` 关闭。INT4、NVFP4、GGUF 以及不满足条件的设备继续用单卡编码。
 
 ## 执行与内存
 

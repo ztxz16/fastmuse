@@ -205,6 +205,15 @@ struct Engine::Impl {
         a.softcapTable = pool.take<float>(Bf16Values);
         a.cappedOrder = pool.take<uint16_t>(Bf16Values);
     }
+    // QKV and attention finish before the MLP, so their buffers can share
+    // its storage. The adapter also uses normal after the final normalization.
+    static void planVisionTp(Vision &v, Allocation &pool, size_t n) {
+        v.hidden = pool.take<B>(n * VisionWidth);
+        v.normal = pool.take<B>(n * VisionWidth);
+        v.mid = pool.take<B>(n * VisionMLP);
+        v.packed = v.mid;
+        v.att = v.mid ? v.mid + n * (3 * VisionWidth / 2) : nullptr;
+    }
     void plan() {
         auto &c = config;
         auto &a = d.t;
@@ -216,11 +225,17 @@ struct Engine::Impl {
             int n = std::min(4096, c.media) * 4;
             v.features = space.take<B>(size_t(c.media) * c.batch * H);
             v.pixels = space.take<uint8_t>(n * Patch);
-            v.hidden = space.take<B>(n * VisionWidth);
-            v.normal = space.take<B>(n * VisionWidth);
-            v.packed = space.take<B>(n * 3 * VisionWidth);
-            v.att = space.take<B>(n * VisionWidth);
-            v.mid = space.take<B>(n * VisionMLP);
+            if (v.tp) {
+                planVisionTp(v, space, n);
+                peer.vision.limit = v.limit;
+                peer.vision.features = v.features;
+            } else {
+                v.hidden = space.take<B>(n * VisionWidth);
+                v.normal = space.take<B>(n * VisionWidth);
+                v.packed = space.take<B>(n * 3 * VisionWidth);
+                v.att = space.take<B>(n * VisionWidth);
+                v.mid = space.take<B>(n * VisionMLP);
+            }
         }
         if (c.draft)
             draftPlan(d, space, layout);
@@ -347,6 +362,12 @@ struct Engine::Impl {
 #else
         const bool direct = bidirectional;
 #endif
+        // Split only BF16 vision weights on a direct, bidirectional pair.
+        const bool requested = visionTpRequested(std::getenv("FASTMUSE_VISION_TP"));
+        d.vision.tp = peer.vision.tp = FASTMUSE_SM == 75 && requested && direct && config.media &&
+                                       !files.target && !files.projector && !d.fqTarget && !d.nvTarget;
+        if (config.media && requested)
+            fprintf(stderr, "vision_tp=%d direct=%d\n", int(d.vision.tp), int(direct));
         peer.gg.target = d.gg.target;
         peer.gg.draft = d.gg.draft;
 #ifdef FASTMUSE_SM75
@@ -423,6 +444,8 @@ struct Engine::Impl {
                 a.scales = peerSpace.take<float>(m * F / 128);
             }
 #endif
+            if (peer.vision.tp)
+                planVisionTp(peer.vision, peerSpace, std::min(MaxImageTokens, config.media) * 4);
         };
         allocate();
 #if FASTMUSE_SM != 70

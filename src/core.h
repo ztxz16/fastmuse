@@ -12,6 +12,7 @@
 #include <vector>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 namespace fastmuse {
 using B = __nv_bfloat16;
@@ -129,6 +130,10 @@ struct VisionLayer {
     B *norm[2], *shift[2], *weight[4], *bias[4];
 };
 struct Vision {
+    // Matrix-intra two-card tensor parallel for the BF16 safetensors vision
+    // tower (SM75). Each rank keeps local weight shards and its own workspace;
+    // the adapter stays in one full copy on the peer rank.
+    bool tp = false;
     bool mergedPatch = false, ijPositions = false;
     VisionLayer layer[VisionDepth]{};
     B *embedding, *pos, *pre, *preBias, *post, *postBias, *fc1, *fc2, *project;
@@ -265,6 +270,9 @@ struct Device {
 inline bool pairedTarget(const Device &d) {
     return d.sent &&
            (FASTMUSE_SM >= 80 || d.fqTarget || (FASTMUSE_SM == 75 && d.gg.target == GGLayout::Native));
+}
+inline bool visionTpRequested(const char *value) {
+    return !value || std::string_view(value) == "1" || std::string_view(value) == "true";
 }
 inline bool stridedColumns(const Device &d) {
     return d.fqTarget || d.gg.target == GGLayout::Native;

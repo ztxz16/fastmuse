@@ -314,7 +314,7 @@ struct Import {
             it->second.dtype != (quantized ? (w8a8 ? "I8" : "F8_E4M3") : "BF16"))
             throw std::runtime_error("Missing or incompatible tensor: " + name);
         const auto &e = it->second;
-        if (!ptr)
+        if (!ptr && !other)
             return;
         size_t boundary = other ? split : e.size;
         const size_t chunk = expand ? WindowBytes / 2 : WindowBytes;
@@ -465,52 +465,75 @@ struct Import {
     }
     void visionWeights(Vision &v) {
         constexpr int W = VisionWidth;
-        auto vec = [&](const std::string &name, int n = VisionWidth) {
-            auto *data = arena.take<B>(n);
-            add(name, {n}, data);
-            return data;
+        const bool packed = primary.fqTarget || primary.nvTarget;
+        require(!v.tp || (other && peer && !packed), "Vision TP requires two ranks and BF16 weights");
+        Vision *remote = v.tp ? &other->vision : nullptr;
+        // Only normalization vectors are replicated. Everything else is loaded
+        // once into the final rank's storage, including the complete adapter.
+        auto vec = [&](const std::string &name, bool second = false) {
+            auto *p = (second ? *peer : arena).take<B>(W);
+            add(name, {W}, second ? nullptr : p, false, false, false, second ? p : nullptr);
+            return p;
+        };
+        auto adapter = [&](const std::string &name, int n, int k) {
+            if (!remote)
+                return bf(name, n, k);
+            auto *p = peer->take<B>(size_t(n) * k);
+            add(name, {n, k}, nullptr, false, false, false, p);
+            return p;
         };
         const std::string root = "model.vision_tower.";
         v.embedding = bf(root + "patch_embedder.patch_embedding.weight", W, Patch);
         v.pos = bf(root + "patch_embedder.position_embedding_table.weight", 1024, W);
         v.pre = vec(root + "ln_pre.weight");
         v.preBias = vec(root + "ln_pre.bias");
-        v.post = vec(root + "ln_post.weight");
-        v.postBias = vec(root + "ln_post.bias");
-        v.fc1 = bf("model.vision_adapter.fc1.weight", 4096, 6144);
-        v.fc2 = bf("model.vision_adapter.fc2.weight", 4096, 4096);
-        v.project = bf("model.vision_projection.weight", H, 4096);
-        const bool packed = primary.fqTarget || primary.nvTarget;
+        auto &out = remote ? *remote : v;
+        out.post = vec(root + "ln_post.weight", v.tp);
+        out.postBias = vec(root + "ln_post.bias", v.tp);
+        out.fc1 = adapter("model.vision_adapter.fc1.weight", 4096, 4 * W);
+        out.fc2 = adapter("model.vision_adapter.fc2.weight", 4096, 4096);
+        out.project = adapter("model.vision_projection.weight", H, 4096);
         for (int i = 0; i < VisionDepth; i++) {
             auto prefix = root + "layers." + std::to_string(i) + ".";
             auto &l = v.layer[i];
+            auto *r = remote ? &remote->layer[i] : nullptr;
             for (int j = 0; j < 2; j++) {
                 auto key = prefix + (j ? "norm2." : "norm1.");
                 l.norm[j] = vec(key + "weight");
                 l.shift[j] = vec(key + "bias");
+                if (r) {
+                    r->norm[j] = vec(key + "weight", true);
+                    r->shift[j] = vec(key + "bias", true);
+                }
             }
-            l.weight[0] = packed ? nullptr : arena.take<B>(3 * W * W);
-            l.bias[0] = arena.take<B>(3 * W);
-            int offset = 0;
-            for (auto name : {"q_proj", "k_proj", "v_proj"}) {
-                auto key = prefix + "attn." + name;
+            // Split Q, K and V separately by head. All projections keep full
+            // dot products on one rank, preserving the single-GPU K order.
+            auto project = [&](const std::string &key, int j, int n, int k, int left, int part = 0) {
+                const int rows = r ? left : n;
+                const int copies = j ? 1 : 3;
+                if (!part) {
+                    l.weight[j] = packed ? nullptr : arena.take<B>(size_t(copies) * rows * k);
+                    l.bias[j] = arena.take<B>(copies * rows);
+                    if (r) {
+                        r->weight[j] = peer->take<B>(size_t(copies) * (n - rows) * k);
+                        r->bias[j] = peer->take<B>(copies * (n - rows));
+                    }
+                }
+                auto at = [part](B *p, int stride) { return p ? p + part * stride : nullptr; };
                 if (packed)
-                    l.packed[offset / W] = visionProjection(key + ".weight", W, W);
+                    l.packed[j ? j + 2 : part] = visionProjection(key + ".weight", n, k);
                 else
-                    add(key + ".weight", {W, W}, l.weight[0] ? l.weight[0] + offset * W : nullptr);
-                add(key + ".bias", {W}, l.bias[0] ? l.bias[0] + offset : nullptr);
-                offset += W;
-            }
-            int j = 1;
-            for (auto name : {"attn.proj", "mlp.fc1", "mlp.fc2"}) {
-                int n = j == 2 ? VisionMLP : W, k = j == 3 ? VisionMLP : W;
-                if (packed)
-                    l.packed[j + 2] = visionProjection(prefix + name + ".weight", n, k);
-                else
-                    l.weight[j] = bf(prefix + name + ".weight", n, k);
-                l.bias[j] = vec(prefix + name + ".bias", n);
-                j++;
-            }
+                    add(key + ".weight", {n, k}, at(l.weight[j], rows * k), false, false, false,
+                        r ? at(r->weight[j], (n - rows) * k) : nullptr, size_t(rows) * k * sizeof(B));
+                add(key + ".bias", {n}, at(l.bias[j], rows), false, false, false,
+                    r ? at(r->bias[j], n - rows) : nullptr, size_t(rows) * sizeof(B));
+            };
+            project(prefix + "attn.q_proj", 0, W, W, W / 2);
+            project(prefix + "attn.k_proj", 0, W, W, W / 2, 1);
+            project(prefix + "attn.v_proj", 0, W, W, W / 2, 2);
+            project(prefix + "attn.proj", 1, W, W, VisionOutMain);
+            project(prefix + "mlp.fc1", 2, VisionMLP, W, VisionMlpMain);
+            project(prefix + "mlp.fc2", 3, W, VisionMLP, VisionOutMain);
         }
     }
     void draftWeights(Draft &d, bool direct) {

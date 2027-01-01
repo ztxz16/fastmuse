@@ -7,6 +7,12 @@ constexpr int H = 6656, Q = 4096, KV = 256, D = 128, F = 19968, L = 52, Packed =
 constexpr int DraftLayers = 5, DraftKV = 1024, DraftQKV = Q + 2 * DraftKV, Rank = 256;
 constexpr int Dynamic = 4 * (H / 16), Mask = 201818;
 constexpr int VisionWidth = 1536, VisionMLP = 8960, VisionDepth = 50, Patch = 1176;
+// Split by output channels. The main rank also owns the text workspace.
+// Keep both shards aligned to full 128-column tiles.
+constexpr int VisionMlpMain = 3840, VisionOutMain = 640;
+constexpr int VisionMlpPeer = VisionMLP - VisionMlpMain;
+static_assert(VisionMlpMain % 128 == 0 && VisionMlpPeer % 128 == 0 && VisionOutMain % 128 == 0 &&
+              (VisionWidth - VisionOutMain) % 128 == 0 && VisionMLP >= 5 * VisionWidth / 2);
 constexpr int GlobalLayers = L / 4;
 constexpr bool localLayer(int index) {
     return index % 4 != 3;
