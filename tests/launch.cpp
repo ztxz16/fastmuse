@@ -41,6 +41,18 @@ int main() try {
     require(argv[argc] == nullptr && arg("--serve") == "18321" && arg("--model-name") == "fastmuse" &&
                 arg("--batch") == "2" && arg("--draft") == "draft" && arg("--lookahead") == "7",
             "native argument mismatch");
+    auto has = [&](const string &flag) {
+        return std::find(mapped.storage.begin(), mapped.storage.end(), flag) != mapped.storage.end();
+    };
+    require(has("--prefix") && !has("--no-prefix") &&
+                (Muse::sm >= 75 ? arg("--cache-ram") != "0" : !has("--cache-ram")),
+            "prefix defaults");
+    auto off = r;
+    off.prefix = "off";
+    auto withoutCache = search<Muse>(off, w, gpu, host);
+    require(!withoutCache.empty() && withoutCache.front().host < p.host, "prefix budget");
+    mapped.apply<Muse>(argc, argv, dir, "18321", Muse::name, off, withoutCache, 0);
+    require(has("--no-prefix") && !has("--prefix") && !has("--cache-ram"), "explicit prefix opt-out");
     auto fp8 = r;
     fp8.kv = "fp8";
     if (Muse::sm >= 75) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run against a freshly started server with --prefix --context 8192 --batch 4.
+# Run against a freshly started CUDA server with --context 8192 --batch 4.
 set -euo pipefail
 base=http://127.0.0.1:$1
 request() {

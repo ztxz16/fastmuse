@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run against a local server started with --media 320 --prefix --chunk 128.
+# Run against a local CUDA server started with --media 320 --chunk 128.
 # Use a short chunk to exercise feature insertion across prefill boundaries.
 set -euo pipefail
 url=http://127.0.0.1:${1:?usage: bash tests/media.sh PORT [MODEL_NAME]}/v1/chat/completions

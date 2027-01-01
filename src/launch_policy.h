@@ -5,7 +5,7 @@
 #include <fastllm_runtime/hub/launch_v1.h>
 #undef FASTLLM_HUB_JSON_PARSE
 #undef FASTLLM_HUB_RAPIDJSON
-#include "layout.h"
+#include "cache_config.h"
 #include "gguf.h"
 #include <cstdlib>
 namespace fhlaunch {
@@ -131,8 +131,7 @@ struct Muse : LaunchDefaults {
                 "unsupported memory, prefix or speculative setting");
     }
     static void fit(Plan &p, const Request &r, const Weights &w) {
-        if (p.prefix)
-            p.args.push_back("--prefix");
+        p.args.push_back(p.prefix ? "--prefix" : "--no-prefix");
         const bool fp8 = r.kv == "fp8";
         p.dtype = fp8 ? "fp8" : "bf16";
         if (fp8)
@@ -157,10 +156,12 @@ struct Muse : LaunchDefaults {
                                              2 * (L - GlobalLayers) * layout.localKv));
         p.workspace = mib(Size(m) * 260000) + 512;
         p.graphs = 512;
-        p.host = 1024 + Size(r.threads ? r.threads : 16) * 16;
-        // Request buffers above the 1 MiB baseline, formatted prompt and token IDs.
-        p.host += mib((httpClients(p.batch) + 1) * (httpInputBytes(p.context) - (1u << 20)) +
-                      Size(p.batch + 1) * p.context * sizeof(int));
+        p.host = cachecfg::serverMiB(p.batch, p.context, r.threads ? r.threads : 16, p.prefix);
+        if (p.prefix && sm >= 75) {
+            const Size ram = cachecfg::autoCacheMiB(layout, fp8, r.host - p.host);
+            p.arg("--cache-ram", ram);
+            p.host += ram;
+        }
         p.extra = 512;
         p.arg("--chunk", p.chunk);
         if (r.threads)

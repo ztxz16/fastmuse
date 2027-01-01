@@ -183,7 +183,7 @@ R="$G/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"
 
 ```bash
 "$F" "$M" --serve 8000 --model-name fastmuse --batch 4 --context 8192 \
-    --chunk 2048 --prefix --draft "$D" --lookahead 7
+    --chunk 2048 --draft "$D" --lookahead 7
 ```
 
 ```bash
@@ -196,11 +196,12 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content` 和 `seed`。HTTP 与 CLI 聊天从主模型 `generation_config.json` 或 GGUF 的 `general.sampling.*` 读取参数，缺失时按 `temperature=1`、`top_p=0.95`、`top_k=64` 补齐。`do_sample=false` 默认贪心。HTTP 请求逐项覆盖默认值，显式 `temperature=0` 使用贪心，`top_k=0` 关闭 top-k 截断。
 - HTTP 的 `reasoning_effort` 支持 none、low、medium、high。Glimmer 1.5 还支持 xhigh，默认 xhigh，四档思考强度依次为 8、32、256、512。旧模板默认 high。none 或 `enable_thinking=false` 沿用直接回答模式。1.5 未指定输出上限时最多生成 8192 个 token，并按剩余上下文截短。思考也占用输出预算，可查看 `finish_reason` 区分自然结束和长度截断。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
-- 启用 `--prefix` 后，同一进程的空闲槽位可以跨请求复用 KV。相同提示完整命中时，用缓存的首 token logits 按本次采样参数重新采样。部分命中只复用滑窗内仍有效的完整预填充分块，不足一块的后缀重新计算。
+- 独立 CUDA 服务默认开启 `--prefix`，同一进程的空闲槽位可跨请求复用 KV。用 `--no-prefix` 关闭全部跨请求复用。服务供互不信任的用户共享时，建议关闭。Hub 按 `--prefix-cache auto|on|off` 和使用场景决定，默认在 auto、chat、agent 下启用。一次性 CLI 和 C++ 的 `Config::prefix` 仍默认关闭。相同提示完整命中时，用缓存的首 token logits 按本次采样参数重新采样。部分命中只复用滑窗内仍有效的完整预填充分块，不足一块的后缀重新计算。
 - 图片和视频的前缀匹配还会核对送入视觉塔的像素、尺寸与帧顺序。相同占位符对应的图片发生变化时，只能复用变化之前的安全前缀。启用媒体和前缀缓存后，视觉特征按槽位保存在映射主存中，另缓存最近两组帧对的投影结果。
-- SM75 及以上的 CUDA 服务开启前缀缓存后，可用 `--cache-ram N` 预留 N MiB，默认 0。它用锁页主存保存被替换的文本前缀、目标和草稿 KV 及首 token logits。命中主存时需回传 KV，单请求上下文上限保持不变。原槽位内完整命中或直接续写已有前缀时，不需要另存快照。
+- SM75 及以上的 CUDA 服务开启前缀缓存后，默认使用 `--cache-ram auto`。它用锁页主存保存被替换的文本前缀、目标和草稿 KV 及首 token logits。命中主存时需回传 KV，单请求上下文上限保持不变。原槽位内完整命中或直接续写已有前缀时，不需要另存快照。
+- 自动预算取两份满上下文文本快照的估算大小、剩余主存的 1/8 和 4096 MiB 三者的最小值。扣除安全余量、服务和媒体预算后不足 2 GiB，或使用 `--host-embedding`、`--host-draft` 时，默认不建主存快照。Hub 的规划预算也会限制实际用量。独立服务可用 `--cache-ram N` 手动指定 MiB，`--cache-ram 0` 仅关闭文本主存快照。查看启动日志的 `prefix`、`cache_ram_mib` 和 `/metrics` 的 `cache_ram` 可确认实际容量、命中与淘汰。
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
-- 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
+- 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。可对启用 `--media 320 --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
 - 图像和视频需要 `ffmpeg` 和 `ffprobe`，优先使用 `/usr/bin` 下的程序，找不到时查找 `PATH`。单图上限可用 `--image-tokens` 调整，默认 4096，还受每路媒体预算限制。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 - SM75 双卡启用直接 TP 且支持双向 P2P 时，原生 BF16 视觉塔默认按注意力头和投影输出行并行计算。每行点积的累加顺序保持不变。可设置 `FASTMUSE_VISION_TP=0` 关闭。INT4、NVFP4、GGUF 以及不满足条件的设备继续用单卡编码。
 
@@ -290,7 +291,7 @@ SM75 专用双向 P2P 路径上，两卡各持一半目标和草稿 KV、一半�
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build75/fastmuse "$M" --tp 1 --draft "$D" --lookahead 7 \
-    --kv-cache-dtype fp8 --context 1048576 --chunk 2048 --prefix --serve 8000
+    --kv-cache-dtype fp8 --context 1048576 --chunk 2048 --serve 8000
 ```
 
 推理前分配固定工作区并预热图和形状。Linux 调用 `seal()` 后，进程内受拦截的分配会导致退出码 86。拦截覆盖 glibc 常用分配、内存映射以及链接的 CUDA 分配入口。NVIDIA 驱动内部记账与独立 FFmpeg 子进程不在此保证内。CUPTI 审计独立运行。CPU 模式支持文本，构建与动态链接仍需要 CUDA 库。

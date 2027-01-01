@@ -54,8 +54,8 @@ int64_t availableHostMiB() {
     return std::max<int64_t>(0, available);
 }
 
-void configureCache(Config &c, bool server, std::optional<bool> prefix, std::optional<uint64_t> ram) {
-    c.prefix = prefix.value_or(false);
+void configureCache(Config &c, bool server, std::optional<bool> prefix, std::optional<uint64_t> ram, bool hub) {
+    c.prefix = prefix.value_or(server && !c.cpu);
     c.cacheRamMiB = ram.value_or(0);
     if (c.cacheRamMiB && !c.prefix)
         throw std::runtime_error("--cache-ram requires --prefix");
@@ -63,11 +63,27 @@ void configureCache(Config &c, bool server, std::optional<bool> prefix, std::opt
         throw std::runtime_error("--cache-ram requires a CUDA server");
     if (c.cacheRamMiB && FASTMUSE_SM == 70)
         throw std::runtime_error("--cache-ram does not support the tiled SM70 KV layout");
-    if (!c.prefix || (!c.cacheRamMiB && !c.media))
+    // A Hub-provided size is a ceiling. Recheck live memory at startup.
+    const bool automatic = server && !c.cpu && FASTMUSE_SM >= 75 && (!ram || hub);
+    if (!c.prefix || (!automatic && !c.cacheRamMiB && !c.media))
         return;
-    const int64_t available = availableHostMiB();
+    int64_t available;
+    try {
+        available = availableHostMiB();
+    } catch (const std::runtime_error &) {
+        if (!automatic || c.media)
+            throw;
+        c.cacheRamMiB = 0;
+        return;
+    }
     const uint64_t features = (uint64_t(c.media) * c.batch + 2ull * std::min(c.media, c.imageTokens)) * H * 2;
     const int64_t mediaMiB = (features + cachecfg::BytesPerMiB - 1) / cachecfg::BytesPerMiB;
+    if (automatic) {
+        const auto spare = available - mediaMiB - cachecfg::serverMiB(c.batch, c.context, c.threads, true, c.media);
+        // Mapped GGUF weights take priority over optional snapshots.
+        const auto budget = c.hostEmbedding || c.hostDraft ? 0 : cachecfg::autoCacheMiB(Layout(c), c.fp8Kv, spare);
+        c.cacheRamMiB = std::min(ram.value_or(budget), budget);
+    }
     if (c.cacheRamMiB + mediaMiB > uint64_t(available))
         throw std::runtime_error("Insufficient host memory for --cache-ram and --media");
 }
@@ -78,7 +94,7 @@ void usage() {
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
          "    [--path-stats] [--no-graph] [--full-kv] [--no-eos] [--ids] [--host-embedding] [--host-draft]\n"
-         "    [--prefix | --no-prefix] [--cache-ram MiB]  Pinned host snapshots (default 0)\n"
+         "    [--prefix | --no-prefix] [--cache-ram auto|MiB]  CUDA server defaults: prefix on, host snapshots auto (0 disables)\n"
          "    [--gguf-a8 | --no-gguf-a8]  INT8 activations for eligible GGUF projections (default on)\n"
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] [--image-tokens N] "
@@ -139,8 +155,8 @@ int main(int argc, char **argv) try {
         else if (flag == "--cache-ram") {
             std::string_view value = next();
             cacheRam = cachecfg::parseCacheRamMiB(value);
-            if (!cacheRam)
-                throw std::runtime_error("Invalid --cache-ram (expected a non-negative integer MiB)");
+            if (!cacheRam && value != "auto")
+                throw std::runtime_error("Invalid --cache-ram (expected auto or a non-negative integer MiB)");
         } else if (flag == "--cpu")
             c.cpu = true;
         else if (flag == "--tp")
@@ -203,7 +219,7 @@ int main(int argc, char **argv) try {
 #endif
     if (greedy && (!chat || port))
         throw std::runtime_error("--greedy requires CLI chat");
-    configureCache(c, port != 0, prefix, cacheRam);
+    configureCache(c, port != 0, prefix, cacheRam, !launch.storage.empty());
     if (promptFile) {
         if (hasPrompt || port)
             throw std::runtime_error("--prompt-file cannot be combined with --prompt or --serve");

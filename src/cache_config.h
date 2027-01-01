@@ -10,6 +10,28 @@
 namespace fastmuse::cachecfg {
 inline constexpr uint64_t BytesPerMiB = uint64_t(1) << 20;
 
+// Both launch paths reserve the same HTTP, tokenizer and sampling buffers.
+inline int64_t serverMiB(int batch, int context, int threads, bool prefix, int media = 0) {
+    const size_t input = httpInputBytes(context);
+    const size_t request = media ? 16 * BytesPerMiB : input;
+    const size_t buffers = httpClients(batch) * (request - BytesPerMiB) + input - BytesPerMiB +
+                           size_t(batch + 1) * context * sizeof(int);
+    const size_t sampler = prefix ? Vocab * (size_t(batch + 1) * sizeof(float) + sizeof(Result)) : 0;
+    return 1024 + 16 * threads + (buffers + sampler + BytesPerMiB - 1) / BytesPerMiB;
+}
+
+// Hold at most two displaced full prompts. Global KV grows with context,
+// local and draft KV only with the ring. Never size this per active slot.
+inline uint64_t autoCacheMiB(const Layout &l, bool fp8, int64_t spareMiB) {
+    if (spareMiB < 2048)
+        return 0;
+    const uint64_t target = 2ull * KV * ((fp8 ? 1ull : 2ull) * GlobalLayers * l.context +
+                                         2ull * (L - GlobalLayers) * l.localKv);
+    const uint64_t draft = 4ull * DraftKV * DraftLayers * l.draftKv;
+    const uint64_t entry = target + draft + sizeof(int) * l.context + sizeof(float) * Vocab;
+    return std::min<uint64_t>({4096, uint64_t(spareMiB) / 8, (2 * entry + BytesPerMiB - 1) / BytesPerMiB});
+}
+
 inline bool cacheRamMiBFits(uint64_t mib) {
     return mib <= uint64_t(std::numeric_limits<size_t>::max() / BytesPerMiB);
 }

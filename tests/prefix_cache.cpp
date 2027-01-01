@@ -137,6 +137,14 @@ void fillTokens(Harness &h, int slot, int first, int count) {
 } // namespace
 
 int main() {
+    const Layout small(1, 8192, 1024, 7), large(4, 1048576, 2048, 7);
+    assert(cachecfg::autoCacheMiB(large, false, 2047) == 0);
+    assert(cachecfg::autoCacheMiB(large, false, 4096) == 512);
+    assert(cachecfg::autoCacheMiB(large, false, 65536) == 4096);
+    const auto budget = cachecfg::autoCacheMiB(small, false, 65536);
+    assert(budget > 0 && budget < 1024);
+    assert(cachecfg::autoCacheMiB(small, true, 65536) < budget);
+    assert(cachecfg::autoCacheMiB(Layout(1, 8192, 1024, 0), false, 65536) < budget);
     auto parsesAs = [](std::string_view text, uint64_t expected) {
         auto value = cachecfg::parseCacheRamMiB(text);
         return value && *value == expected;
