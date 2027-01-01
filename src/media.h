@@ -1,22 +1,29 @@
 #pragma once
 #include "fastmuse.h"
+#include "media_identity.h"
 #include "request.h"
 #ifndef _WIN32
 #include <spawn.h>
 #endif
 namespace fastmuse::http {
 struct Media {
-#ifdef _WIN32
+    mediaid::Trail trail;
     int slot = 0, used = 0;
-    explicit Media(Engine &, int) {}
+    void reset(int nextSlot) {
+        slot = nextSlot;
+        used = 0;
+        trail.clear();
+    }
+#ifdef _WIN32
+    explicit Media(Engine &, int, int = MaxImageTokens) {}
     bool append(Buffer &, View, bool, bool = false) { return false; }
 #else
     Engine &engine;
     posix_spawn_file_actions_t actions{};
     int inputFd = -1, outputFd = -1;
-    int cap, fd = -1, slot = 0, used = 0;
+    int cap, imageTokens, fd = -1;
     std::unique_ptr<unsigned char[]> rgb;
-    explicit Media(Engine &, int);
+    explicit Media(Engine &, int, int imageTokens = MaxImageTokens);
     ~Media();
     bool append(Buffer &, View source, bool video, bool local = false);
 #endif

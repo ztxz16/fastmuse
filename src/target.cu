@@ -324,10 +324,10 @@ void pairedVocab(Device &d, int rows, bool draft) {
         greedyMerge<<<rows, 1, 0, d.stream>>>(
             d.t.results, other, FASTMUSE_SM >= 80 ? nullptr : d.t.softcapTable);
 }
-void target(Device &d, int m, int outputs, AttentionBatch batch) {
+void target(Device &d, int m, int outputs, AttentionBatch batch, bool forcePrefill) {
     auto &t = d.t;
     auto &model = d.model;
-    const bool prefill = m > outputs;
+    const bool prefill = forcePrefill || m > outputs;
     batch.decode = !prefill;
     auto stream = d.stream;
     auto embedding = [&](Device &rank, B *dst) {

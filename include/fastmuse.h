@@ -12,7 +12,7 @@ struct Config {
     const char *draft = nullptr;
     int batch = 1, context = 8192, chunk = 1024, threads = 16, device = 0;
     int lookahead = 7;
-    int peer = -1, media = 0;
+    int peer = -1, media = 0, imageTokens = MaxImageTokens;
     bool window = true, graphs = true, cpu = false, prefix = false;
     const char *mmproj = nullptr;
     bool adaptiveDraft = false; // Treat lookahead as a cap. Requires a draft.
@@ -54,7 +54,10 @@ class Engine {
     Engine(const Engine &) = delete;
     void warm();
     const Result *forward(const Row *rows, int count, int outputs, float *logits = nullptr,
-                          Sampling **sampling = nullptr);
+                          Sampling **sampling = nullptr, bool forcePrefill = false);
+    // Reset speculative draft history for one slot (used when a cached-prefill
+    // request skips forward).
+    void resetHistory(int slot);
     // One previously emitted token (anchor) per slot. The caller advances
     // each cursor by its own Step::count and may independently stop any slot.
     // Returns the chosen width including the anchor (1 for ordinary decode).
@@ -62,6 +65,11 @@ class Engine {
     // Two interleaved RGB24 frames resized to a multiple of 28. The
     // projected features remain in this slot until its prompt is consumed.
     void image(int slot, int offset, const unsigned char *pair, int height, int width);
+    // Copy projected image features for global feature indices
+    // [firstFeature, firstFeature+count) between slot feature buffers. Used
+    // when a visual prefix request hits a different slot than the one its
+    // images were decoded into; KV/cache metadata is not modified.
+    void copyMediaFeatures(int dstSlot, int srcSlot, int firstFeature, int count);
     // Whether the latest forward or step used a whole-step CUDA graph.
     bool lastGraphReplay() const;
     bool supportsVideo() const;

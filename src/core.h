@@ -647,5 +647,5 @@ void encodeFrame(Device &, int, int, int, int);
 void appendDraft(Device &, int, int, bool prefill);
 void propose(Device &, int, int);
 void draftPlan(Device &, Allocation &, const Layout &);
-void target(Device &, int rows, int outputs, AttentionBatch batch);
+void target(Device &, int rows, int outputs, AttentionBatch batch, bool forcePrefill = false);
 } // namespace fastmuse

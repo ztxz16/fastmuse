@@ -31,7 +31,7 @@ void usage() {
          "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--host-embedding] [--host-draft]\n"
          "    [--gguf-a8 | --no-gguf-a8]  INT8 activations for eligible GGUF projections (default on)\n"
 #ifndef _WIN32
-         "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] "
+         "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] [--image-tokens N] "
 #endif
          "    [--serve PORT] [--model-name ID[,ID...]]\n"
          "fastmuse --hub-help    Show FastLLM Hub CLI options and planning commands");
@@ -71,6 +71,8 @@ int main(int argc, char **argv) try {
                 c.media = video ? 6912 : 4096;
         } else if (flag == "--media")
             c.media = number(next(), 1, MaxMedia);
+        else if (flag == "--image-tokens")
+            c.imageTokens = number(next(), 1, MaxImageTokens);
         else if (flag == "--serve")
             port = number(next(), 1, 65535);
         else if (flag == "--model-name")
@@ -184,7 +186,7 @@ int main(int argc, char **argv) try {
         markup.add("<|start|>user<|message|>");
     }
     if (mediaFile) {
-        http::Media media(engine, c.media);
+        http::Media media(engine, c.media, c.imageTokens);
         if (!media.append(markup, mediaFile, video, true))
             throw std::runtime_error("Cannot decode media or budget exceeded");
         features = media.used;

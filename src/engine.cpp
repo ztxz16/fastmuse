@@ -7,10 +7,12 @@
 #include "tree.h"
 #include "metadata.h"
 #include "gguf.h"
+#include "media_identity.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <chrono>
+#include <atomic>
 namespace fastmuse {
 void *allocateCpu(size_t bytes) {
     void *ptr = flrt::host::allocate(bytes);
@@ -47,6 +49,18 @@ struct Engine::Impl {
     Device d;
     Allocation weights, space, peerWeights, peerSpace;
     Device peer;
+    // Repeated-image cache: vision features are deterministic for a given
+    // pixel buffer and grid size, so a hit skips the whole vision tower.
+    struct ImageCacheEntry {
+        uint64_t hash[2] = {0, 0};
+        int height = 0, width = 0, tokens = 0;
+        uint64_t stamp = 0;
+    };
+    static constexpr int ImageCacheEntries = 2;
+    ImageCacheEntry imageCache[ImageCacheEntries]{};
+    std::vector<B> imageCacheData;
+    int imageCacheTokens = 0;
+    uint64_t imageCacheClock = 0;
     struct Host {
         Row *rows = nullptr;
         Result *results = nullptr;
@@ -74,7 +88,8 @@ struct Engine::Impl {
         DraftHistory::Costs costs[2]{}; // Greedy and sampled steps have different costs.
     } plans[MaxBatch + 1]{};
     DraftHistory history[MaxBatch]{};
-    const Result *forward(const Row *rows, int n, int count, float *logits, Sampling **sampling, bool prompt);
+    const Result *forward(const Row *rows, int n, int count, float *logits, Sampling **sampling, bool prompt,
+                          bool forcePrefill);
     bool ready = false, replayed = false;
     Result work[Vocab];
     static bool stochastic(int n, Sampling **s) {
@@ -223,7 +238,15 @@ struct Engine::Impl {
             auto &v = d.vision;
             v.limit = c.media;
             int n = std::min(4096, c.media) * 4;
-            v.features = space.take<B>(size_t(c.media) * c.batch * H);
+            // Large multi-image histories can exceed the device budget.
+            // Reuse the mapped arena for cacheable projected features.
+            const size_t elements = size_t(c.media) * c.batch * H;
+            if (c.prefix) {
+                space.mappedBytes = elements * sizeof(B);
+                v.features = static_cast<B *>(space.mappedDevice);
+            } else {
+                v.features = space.take<B>(elements);
+            }
             v.pixels = space.take<uint8_t>(n * Patch);
             if (v.tp) {
                 planVisionTp(v, space, n);
@@ -482,7 +505,8 @@ struct Engine::Impl {
         require(!c.adaptiveDraft || c.draft, "Automatic lookahead requires --draft");
         require(!c.draft || (c.lookahead >= 1 && c.lookahead <= MaxLookahead && c.context >= 2),
                 "Invalid draft settings");
-        require(c.media >= 0 && c.media <= MaxMedia && !(c.cpu && c.media),
+        require(c.media >= 0 && c.media <= MaxMedia && c.imageTokens > 0 &&
+                    c.imageTokens <= MaxImageTokens && !(c.cpu && c.media),
                 "Invalid visual budget or device");
         require(c.peer < 0 || (c.peer != c.device && !c.cpu), "Invalid TP pair");
         require(!c.draft || !c.cpu, "DFlash2 requires CUDA");
@@ -533,6 +557,10 @@ struct Engine::Impl {
 #endif
         config = c;
         layout = Layout(c);
+        if (c.media > 0 && c.prefix) {
+            imageCacheTokens = std::min(c.media, c.imageTokens);
+            imageCacheData.resize(size_t(ImageCacheEntries) * imageCacheTokens * H);
+        }
         d.batch = c.batch;
         d.device = c.device;
         if (c.cpu) {
@@ -677,10 +705,78 @@ void Engine::image(int slot, int offset, const unsigned char *pair, int height, 
     size_t bytes = size_t(height) * width * 3;
     require(!v.mergedPatch || !memcmp(pair, pair + bytes, bytes),
             "Merged GGUF projector supports still images only");
+    const int tokens = (height / 28) * (width / 28);
+    const bool cacheable = tokens <= s.imageCacheTokens && s.space.mappedHost;
+    uint64_t hash[2]{};
+    int hit = -1;
+    if (cacheable) {
+        auto mediaHash = mediaid::hashMediaPair(pair, height, width, v.mergedPatch ? 1 : 2);
+        hash[0] = mediaHash.h0;
+        hash[1] = mediaHash.h1;
+        for (int i = 0; i < Engine::Impl::ImageCacheEntries; i++) {
+            const auto &e = s.imageCache[i];
+            if (e.tokens == tokens && e.height == height && e.width == width && e.hash[0] == hash[0] &&
+                e.hash[1] == hash[1]) {
+                hit = i;
+                break;
+            }
+        }
+    }
+    const size_t featureOffset = (size_t(slot) * v.limit + offset) * H;
+    if (hit >= 0) {
+        const size_t cacheOffset = size_t(hit) * s.imageCacheTokens * H;
+        std::memcpy(static_cast<char *>(s.space.mappedHost) + featureOffset * sizeof(B),
+                    s.imageCacheData.data() + cacheOffset, size_t(tokens) * H * sizeof(B));
+        s.imageCache[hit].stamp = ++s.imageCacheClock;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        GPU(cudaStreamSynchronize(stream));
+        return;
+    }
     GPU(cudaMemcpyAsync(v.pixels, pair, v.mergedPatch ? bytes : bytes * 2, cudaMemcpyHostToDevice, stream));
     encodeFrame(s.d, slot, offset, height / 14, width / 14);
     GPU(cudaStreamSynchronize(stream));
+    if (cacheable) {
+        int victim = 0;
+        for (int i = 0; i < Engine::Impl::ImageCacheEntries; i++) {
+            if (!s.imageCache[i].tokens) {
+                victim = i;
+                break;
+            }
+            if (s.imageCache[i].stamp < s.imageCache[victim].stamp)
+                victim = i;
+        }
+        const size_t cacheOffset = size_t(victim) * s.imageCacheTokens * H;
+        std::memcpy(s.imageCacheData.data() + cacheOffset,
+                    static_cast<char *>(s.space.mappedHost) + featureOffset * sizeof(B),
+                    size_t(tokens) * H * sizeof(B));
+        s.imageCache[victim] = {{hash[0], hash[1]}, height, width, tokens, ++s.imageCacheClock};
+    }
 }
+void Engine::copyMediaFeatures(int dstSlot, int srcSlot, int firstFeature, int count) {
+    auto &s = *p;
+    auto &v = s.d.vision;
+    require(dstSlot >= 0 && dstSlot < s.config.batch && srcSlot >= 0 && srcSlot < s.config.batch &&
+                firstFeature >= 0 && count >= 0 && firstFeature <= v.limit && count <= v.limit - firstFeature,
+            "Image feature copy out of range");
+    if (!count || dstSlot == srcSlot)
+        return;
+    require(v.features != nullptr, "Missing image feature buffer");
+    const size_t row = size_t(H) * sizeof(B);
+    const size_t dstOffset = (size_t(dstSlot) * size_t(v.limit) + size_t(firstFeature)) * row;
+    const size_t srcOffset = (size_t(srcSlot) * size_t(v.limit) + size_t(firstFeature)) * row;
+    if (s.space.mappedHost) {
+        std::memcpy(static_cast<char *>(s.space.mappedHost) + dstOffset, static_cast<char *>(s.space.mappedHost) + srcOffset,
+                    size_t(count) * row);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        GPU(cudaStreamSynchronize(s.d.stream));
+        return;
+    }
+    B *dst = v.features + (size_t(dstSlot) * size_t(v.limit) + size_t(firstFeature)) * H;
+    const B *src = v.features + (size_t(srcSlot) * size_t(v.limit) + size_t(firstFeature)) * H;
+    GPU(cudaMemcpyAsync(dst, src, size_t(count) * row, cudaMemcpyDeviceToDevice, s.d.stream));
+    GPU(cudaStreamSynchronize(s.d.stream));
+}
+
 void Engine::warm() {
     auto &s = *p;
     if (s.ready)
@@ -794,12 +890,18 @@ void Engine::warm() {
         warmRows(n);
     s.ready = true;
 }
-const Result *Engine::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling) {
-    return p->forward(rows, n, count, logits, sampling, true);
+const Result *Engine::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling,
+                              bool forcePrefill) {
+    return p->forward(rows, n, count, logits, sampling, true, forcePrefill);
+}
+
+void Engine::resetHistory(int slot) {
+    if (p->config.adaptiveDraft && slot >= 0 && slot < MaxBatch)
+        p->history[slot].reset();
 }
 
 const Result *Engine::Impl::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling,
-                                    bool prompt) {
+                                    bool prompt, bool forcePrefill) {
     auto &s = *this;
     require(s.ready && rows && n > 0 && n <= std::max(s.config.chunk, s.config.batch) && count >= 0 &&
                 count <= s.config.batch && count <= n,
@@ -836,13 +938,13 @@ const Result *Engine::Impl::forward(const Row *rows, int n, int count, float *lo
     }
     s.send(n, count);
     auto stream = s.d.stream;
-    s.replayed = n == count && s.plans[n].graphs[0].replay(stream);
+    s.replayed = !forcePrefill && n == count && s.plans[n].graphs[0].replay(stream);
     if (!s.replayed) {
-        AttentionBatch batch{n > count ? s.host.rows : nullptr, s.host.indices, runs};
+        AttentionBatch batch{(n > count || forcePrefill) ? s.host.rows : nullptr, s.host.indices, runs};
         // Prefix reuse can restart inside the prompt. Keep all draft rows in
         // that mode, and use the untrimmed path for full-cache comparisons.
         batch.trimDraft = s.d.fqDraft && s.config.window && !s.config.prefix && n > Window;
-        target(s.d, n, count, batch);
+        target(s.d, n, count, batch, forcePrefill);
     }
     auto source = s.fetchScores(count, count, sampling, logits != nullptr);
     if (count)
@@ -896,7 +998,7 @@ int Engine::step(const Row *anchors, int batch, Step *output, Sampling **samplin
             s.history[anchors[i].slot].observe(width, output[i]);
     };
     if (width == 1) {
-        auto *values = s.forward(anchors, batch, batch, nullptr, sampling, false);
+        auto *values = s.forward(anchors, batch, batch, nullptr, sampling, false, false);
         for (int i = 0; i < batch; i++)
             output[i] = {{values[i].token}, 1};
         observe();

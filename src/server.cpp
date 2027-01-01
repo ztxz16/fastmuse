@@ -1,6 +1,8 @@
 #include "layout.h"
+#include "admission.h"
 #include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include "chat.h"
+#include "sampling.h"
 #include <algorithm>
 #include <array>
 #include "http_socket.h"
@@ -30,7 +32,7 @@ struct Client {
     Buffer in, out, text, reason, route, tool;
     size_t sent = 0, printed = 0, thought = 0;
     int prompt = 0, offset = 0, cached = 0, feature = 0, limit = 0, generated = 0, last = 0;
-    bool visual = false, stream = false, usage = false, active = false;
+    bool visual = false, cacheVisual = false, stream = false, usage = false, active = false;
     Clock::time_point touched{};
     fhv1::Timing timing;
     Sampling sampler;
@@ -62,7 +64,7 @@ struct Client {
         printed = 0;
         thought = 0;
         sent = 0;
-        stream = usage = false;
+        visual = cacheVisual = stream = usage = false;
         touched = Clock::now();
         timing = {};
         sampler = {};
@@ -189,14 +191,30 @@ struct Server {
     std::vector<pollfd> events;
     std::vector<int> tokens, incoming;
     int retained[MaxBatch]{};
+    // Replaying a shorter prefix never undoes earlier writes to a circular KV.
+    // Track the furthest committed row separately from the current token key.
+    int ringEnd[MaxBatch]{};
     std::vector<Row> rows;
+    // First-token sampling is done on the host from the prefill logits so the
+    // cold path (prefill kernels) and a full-prompt cache hit share one exact
+    // distribution; cold prefill logits are retained per slot for warm hits.
+    std::vector<float> prefillLogits;
+    std::vector<float> slotLogits;
+    std::vector<Result> sampleWork;
+    bool slotLogitsReady[MaxBatch]{};
+    int slotLogitsLen[MaxBatch]{};
+    int slotExactPrefix[MaxBatch]{};
+    uint64_t slotStamp[MaxBatch]{};
+    bool slotVisual[MaxBatch]{};
+    std::unique_ptr<mediaid::Trail[]> slotMedia;
+    uint64_t slotClock = 0;
     std::unique_ptr<char[]> scratch{new char[18 * MiB]};
     Buffer prompt, args, calls;
     Client *slots[MaxBatch]{};
     Server(Config cfg, Tokenizer &t, View name)
-        : c(cfg), codec(t), engine(cfg), media(engine, c.media), names(splitModelNames(name)),
+        : c(cfg), codec(t), engine(cfg), media(engine, c.media, c.imageTokens), names(splitModelNames(name)),
           model(names.front()), clients(httpClients(c.batch)),
-          events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(c.chunk) {
+          events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(std::max(c.chunk, c.batch)) {
         const size_t inputBytes = httpInputBytes(c.context);
         fprintf(stderr, "chat defaults: temperature=%g top_p=%g top_k=%d reasoning_effort=%s\n",
                 defaults.sampling.temperature, defaults.sampling.topP, defaults.sampling.topK,
@@ -211,6 +229,23 @@ struct Server {
         metrics.prefillRows = metrics.batchReplays = 0;
         if (c.draft)
             metrics.accepted = metrics.proposed = 0;
+        if (!c.prefix)
+            return;
+        prefillLogits.resize(Vocab);
+        slotLogits.resize(size_t(c.batch) * Vocab);
+        sampleWork.resize(Vocab);
+        slotMedia.reset(new mediaid::Trail[c.batch]);
+    }
+    admission::SlotInfo slotInfo(int i) const {
+        return {slots[i] != nullptr, slotLogitsReady[i], retained[i], slotLogitsLen[i],
+                slotExactPrefix[i], slotStamp[i], slotVisual[i]};
+    }
+    int sampleFirst(const float *scores, Sampling &sampler) {
+        if (sampler.temperature <= 0.f)
+            return int(std::max_element(scores, scores + Vocab) - scores);
+        for (int i = 0; i < Vocab; i++)
+            sampleWork[i] = {i, scores[i]};
+        return sample(sampler, sampleWork.data(), Vocab);
     }
     ~Server() {
         if (listener != net::invalid)
@@ -219,6 +254,16 @@ struct Server {
     void release(Client &x) {
         if (x.active) {
             meter.fail();
+            if (c.prefix) {
+                auto keep = admission::abortRetained(x.visual, x.phase == Decode, x.prompt, x.generated,
+                                                     x.offset, c.chunk, x.cacheVisual);
+                retained[x.slot] = keep.tokens;
+                ringEnd[x.slot] = std::max(ringEnd[x.slot], keep.tokens);
+                slotExactPrefix[x.slot] = keep.exactPrefix;
+                slotLogitsReady[x.slot] = keep.logitsReady;
+                slotLogitsLen[x.slot] = keep.logitsLen;
+            }
+            slotStamp[x.slot] = ++slotClock;
             slots[x.slot] = nullptr;
             x.active = false;
         }
@@ -260,9 +305,14 @@ struct Server {
             return;
         }
         // The final emitted token has not been forwarded. Keep only
-        // positions whose target and draft KV are both committed.
-        if (c.prefix && !x.visual)
-            retained[x.slot] = x.prompt + x.generated - 1;
+        // positions whose target and draft KV are both committed. Visual
+        // requests with a recorded media identity populate the same cache as
+        // text; only identity-overflow requests are excluded.
+        if (c.prefix) {
+            retained[x.slot] = (x.visual && !x.cacheVisual) ? 0 : x.prompt + x.generated - 1;
+            ringEnd[x.slot] = std::max(ringEnd[x.slot], retained[x.slot]);
+        }
+        slotStamp[x.slot] = ++slotClock;
         meter.finish(x.prompt, x.cached, x.generated, x.timing.firstUs(), x.timing.decodeUs());
         slots[x.slot] = nullptr;
         x.active = false;
@@ -354,16 +404,19 @@ struct Server {
             x.sampler.state = value + 1;
             if (!x.sampler.state)
                 x.sampler.state = ~uint64_t(0);
-            int slot = 0;
-            while (slot < c.batch && slots[slot])
-                slot++;
-            if (slot == c.batch) {
+            // Prefer an empty slot, then a cached visual slot, then the
+            // smaller/older text prefix. Text prefixes stay protected in mixed
+            // text/image sessions.
+            std::array<admission::SlotInfo, MaxBatch> info{};
+            for (int i = 0; i < c.batch; i++)
+                info[i] = slotInfo(i);
+            int slot = admission::pickVictim(info.data(), c.batch, slotClock, 0);
+            if (slot < 0) {
                 meter.begin(c.batch);
                 x.error(503);
                 return;
             }
-            media.used = 0;
-            media.slot = slot;
+            media.reset(slot);
             if ((!defaultLimit && (x.limit <= 0 || x.limit >= c.context)) ||
                 !sampling(x.sampler, doc, defaults.sampling) ||
                 integer(doc, "n", 1) != 1 ||
@@ -378,9 +431,7 @@ struct Server {
             // The 1.5 reasoning channel alone can consume the old 256-token limit.
             if (defaultLimit)
                 x.limit = std::min(8192, c.context - x.prompt);
-            int features = 0;
-            for (int i = 0; i < x.prompt; i++)
-                features += dst[i] == 200092 || dst[i] == 200091;
+            int features = mediaid::countFeatureTokens(dst, x.prompt);
             if (features != media.used || x.prompt < 2 || x.limit <= 0 || x.prompt + x.limit > c.context) {
                 x.error(400);
                 return;
@@ -391,41 +442,110 @@ struct Server {
                 return;
             }
             x.visual = media.used > 0;
-            if (c.prefix && !x.visual) {
+            x.cacheVisual = !x.visual || !media.trail.overflow;
+            bool fullHit = false;
+            if (c.prefix && x.cacheVisual) {
                 const Layout layout(c);
-                int least = retained[slot];
-                for (int i = 0; i < c.batch; i++) {
-                    if (slots[i])
+                // Prefer an exact full-prompt hit: its cached prefill logits are
+                // the exact first-token distribution of the cold path. Visual
+                // prompts also require identical per-group pixel/geometry
+                // identities for every media group in the prompt.
+                for (int i = 0; i < c.batch && !fullHit; i++) {
+                    auto candidate = slotInfo(i);
+                    if (candidate.busy || candidate.retained < x.prompt || !candidate.logitsReady ||
+                        candidate.logitsLen != x.prompt)
                         continue;
-                    int reuse = std::min(x.prompt - 1, retained[i]);
                     const int *old = tokens.data() + size_t(i) * c.context;
                     int j = 0;
-                    while (j < reuse && old[j] == dst[j])
+                    while (j < x.prompt && old[j] == dst[j])
                         ++j;
-                    if (!layout.reusable(retained[i], j))
-                        j = 0;
-                    if (j > x.cached || (j == x.cached && retained[i] < least)) {
+                    if (mediaid::matchesPrefix(slotMedia[i], media.trail, features) &&
+                        admission::fullHit(candidate, x.prompt, j,
+                                           layout.reusable(ringEnd[i], x.prompt))) {
                         slot = i;
-                        x.cached = j;
-                        least = retained[i];
+                        x.cached = x.prompt;
+                        fullHit = true;
+                    }
+                }
+                if (!fullHit) {
+                    // Partial reuse is limited to complete prefill chunks from a
+                    // request whose KV was produced by full-chunk prefill. This
+                    // keeps suffix chunking identical to a cold full prefill.
+                    // Visual prompts additionally clamp the boundary to tokens
+                    // whose media groups match the cached request.
+                    for (int i = 0; i < c.batch; i++) {
+                        auto candidate = slotInfo(i);
+                        if (candidate.busy)
+                            continue;
+                        int reuse = std::min(x.prompt - 1, candidate.retained);
+                        const int *old = tokens.data() + size_t(i) * c.context;
+                        int j = 0;
+                        while (j < reuse && old[j] == dst[j])
+                            ++j;
+                        int jj = admission::partialBoundary(candidate, x.prompt, j, c.chunk);
+                        if (!layout.reusable(ringEnd[i], jj))
+                            jj = 0;
+                        if (jj > 0) {
+                            int featuresInPrefix = mediaid::countFeatureTokens(dst, jj);
+                            int allowed = mediaid::safeFeaturePrefix(slotMedia[i], media.trail,
+                                                                     featuresInPrefix);
+                            if (allowed < featuresInPrefix) {
+                                int pos = mediaid::featureTokenPosition(dst, jj, allowed);
+                                jj = std::min(jj, (pos / c.chunk) * c.chunk);
+                                if (!layout.reusable(ringEnd[i], jj))
+                                    jj = 0;
+                            }
+                        }
+                        if (jj > 0 && admission::preferPartial(candidate, jj, slotInfo(slot), x.cached)) {
+                            slot = i;
+                            x.cached = jj;
+                        }
                     }
                 }
             }
+            if (!x.cached)
+                ringEnd[slot] = 0;
             x.slot = slot;
             slots[slot] = &x;
+            slotStamp[slot] = ++slotClock;
             x.active = true;
-            if (x.cached < 0 || x.cached >= x.prompt) {
+            if (x.cached < 0 || x.cached > x.prompt) {
                 release(x);
                 return;
             }
-            x.offset = x.cached;
-            retained[slot] = 0;
             std::copy_n(dst, x.prompt, tokens.data() + size_t(slot) * c.context);
             x.channel = prompt.view().ends_with(message) ? Answer : Recipient;
             x.stream = flag(doc, "stream");
             x.usage = flag(field(doc, "stream_options"), "include_usage");
             if (x.stream)
                 x.out.add(streamHeaders);
+            if (fullHit) {
+                engine.resetHistory(slot);
+                retained[slot] = x.prompt;
+                x.offset = x.cached;
+                x.phase = Decode;
+                emit(x, sampleFirst(slotLogits.data() + size_t(slot) * Vocab, x.sampler));
+                return;
+            }
+            x.offset = x.cached;
+            retained[slot] = 0;
+            slotLogitsReady[slot] = false;
+            slotLogitsLen[slot] = 0;
+            slotExactPrefix[slot] = 0;
+            slotVisual[slot] = x.visual;
+            if (c.prefix) {
+                if (x.visual)
+                    slotMedia[slot] = media.trail;
+                else
+                    slotMedia[slot].clear();
+            }
+            // The suffix prefill starts at the cached chunk boundary; feature
+            // indices must continue at the global patch/video ordinal. Images
+            // were decoded into media.slot (the initial victim), so move the
+            // suffix feature rows when the prefix hit another slot.
+            x.feature = mediaid::countFeatureTokens(dst, x.cached);
+            if (x.visual && slot != media.slot && media.used > x.feature)
+                engine.copyMediaFeatures(slot, media.slot, x.feature, media.used - x.feature);
             x.phase = Prefill;
             return;
         } else {
@@ -561,6 +681,15 @@ struct Server {
             }
         return rc > 0;
     }
+    int appendRows(Client &x, int m) {
+        const int *src = tokens.data() + size_t(x.slot) * c.context;
+        while (m < c.chunk && x.offset < x.prompt) {
+            int pos = x.offset++;
+            int feature = mediaid::isFeatureToken(src[pos]) ? x.feature++ : -1;
+            rows[m++] = {src[pos], x.slot, pos, feature};
+        }
+        return m;
+    }
     void run() {
         Row anchors[MaxBatch];
         Step steps[MaxBatch];
@@ -615,17 +744,38 @@ struct Server {
                         flush(x, Clock::now());
                 }
             }
+            // Prefix entries must be reproducible when replaying the suffix
+            // with a different set of active clients. Keep their chunk boundaries
+            // independent. Without caching, retain the batched GPU sampling path.
+            if (c.prefix) {
+                for (auto *owner : slots) {
+                    if (!owner || owner->phase != Prefill)
+                        continue;
+                    int m = appendRows(*owner, 0);
+                    const bool finish = owner->offset == owner->prompt;
+                    engine.forward(rows.data(), m, finish ? 1 : 0, finish ? prefillLogits.data() : nullptr,
+                                   nullptr, true);
+                    if (finish) {
+                        const int slot = owner->slot;
+                        if (owner->cacheVisual) {
+                            std::copy_n(prefillLogits.data(), Vocab, slotLogits.data() + size_t(slot) * Vocab);
+                            slotLogitsReady[slot] = true;
+                            slotLogitsLen[slot] = owner->prompt;
+                            slotExactPrefix[slot] = owner->prompt / c.chunk * c.chunk;
+                        }
+                        owner->phase = Decode;
+                        emit(*owner, sampleFirst(prefillLogits.data(), owner->sampler));
+                    }
+                    break;
+                }
+                continue;
+            }
             int m = 0;
             n = 0;
             bool needsOutput = false;
             for (auto x : slots)
                 if (x && x->phase == Prefill && m < c.chunk) {
-                    int *src = tokens.data() + size_t(x->slot) * c.context;
-                    while (m < c.chunk && x->offset < x->prompt) {
-                        int pos = x->offset++;
-                        int feature = (src[pos] == 200092 || src[pos] == 200091) ? x->feature++ : -1;
-                        rows[m++] = {src[pos], x->slot, pos, feature};
-                    }
+                    m = appendRows(*x, m);
                     // Incomplete prompts must not advance a request's random stream.
                     bool finished = x->offset == x->prompt;
                     needsOutput |= finished;

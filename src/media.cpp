@@ -39,7 +39,7 @@ struct Process {
         }
         close(pipefd[1]);
         char *env[] = {nullptr};
-        int rc = posix_spawn(&pid, args[0], &owner.actions, nullptr, const_cast<char **>(args), env);
+        int rc = posix_spawnp(&pid, args[0], &owner.actions, nullptr, const_cast<char **>(args), env);
         // Drop the write endpoint, retaining the descriptor number for reuse.
         if (dup3(owner.fd, owner.outputFd, O_CLOEXEC) < 0)
             return false;
@@ -118,8 +118,10 @@ void grid(int h, int w, int limit, int &rows, int &cols) {
     }
 }
 constexpr const char *formats = "png_pipe,jpeg_pipe,bmp_pipe,webp_pipe,gif,mov,matroska,webm,avi";
+
 } // namespace
-Media::Media(Engine &e, int budget) : engine(e), cap(budget) {
+Media::Media(Engine &e, int budget, int perImage) : engine(e), cap(budget),
+    imageTokens(std::clamp(perImage, 1, MaxImageTokens)) {
     if (cap) {
         fd = memfd_create("fastmuse-media", MFD_CLOEXEC);
         if (fd < 0)
@@ -157,7 +159,7 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
     } input{local ? open(source.data(), O_RDONLY | O_CLOEXEC) : fd, local};
     if (input.fd < 0)
         return false;
-    const char *probe[] = {"/usr/bin/ffprobe",
+    const char *probe[] = {access("/usr/bin/ffprobe", X_OK) == 0 ? "/usr/bin/ffprobe" : "ffprobe",
                            "-v",
                            "error",
                            "-protocol_whitelist",
@@ -182,7 +184,9 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
     if (values < 2 || height <= 0 || width <= 0 || width > 32768 || height > 32768)
         return false;
     int rows = 0, cols = 0;
-    grid(height, width, video ? 144 : 4096, rows, cols);
+    // Per-image grid cap is independent of the total per-request media budget.
+    // Default 4096 matches the model processor's max_image_tokens.
+    grid(height, width, video ? 144 : imageTokens, rows, cols);
     double fps = num > 0 && den > 0 ? double(num) / den : 24;
     int count = 1;
     if (video) {
@@ -204,7 +208,7 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
     }
     snprintf(filter + length, sizeof(filter) - length, "scale=%d:%d:flags=lanczos", cols * 28, rows * 28);
     snprintf(limit, sizeof(limit), "%d", count);
-    const char *args[] = {"/usr/bin/ffmpeg",
+    const char *args[] = {access("/usr/bin/ffmpeg", X_OK) == 0 ? "/usr/bin/ffmpeg" : "ffmpeg",
                           "-v",
                           "error",
                           "-nostdin",
@@ -235,6 +239,8 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
         return false;
     size_t bytes = size_t(rows) * cols * 28 * 28 * 3;
     p.add(video ? "<|vid_start|>" : "<|image_start|>");
+    mediaid::PairHash pairHashes[mediaid::MaxVideoPairs];
+    int pairCount = 0;
     for (int i = 0; i < count; i += 2) {
         if (decoder.read(rgb.get(), bytes) != bytes)
             return false;
@@ -242,6 +248,11 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
             memcpy(rgb.get() + bytes, rgb.get(), bytes);
         else if (decoder.read(rgb.get() + bytes, bytes) != bytes)
             return false;
+        if (pairCount >= mediaid::MaxVideoPairs)
+            return false;
+        // Pixel/geometry hash feeds both the engine's feature decode and the
+        // multimodal prefix identity; order is mixed into the group digest.
+        pairHashes[pairCount++] = mediaid::hashMediaPair(rgb.get(), rows * 28, cols * 28, 2);
         engine.image(slot, used, rgb.get(), rows * 28, cols * 28);
         used += rows * cols;
         if (video) {
@@ -255,6 +266,9 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
             p.add(video ? "<|video|>" : "<|patch|>");
     }
     p.add(video ? "<|vid_end|>" : "<|image_end|>");
+    auto digest = mediaid::makeGroupDigest(video, rows, cols, count, pairHashes,
+                                           video ? idx : nullptr);
+    trail.add(digest, used);
     return !p.bad;
 }
 } // namespace fastmuse::http

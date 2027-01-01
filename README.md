@@ -87,7 +87,7 @@ D15=/data/models/Muse-Glimmer-1.5-30B-assistant
 
 主模型每 256 个权重使用一组原始 4 位编码、FP16 缩放和 FP16 小数偏移。所有投影输入按 token 动态量化到 INT8，包括词表投影。SM75 及以上使用 INT8 Tensor Core。SM70 在超过 64 行的预填充中用 FP16 Tensor Core 计算分组整数点积，INT4 编码和 INT8 激活都能由 FP16 精确表示，累加使用 FP32。小批次继续使用 DP4A。草稿保留 BF16 激活。SM80 及以上直接读取打包的草稿权重，SM70 和 SM75 加载时将草稿展开为一份 BF16 权重。每个矩阵在每张卡上仅存放本卡负责的部分。启用双向 P2P 时，双卡按注意力头切分目标和草稿 KV，按输出通道切分主要投影和词表头。SM70、75 的 INT4 整步图回放最多覆盖 16 行，更大批次直接执行。
 
-INT4 草稿的五层注意力均使用 2048 个 token 的滑窗。顺序预填充时，引擎按请求跳过分块内最后 2048 行之前的草稿 KV 投影，主模型仍处理所有行。如果裁剪会改变短尾块的浮点累加顺序，则保留相应行。启用 `--prefix` 时保留整块草稿计算。C++ 调用方如需回到提示词中间复用前缀，请设置 `Config::prefix = true`，并遵守缓存的可复用范围。
+INT4 草稿的五层注意力均使用 2048 个 token 的滑窗。顺序预填充时，引擎按请求跳过分块内最后 2048 行之前的草稿 KV 投影，主模型仍处理所有行。如果裁剪会改变短尾块的浮点累加顺序，则保留相应行。启用前缀缓存时保留整块草稿计算。C++ 调用方如需回到提示词中间复用前缀，请设置 `Config::prefix = true`，并遵守缓存的可复用范围。
 
 13 层全局 KV 按官方配方每 32 个元素做一次 fractional Q4 量化和反量化，再写入现有的 16 位缓存。39 层滑窗 KV 不经过该量化。当前版本需要按 16 位 KV 估算显存。
 
@@ -196,10 +196,11 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 独立请求共用一次前向计算，各自维护 KV、采样状态与停止条件。每轮先解码并尝试发送已生成的流式事件，再处理一块待预填充输入。长输入与流式请求同时运行时，调小 `--chunk` 可缩短输出停顿，但会降低预填充吞吐。断开连接会释放槽位。满载返回 HTTP 503。
 - 支持 SSE、用量统计、ATEM 工具调用、`reasoning_content` 和 `seed`。HTTP 与 CLI 聊天从主模型 `generation_config.json` 或 GGUF 的 `general.sampling.*` 读取参数，缺失时按 `temperature=1`、`top_p=0.95`、`top_k=64` 补齐。`do_sample=false` 默认贪心。HTTP 请求逐项覆盖默认值，显式 `temperature=0` 使用贪心，`top_k=0` 关闭 top-k 截断。
 - HTTP 的 `reasoning_effort` 支持 none、low、medium、high。Glimmer 1.5 还支持 xhigh，默认 xhigh，四档思考强度依次为 8、32、256、512。旧模板默认 high。none 或 `enable_thinking=false` 沿用直接回答模式。1.5 未指定输出上限时最多生成 8192 个 token，并按剩余上下文截短。思考也占用输出预算，可查看 `finish_reason` 区分自然结束和长度截断。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
-- `--prefix` 在空闲槽位中寻找可安全读取的最长文本前缀，至少重算最后一个提示 token。默认关闭。启用后同一服务实例会保留其他请求的前缀，适用于可信的本地会话。媒体请求不复用前缀。
+- 启用 `--prefix` 后，同一进程的空闲槽位可以跨请求复用 KV。相同提示完整命中时，用缓存的首 token logits 按本次采样参数重新采样。部分命中只复用滑窗内仍有效的完整预填充分块，不足一块的后缀重新计算。
+- 图片和视频的前缀匹配还会核对送入视觉塔的像素、尺寸与帧顺序。相同占位符对应的图片发生变化时，只能复用变化之前的安全前缀。启用媒体和前缀缓存后，视觉特征按槽位保存在映射主存中，另缓存最近两组帧对的投影结果。
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
-- 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。 可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
-- 图像和视频需要 `/usr/bin/ffmpeg` 与 `/usr/bin/ffprobe`。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
+- 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
+- 图像和视频需要 `ffmpeg` 和 `ffprobe`，优先使用 `/usr/bin` 下的程序，找不到时查找 `PATH`。单图上限可用 `--image-tokens` 调整，默认 4096，还受每路媒体预算限制。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 - SM75 双卡启用直接 TP 且支持双向 P2P 时，原生 BF16 视觉塔默认按注意力头和投影输出行并行计算。每行点积的累加顺序保持不变。可设置 `FASTMUSE_VISION_TP=0` 关闭。INT4、NVFP4、GGUF 以及不满足条件的设备继续用单卡编码。
 
 ## 执行与内存
