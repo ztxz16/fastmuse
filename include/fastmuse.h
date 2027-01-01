@@ -20,6 +20,9 @@ struct Config {
     bool hostEmbedding = false; // Keep single-GPU GGUF input embeddings in mapped host memory.
     bool hostDraft = false; // Offload large GGUF draft projections to pinned memory.
     bool ggufA8 = true; // Allow INT8 inputs for eligible CUDA GGUF projections (target or draft).
+    // Server budget in MiB for pinned KV snapshots, token IDs and logits.
+    // Zero disables host snapshots. The CLI resolves the automatic budget.
+    uint64_t cacheRamMiB = 0;
 };
 struct Row {
     int id, slot, pos, feature = -1;
@@ -58,6 +61,13 @@ class Engine {
     // Reset speculative draft history for one slot (used when a cached-prefill
     // request skips forward).
     void resetHistory(int slot);
+    // Text snapshots contain committed KV on all ranks, followed by the draft KV.
+    // Save and load require a pinned buffer of at least prefixSnapshotBytes(tokens) bytes.
+    size_t prefixSnapshotBytes(int tokens) const;
+    void *pinHost(size_t bytes) const;
+    void unpinHost(void *host) const;
+    bool prefixSnapshotSave(int slot, int tokens, void *host) const;
+    bool prefixSnapshotLoad(int slot, int tokens, const void *host) const;
     // One previously emitted token (anchor) per slot. The caller advances
     // each cursor by its own Step::count and may independently stop any slot.
     // Returns the chosen width including the anchor (1 for ordinary decode).

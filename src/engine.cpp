@@ -213,6 +213,7 @@ struct Engine::Impl {
     void planCache(Allocation &pool, Layer &l, int i, int channels) {
         l.cap = localLayer(i) ? layout.localKv : config.context;
         l.fp8 = config.fp8Kv && !localLayer(i);
+        l.channels = channels;
         size_t elements = size_t(config.batch) * l.cap * channels;
         l.cache = pool.take<B>(elements * (l.fp8 ? 1 : 2));
     }
@@ -680,6 +681,92 @@ struct Engine::Impl {
         const Row *prompt = n > count && n <= config.context ? host.rows : nullptr;
         return warmStep(capture ? &plans[n].graphs[0] : nullptr, [&] { target(d, n, count, {prompt}); });
     }
+    // Snapshot layout for each rank: every target layer's K then V rows followed by every draft
+    // layer's rows, where only rows < min(tokens, cap) are copied. Local and
+    // draft caches hold the ring rows; global KV rows need the full prefix. No
+    // arithmetic is shared with inference; these helpers only move bytes.
+    template <class F>
+    size_t eachPrefixSlice(int slot, int tokens, F &&f) const {
+        size_t offset = 0;
+        auto visit = [&](const Device &r, bool peerRank) {
+            for (int i = 0; i < L; i++) {
+                const auto &l = r.model.layer[i];
+                if (!l.cache || l.channels <= 0 || l.cap <= 0)
+                    continue;
+                int rows = std::min(tokens, l.cap);
+                if (rows <= 0)
+                    continue;
+                size_t elem = l.fp8 ? 1 : 2;
+                size_t rowBytes = size_t(l.channels) * elem;
+                size_t cacheBytes = size_t(config.batch) * l.cap * rowBytes;
+                size_t slotOffset = size_t(slot) * l.cap * rowBytes;
+                const char *base = reinterpret_cast<const char *>(l.cache);
+                for (int kv = 0; kv < 2; kv++) {
+                    size_t bytes = size_t(rows) * rowBytes;
+                    f(offset, base + kv * cacheBytes + slotOffset, bytes, r);
+                    offset += bytes;
+                }
+            }
+            int width = (peerRank || d.sent) ? DraftKV : 2 * DraftKV;
+            for (int i = 0; i < DraftLayers; i++) {
+                const auto &l = r.draft.layers[i];
+                if (!l.cache || r.draft.capacity <= 0)
+                    continue;
+                int rows = std::min(tokens, r.draft.capacity);
+                if (rows <= 0)
+                    continue;
+                size_t rowBytes = size_t(width) * sizeof(B);
+                size_t bytes = size_t(rows) * rowBytes;
+                const char *src = reinterpret_cast<const char *>(l.cache) +
+                                  size_t(slot) * r.draft.capacity * rowBytes;
+                f(offset, src, bytes, r);
+                offset += bytes;
+            }
+        };
+        visit(d, false);
+        if (d.sent)
+            visit(peer, true);
+        return offset;
+    }
+    size_t prefixBytes(int tokens) const {
+        if (config.cpu || FASTMUSE_SM == 70 || tokens <= 0 || tokens > config.context)
+            return 0;
+        return eachPrefixSlice(0, tokens, [](size_t, const char *, size_t, const Device &) {});
+    }
+    bool prefixTransfer(int slot, int tokens, void *host, bool save) const {
+        if (config.cpu || FASTMUSE_SM == 70 || !host || tokens <= 0 || tokens > config.context ||
+            slot < 0 || slot >= config.batch)
+            return false;
+        bool ok = true;
+        int current = -1;
+        auto *base = static_cast<char *>(host);
+        eachPrefixSlice(slot, tokens, [&](size_t offset, const char *src, size_t bytes, const Device &r) {
+            if (!ok)
+                return;
+            if (current != r.device) {
+                current = r.device;
+                if (cudaSetDevice(current) != cudaSuccess) {
+                    ok = false;
+                    return;
+                }
+            }
+            ok = (save ? cudaMemcpyAsync(base + offset, src, bytes, cudaMemcpyDeviceToHost, r.stream)
+                       : cudaMemcpyAsync(const_cast<char *>(src), base + offset, bytes, cudaMemcpyHostToDevice,
+                                         r.stream)) == cudaSuccess;
+        });
+        // Drain both streams even after a failed copy. The host block may be
+        // recycled by the very next admission. Always return to the main rank.
+        auto drain = [&](const Device &r) {
+            if (cudaSetDevice(r.device) != cudaSuccess || cudaStreamSynchronize(r.stream) != cudaSuccess)
+                ok = false;
+        };
+        if (d.sent)
+            drain(peer);
+        drain(d);
+        if (!ok)
+            cudaGetLastError();
+        return ok;
+    }
 };
 Engine::Engine(const Config &c) : p(std::make_unique<Impl>()) {
     p->init(c);
@@ -898,6 +985,34 @@ const Result *Engine::forward(const Row *rows, int n, int count, float *logits, 
 void Engine::resetHistory(int slot) {
     if (p->config.adaptiveDraft && slot >= 0 && slot < MaxBatch)
         p->history[slot].reset();
+}
+
+size_t Engine::prefixSnapshotBytes(int tokens) const {
+    return p->prefixBytes(tokens);
+}
+
+void *Engine::pinHost(size_t bytes) const {
+    if (p->config.cpu || bytes == 0)
+        return nullptr;
+    void *host = nullptr;
+    if (cudaHostAlloc(&host, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return host;
+}
+
+void Engine::unpinHost(void *host) const {
+    if (host && cudaFreeHost(host) != cudaSuccess)
+        cudaGetLastError();
+}
+
+bool Engine::prefixSnapshotSave(int slot, int tokens, void *host) const {
+    return p->prefixTransfer(slot, tokens, host, true);
+}
+
+bool Engine::prefixSnapshotLoad(int slot, int tokens, const void *host) const {
+    return p->prefixTransfer(slot, tokens, const_cast<void *>(host), false);
 }
 
 const Result *Engine::Impl::forward(const Row *rows, int n, int count, float *logits, Sampling **sampling,

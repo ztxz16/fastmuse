@@ -1,12 +1,15 @@
 #include "fastmuse.h"
 #include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
+#include "cache_config.h"
 #include "chat.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <charconv>
+#include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -23,12 +26,59 @@ int number(std::string_view text, int lo, int hi) {
         throw std::runtime_error("Invalid numeric option");
     return n;
 }
+int64_t availableHostMiB() {
+    int64_t available = fhlaunch::cli::availableHost();
+#ifdef __linux__
+    // MemAvailable may refer to the host. Honor lower cgroup v2 limits,
+    // including a parent slice when running under systemd.
+    const std::filesystem::path root("/sys/fs/cgroup");
+    auto dir = root;
+    std::string line;
+    std::ifstream groups("/proc/self/cgroup");
+    while (std::getline(groups, line))
+        if (line.starts_with("0::/")) {
+            dir /= std::filesystem::path(line.substr(3)).lexically_normal().relative_path();
+            break;
+        }
+    for (;;) {
+        uint64_t limit, used;
+        if (std::ifstream(dir / "memory.max") >> limit && std::ifstream(dir / "memory.current") >> used) {
+            const auto freeMiB = (limit - std::min(limit, used)) / cachecfg::BytesPerMiB;
+            available = std::min(available, int64_t(freeMiB) - 2048);
+        }
+        if (dir == root)
+            break;
+        dir = dir.parent_path();
+    }
+#endif
+    return std::max<int64_t>(0, available);
+}
+
+void configureCache(Config &c, bool server, std::optional<bool> prefix, std::optional<uint64_t> ram) {
+    c.prefix = prefix.value_or(false);
+    c.cacheRamMiB = ram.value_or(0);
+    if (c.cacheRamMiB && !c.prefix)
+        throw std::runtime_error("--cache-ram requires --prefix");
+    if (c.cacheRamMiB && (!server || c.cpu))
+        throw std::runtime_error("--cache-ram requires a CUDA server");
+    if (c.cacheRamMiB && FASTMUSE_SM == 70)
+        throw std::runtime_error("--cache-ram does not support the tiled SM70 KV layout");
+    if (!c.prefix || (!c.cacheRamMiB && !c.media))
+        return;
+    const int64_t available = availableHostMiB();
+    const uint64_t features = (uint64_t(c.media) * c.batch + 2ull * std::min(c.media, c.imageTokens)) * H * 2;
+    const int64_t mediaMiB = (features + cachecfg::BytesPerMiB - 1) / cachecfg::BytesPerMiB;
+    if (c.cacheRamMiB + mediaMiB > uint64_t(available))
+        throw std::runtime_error("Insufficient host memory for --cache-ram and --media");
+}
+
 void usage() {
     puts("fastmuse MODEL [--prompt TEXT | --prompt-file FILE] [--chat [--greedy]] [--tokens N]\n"
          "    [--batch N] [--chunk N]\n"
          "    [--draft MODEL] [--lookahead 1..15|auto|auto:N] [--context N] [--kv-cache-dtype auto|fp8] [--threads N]\n"
          "    [--device N] [--tp SECOND_DEVICE | --cpu]\n"
-         "    [--path-stats] [--no-graph] [--full-kv] [--prefix] [--no-eos] [--ids] [--host-embedding] [--host-draft]\n"
+         "    [--path-stats] [--no-graph] [--full-kv] [--no-eos] [--ids] [--host-embedding] [--host-draft]\n"
+         "    [--prefix | --no-prefix] [--cache-ram MiB]  Pinned host snapshots (default 0)\n"
          "    [--gguf-a8 | --no-gguf-a8]  INT8 activations for eligible GGUF projections (default on)\n"
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] [--image-tokens N] "
@@ -47,6 +97,8 @@ int main(int argc, char **argv) try {
     if (launch.prepare<fhlaunch::Muse>(argc, argv))
         return 0;
     Config c;
+    std::optional<bool> prefix;
+    std::optional<uint64_t> cacheRam;
     c.model = argv[1];
     std::string prompt = "Write a Python function for the nth Fibonacci number.\n\ndef fib(n):\n";
     const char *promptFile = nullptr;
@@ -82,9 +134,14 @@ int main(int argc, char **argv) try {
         else if (flag == "--prompt") {
             prompt = next();
             hasPrompt = true;
-        } else if (flag == "--prefix")
-            c.prefix = true;
-        else if (flag == "--cpu")
+        } else if (flag == "--prefix" || flag == "--no-prefix")
+            prefix = flag == "--prefix";
+        else if (flag == "--cache-ram") {
+            std::string_view value = next();
+            cacheRam = cachecfg::parseCacheRamMiB(value);
+            if (!cacheRam)
+                throw std::runtime_error("Invalid --cache-ram (expected a non-negative integer MiB)");
+        } else if (flag == "--cpu")
             c.cpu = true;
         else if (flag == "--tp")
             c.peer = number(next(), 0, 63);
@@ -146,6 +203,7 @@ int main(int argc, char **argv) try {
 #endif
     if (greedy && (!chat || port))
         throw std::runtime_error("--greedy requires CLI chat");
+    configureCache(c, port != 0, prefix, cacheRam);
     if (promptFile) {
         if (hasPrompt || port)
             throw std::runtime_error("--prompt-file cannot be combined with --prompt or --serve");

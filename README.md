@@ -198,6 +198,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - HTTP 的 `reasoning_effort` 支持 none、low、medium、high。Glimmer 1.5 还支持 xhigh，默认 xhigh，四档思考强度依次为 8、32、256、512。旧模板默认 high。none 或 `enable_thinking=false` 沿用直接回答模式。1.5 未指定输出上限时最多生成 8192 个 token，并按剩余上下文截短。思考也占用输出预算，可查看 `finish_reason` 区分自然结束和长度截断。实现了常用消息模板子集，未覆盖完整 OpenAI API 或任意 Jinja 模板。
 - 启用 `--prefix` 后，同一进程的空闲槽位可以跨请求复用 KV。相同提示完整命中时，用缓存的首 token logits 按本次采样参数重新采样。部分命中只复用滑窗内仍有效的完整预填充分块，不足一块的后缀重新计算。
 - 图片和视频的前缀匹配还会核对送入视觉塔的像素、尺寸与帧顺序。相同占位符对应的图片发生变化时，只能复用变化之前的安全前缀。启用媒体和前缀缓存后，视觉特征按槽位保存在映射主存中，另缓存最近两组帧对的投影结果。
+- SM75 及以上的 CUDA 服务开启前缀缓存后，可用 `--cache-ram N` 预留 N MiB，默认 0。它用锁页主存保存被替换的文本前缀、目标和草稿 KV 及首 token logits。命中主存时需回传 KV，单请求上下文上限保持不变。原槽位内完整命中或直接续写已有前缀时，不需要另存快照。
 - 纯文本请求的字节上限为 `max(1 MiB, 16 × context 字节)`，1M 窗口下为 16 MiB，包含请求头。开启媒体时固定为 16 MiB。长输入会增加首个 token 的等待时间，请相应调大客户端超时。
 - 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。可对启用 `--media 320 --prefix --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
 - 图像和视频需要 `ffmpeg` 和 `ffprobe`，优先使用 `/usr/bin` 下的程序，找不到时查找 `PATH`。单图上限可用 `--image-tokens` 调整，默认 4096，还受每路媒体预算限制。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。

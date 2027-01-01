@@ -1,5 +1,7 @@
 #include "layout.h"
 #include "admission.h"
+#include "prefix_cache.h"
+#include "cache_config.h"
 #include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include "chat.h"
 #include "sampling.h"
@@ -8,6 +10,7 @@
 #include "http_socket.h"
 #include <csignal>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace fastmuse::http {
@@ -211,6 +214,14 @@ struct Server {
     std::unique_ptr<char[]> scratch{new char[18 * MiB]};
     Buffer prompt, args, calls;
     Client *slots[MaxBatch]{};
+    // Allocate metadata before seal(). KV snapshots, token keys and first-token
+    // logits share one bounded pool of pinned memory.
+    std::unique_ptr<prefixcache::Entry[]> spillEntries;
+    std::unique_ptr<int[]> spillActive, spillPosition, spillFreeList;
+    std::unique_ptr<spillpool::Entry[]> spillSorted;
+    void *spillPool = nullptr;
+    size_t spillBudget = 0;
+    prefixcache::PrefixCache cache;
     Server(Config cfg, Tokenizer &t, View name)
         : c(cfg), codec(t), engine(cfg), media(engine, c.media, c.imageTokens), names(splitModelNames(name)),
           model(names.front()), clients(httpClients(c.batch)),
@@ -235,10 +246,81 @@ struct Server {
         slotLogits.resize(size_t(c.batch) * Vocab);
         sampleWork.resize(Vocab);
         slotMedia.reset(new mediaid::Trail[c.batch]);
+        if (c.cacheRamMiB > 0) {
+            auto bytes = cachecfg::cacheRamBytes(c.cacheRamMiB);
+            if (!bytes)
+                throw std::runtime_error("cache-ram MiB exceeds the byte-budget arithmetic range");
+            spillBudget = *bytes;
+            size_t minSnapshot = engine.prefixSnapshotBytes(1);
+            size_t minEntry = minSnapshot > SIZE_MAX - sizeof(int) ? 0 : minSnapshot + sizeof(int);
+            size_t capacity = spillpool::capacity(spillBudget, minEntry);
+            if (minSnapshot == 0 || capacity == 0) {
+                fprintf(stderr, "host snapshots disabled: invalid cache-ram capacity\n");
+                spillBudget = 0;
+            } else if (capacity > size_t(std::numeric_limits<int>::max())) {
+                // Structural descriptor limit, not a budget policy: PrefixCache
+                // stores entry indices and positions as int. Refuse explicitly
+                // rather than truncating or silently disabling a representable
+                // byte budget.
+                throw std::runtime_error("cache-ram budget exceeds prefix cache int descriptor index range");
+            } else {
+                // These allocations must happen before seal(): handle() and
+                // spillStore() must never allocate after warmup. Allocate the
+                // descriptor/scratch arrays before pinning so a failed
+                // metadata allocation never leaves a pinned pool behind.
+                spillEntries.reset(new prefixcache::Entry[capacity]);
+                spillActive.reset(new int[capacity]);
+                spillPosition.reset(new int[capacity]);
+                spillFreeList.reset(new int[capacity]);
+                spillSorted.reset(new spillpool::Entry[capacity]);
+                spillPool = engine.pinHost(spillBudget);
+                if (!spillPool) {
+                    fprintf(stderr, "host snapshots disabled: pinned host allocation failed\n");
+                    spillBudget = 0;
+                    spillEntries.reset();
+                    spillActive.reset();
+                    spillPosition.reset();
+                    spillFreeList.reset();
+                    spillSorted.reset();
+                } else {
+                    cache.init(static_cast<char *>(spillPool), spillBudget, spillEntries.get(),
+                               int(capacity), spillActive.get(), spillPosition.get(),
+                               spillFreeList.get(), spillSorted.get());
+                }
+            }
+        }
     }
     admission::SlotInfo slotInfo(int i) const {
         return {slots[i] != nullptr, slotLogitsReady[i], retained[i], slotLogitsLen[i],
                 slotExactPrefix[i], slotStamp[i], slotVisual[i]};
+    }
+    // Copy a slot's reusable prefix (KV rows + token key + first-token logits)
+    // into the pinned host pool before the slot is overwritten. Returns false
+    // when cache-ram is disabled, the entry exceeds the budget, or a save/copy
+    // fails; a failed save never modifies the slot. No allocation happens here:
+    // see tests/prefix_alloc_guard.cpp.
+    bool spillStore(int index, int exclude) {
+        if (!c.prefix || spillBudget == 0 || !cache.enabled() || index < 0 || index >= c.batch ||
+            retained[index] <= 0 || slotVisual[index])
+            return false;
+        int kvRows = std::max(slotLogitsReady[index] ? slotLogitsLen[index] : 0, slotExactPrefix[index]);
+        if (kvRows <= 0 || kvRows > c.context || !Layout(c).reusable(ringEnd[index], kvRows))
+            return false;
+        size_t kvBytes = engine.prefixSnapshotBytes(kvRows);
+        if (kvBytes == 0)
+            return false;
+        prefixcache::StoreRequest req;
+        req.tokens = tokens.data() + size_t(index) * c.context;
+        req.logits = slotLogitsReady[index] ? slotLogits.data() + size_t(index) * Vocab : nullptr;
+        req.tokenCount = kvRows;
+        req.kvRows = kvRows;
+        req.retained = ringEnd[index];
+        req.exactPrefix = slotExactPrefix[index];
+        req.logitsLen = slotLogitsLen[index];
+        req.logitsReady = slotLogitsReady[index];
+        req.exclude = exclude;
+        return cache.store(req, kvBytes,
+                           [&](int rows, void *dst) { return engine.prefixSnapshotSave(index, rows, dst); });
     }
     int sampleFirst(const float *scores, Sampling &sampler) {
         if (sampler.temperature <= 0.f)
@@ -248,6 +330,9 @@ struct Server {
         return sample(sampler, sampleWork.data(), Vocab);
     }
     ~Server() {
+        if (spillPool)
+            engine.unpinHost(spillPool);
+        spillPool = nullptr;
         if (listener != net::invalid)
             net::close(listener);
     }
@@ -361,7 +446,18 @@ struct Server {
                                   c.batch,    c.prefix, false,
                                   false,      false,    c.draft ? "dflash2" : "off", c.media > 0};
             x.out.add(jsonHeaders);
-            x.out.add(snapshot.render(profile, meter, path != "GET /metrics", metrics));
+            View rendered = snapshot.render(profile, meter, path != "GET /metrics", metrics);
+            char cacheJson[1024];
+            const size_t cacheLen = path == "GET /metrics" && c.cacheRamMiB
+                                        ? cache.formatStats(cacheJson, sizeof(cacheJson)) : 0;
+            if (cacheLen && !rendered.empty() && rendered.back() == '}') {
+                x.out.add(rendered.substr(0, rendered.size() - 1));
+                x.out.add(",\"cache_ram\":{");
+                x.out.add(View(cacheJson, cacheLen));
+                x.out.add("}}");
+            } else {
+                x.out.add(rendered);
+            }
         } else if (path == "POST /v1/chat/completions") {
             Arena mem{scratch.get(), 0, 8 * MiB};
             Doc doc(&mem, 1024, &mem);
@@ -410,7 +506,12 @@ struct Server {
             std::array<admission::SlotInfo, MaxBatch> info{};
             for (int i = 0; i < c.batch; i++)
                 info[i] = slotInfo(i);
-            int slot = admission::pickVictim(info.data(), c.batch, slotClock, 0);
+            // With cache-ram enabled an evicted prefix is recoverable, so prefer
+            // a cold (or empty) victim over a hot one; without cache-ram keep
+            // the frozen length-first capacity policy bit-for-bit.
+            int victim = admission::pickVictim(info.data(), c.batch, slotClock,
+                                               spillBudget > 0 && c.prefix ? 2 : 0);
+            int slot = victim;
             if (slot < 0) {
                 meter.begin(c.batch);
                 x.error(503);
@@ -444,6 +545,7 @@ struct Server {
             x.visual = media.used > 0;
             x.cacheVisual = !x.visual || !media.trail.overflow;
             bool fullHit = false;
+            bool skipSnapshot = false;
             if (c.prefix && x.cacheVisual) {
                 const Layout layout(c);
                 // Prefer an exact full-prompt hit: its cached prefill logits are
@@ -499,10 +601,86 @@ struct Server {
                         if (jj > 0 && admission::preferPartial(candidate, jj, slotInfo(slot), x.cached)) {
                             slot = i;
                             x.cached = jj;
+                            skipSnapshot = admission::extendsPrompt(candidate, j);
+                        }
+                    }
+                    // Host-backed entries are consulted only after in-slot
+                    // hits/partials; a slot hit never pays a restore copy, and
+                    // a host partial only wins when it reuses strictly more.
+                    int restoreIdx = -1;
+                    int restoreCached = 0;
+                    bool restoreFull = false;
+                    if (spillBudget > 0 && cache.enabled()) {
+                        prefixcache::Match match;
+                        if (!x.visual && cache.findFull(dst, x.prompt, layout, match)) {
+                            restoreIdx = match.index;
+                            restoreCached = match.cached;
+                            restoreFull = true;
+                        } else if (cache.findPartial(dst, x.prompt, layout, c.chunk, match) &&
+                                   match.cached > x.cached &&
+                                   (!x.visual || mediaid::countFeatureTokens(dst, match.cached) == 0)) {
+                            // Host entries are text-only. A visual request may
+                            // still recover the text prefix before its first
+                            // media token, then prefill the image and suffix.
+                            restoreIdx = match.index;
+                            restoreCached = match.cached;
+                            restoreFull = false;
+                        }
+                    }
+                    if (restoreIdx >= 0) {
+                        // Restore into the idle victim slot. Preserve the
+                        // victim's own prefix first (excluding the entry being
+                        // restored) so the restore never destroys another hot
+                        // prefix when the host budget allows it.
+                        if (retained[victim] > 0)
+                            spillStore(victim, restoreIdx);
+                        // spillStore may compact and move live entries (including
+                        // the excluded restore entry) inside the pinned pool, so
+                        // re-read its metadata after that call.
+                        bool loaded = cache.restore(
+                            restoreIdx, victim, restoreFull,
+                            [&](int slot, int rows, const void *host) {
+                                return engine.prefixSnapshotLoad(slot, rows, host);
+                            });
+                        if (loaded) {
+                            skipSnapshot = true;
+                            const auto &restored = cache.at(restoreIdx);
+                            ringEnd[victim] = restored.retained;
+                            if (restoreFull) {
+                                std::memcpy(slotLogits.data() + size_t(victim) * Vocab,
+                                            static_cast<const char *>(spillPool) + restored.logitOffset,
+                                            size_t(Vocab) * sizeof(float));
+                                slotLogitsReady[victim] = true;
+                                slotLogitsLen[victim] = restored.logitsLen;
+                                slotExactPrefix[victim] = restored.exactPrefix;
+                                // Host entries are text-only; clear any stale
+                                // visual tier/media identity on the victim.
+                                slotVisual[victim] = false;
+                                slotMedia[victim].clear();
+                                slot = victim;
+                                x.cached = x.prompt;
+                                fullHit = true;
+                            } else {
+                                slot = victim;
+                                x.cached = restoreCached;
+                            }
+                        } else {
+                            // A failed restore may have partially overwritten
+                            // the victim KV: expose no stale prefix from it.
+                            retained[victim] = 0;
+                            slotLogitsReady[victim] = false;
+                            slotLogitsLen[victim] = 0;
+                            slotExactPrefix[victim] = 0;
+                            slot = victim;
+                            x.cached = 0;
+                            fullHit = false;
                         }
                     }
                 }
             }
+            // A host restore already snapshotted its own victim above.
+            if (!fullHit && !skipSnapshot && c.prefix && spillBudget > 0 && retained[slot] > 0)
+                spillStore(slot, -1);
             if (!x.cached)
                 ringEnd[slot] = 0;
             x.slot = slot;
@@ -817,7 +995,8 @@ int serve(Config c, Tokenizer &codec, int port, std::string_view model) {
     signal(SIGTERM, stop);
     if (listen(service.listener, 128))
         throw std::runtime_error("listen failed");
-    fprintf(stderr, "ready on 127.0.0.1:%d slots=%d\n", port, c.batch);
+    fprintf(stderr, "ready on 127.0.0.1:%d slots=%d prefix=%d cache_ram_mib=%zu\n",
+            port, c.batch, int(c.prefix), service.spillBudget / MiB);
     seal();
     service.run();
     unseal();

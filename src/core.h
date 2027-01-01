@@ -82,6 +82,7 @@ struct Layer {
     float *pre, *post, *ff, *out;
     B *cache;
     int cap;
+    int channels = 0; // KV channels stored per token on this rank (for snapshots)
     bool fp8 = false;
 };
 struct DraftLayer {
