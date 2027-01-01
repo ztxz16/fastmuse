@@ -579,7 +579,10 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     constexpr bool fp8 = sizeof(Cache) == 1;
     // A short append to a long prefix would launch only ceil(m/4) blocks
     // per KV head. Reuse the verifier's split-KV reduction for a single run.
-    const int pairs = m * Heads;
+    // All verification requests have the same width. Choose their reduction
+    // depth independently of the number of requests sharing this launch.
+    const int rowWidth = !batch.prompt && batch.width >= 4 && batch.width % 4 == 0 ? batch.width : m;
+    const int pairs = rowWidth * Heads;
     const bool halfOutput = Heads == 1 ? !d.w8a8 && !d.fqTarget && d.gg.target != GGLayout::Native : d.nvTarget;
     const bool splitPrompt = fp8 && batch.prompt && batch.runs <= 1 && q8GroupOffset < 0 &&
                              a.blasSpace && m >= 4 && pairs <= 256 && batch.prompt[0].pos >= 16384;
@@ -670,7 +673,7 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
     const bool longKv = !local && l.cap > 4 * Window;
     const bool wideSplit = fp8 && pairs == 4 && l.cap >= 131072;
     const bool verify = batch.width >= 4 && batch.width % 4 == 0 && a.blasSpace && q8GroupOffset < 0 &&
-                        (m <= 64 || ((d.nvTarget || (Heads == 1 && blockFp8(d))) && pairs <= 512)) &&
+                        (m <= 64 || ((d.nvTarget || (Heads == 1 && blockFp8(d))) && m * Heads <= 512)) &&
                         (pairs > 16 || (!local && pairs >= 12) || (longKv && pairs >= 8) || wideSplit);
     // The idle BLAS workspace covers 1024 (row, KV head, partition) triples.
     static_assert(1024 * 16 * (D + 2) * sizeof(float) <= BlasBytes);
@@ -695,15 +698,13 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
         else
             splits = pairs <= 64 ? 8 : pairs <= 128 ? 4 : 2;
         scratch = static_cast<float *>(a.blasSpace);
-    } else if (longKv && a.blasSpace && pairs <= 16) {
+    } else if (longKv && a.blasSpace && m * Heads <= 16) {
         // Ordinary decode and short verification widths otherwise launch as
         // few as 16 CTAs. Keep the graph fixed, cap active work at run time.
         splits = pairs <= 2 ? 64 : pairs <= 4 ? 32 : 16;
         scratch = static_cast<float *>(a.blasSpace);
     }
 #endif
-    const size_t heads = size_t(m) * (Heads * 16) * splits;
-    auto *ml = reinterpret_cast<float2 *>(scratch + heads * D);
 #ifdef FASTMUSE_SM75
     if constexpr (Heads == 1) {
         // Both shards use the same crossover. Only the first owns the TP events.
@@ -733,62 +734,79 @@ static void runAttention(Device &d, Layer &l, int m, bool local, B *output, B *m
             }
         }
     }
-    auto runGrouped = [&](auto halfOut) {
+    auto runGrouped = [&](auto halfOut, int start, int rows) {
+        auto *packed = a.packed + start * Heads * (Packed / 2);
+        auto *out = output + start * Q;
+        auto *peerOut = mirror ? mirror + start * Q : nullptr;
+        auto *stats = reinterpret_cast<float2 *>(scratch + size_t(rows) * Heads * 16 * splits * D);
         constexpr bool HalfOut = decltype(halfOut)::value;
         if (splitTiles) {
-            dim3 grid((m + 3) / 4, Heads, splits);
+            dim3 grid((rows + 3) / 4, Heads, splits);
             if (!fp8 && local)
                 prefillTuring<true, Heads, false, true><<<grid, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, Window - 1,
-                    1.f / sqrtf(float(D)), -1, HalfOut, scratch, ml);
+                    packed, k, v, a.row + start, l.cap, out, peerOut, rows, Window - 1,
+                    1.f / sqrtf(float(D)), -1, HalfOut, scratch, stats, rowWidth);
             else
                 prefillTuring<false, Heads, false, true><<<grid, 128, 0, d.stream>>>(
-                    a.packed, k, v, a.row, l.cap, output, mirror, m, -1,
-                    1.f / sqrtf(float(D)), -1, HalfOut, scratch, ml);
+                    packed, k, v, a.row + start, l.cap, out, peerOut, rows, -1,
+                    1.f / sqrtf(float(D)), -1, HalfOut, scratch, stats, rowWidth);
         } else {
             auto grouped = [&](auto cache) {
                 groupedAttention<false, Heads == 1, decltype(cache)::value, decltype(halfOut)::value>
-                    <<<dim3(Heads * m, splits), 128, 0, d.stream>>>(
-                        a.packed, k, v, a.row, l.cap, output, nullptr, nullptr, scratch, ml, nullptr, m, Heads,
+                    <<<dim3(Heads * rows, splits), 128, 0, d.stream>>>(
+                        packed, k, v, a.row + start, l.cap, out, nullptr, nullptr, scratch, stats, nullptr, rows, Heads,
                         Heads * (Packed / 2), Heads * (Q / 2 + KV), local ? Window - 1 : -1,
-                        1.f / sqrtf(float(D)), splits, mirror);
+                        1.f / sqrtf(float(D)), splits, peerOut);
             };
-            if (splitShard && m > 1)
+            if (splitShard && rows > 1)
                 grouped(std::true_type{});
             else
                 grouped(std::false_type{});
         }
         if (splits == 1)
             return;
-        const int Threads = (m <= 2 || (Heads == 1 && m <= 8)) ? 32 : (Heads == 1 && m <= 16) ? 64 : 128;
-        int blocks = Heads * m * 16 * 32 / Threads;
+        const int Threads = (rows <= 2 || (Heads == 1 && rows <= 8)) ? 32 : (Heads == 1 && rows <= 16) ? 64 : 128;
+        int blocks = Heads * rows * 16 * 32 / Threads;
         if (splits == 128)
             mergeAttention<128, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else if (splits == 64)
             mergeAttention<64, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else if (splits == 32)
             mergeAttention<32, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else if (splits == 16)
             mergeAttention<16, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else if (splits == 8)
             mergeAttention<8, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else if (splits == 4)
             mergeAttention<4, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
         else
             mergeAttention<2, Heads, HalfOut>
-                <<<blocks, Threads, 0, d.stream>>>(a.packed, output, mirror, scratch, ml, m);
+                <<<blocks, Threads, 0, d.stream>>>(packed, out, peerOut, scratch, stats, rows);
     };
-    if (d.nvTarget || (halfOutput && (blockFp8(d) || m > TuringSmallRows)))
-        runGrouped(std::true_type{});
-    else
-        runGrouped(std::false_type{});
+    // Large verification batches can need more than the BLAS scratch
+    // capacity. Reuse it in whole-request groups without changing splits.
+    int step = m;
+    if (verify && splitTiles) {
+        const int maxRows = int(BlasBytes / (size_t(Heads) * 16 * (D + 2) * sizeof(float) * splits));
+        static_assert(size_t(MaxLookahead + 1) * Heads * 16 * (D + 2) * sizeof(float) * 64 <= BlasBytes);
+        step = std::min(m, maxRows / rowWidth * rowWidth);
+    }
+    for (int start = 0; start < m; start += step) {
+        const int rows = std::min(m - start, step);
+        if (d.nvTarget || (halfOutput && (blockFp8(d) || m > TuringSmallRows)))
+            runGrouped(std::true_type{}, start, rows);
+        else
+            runGrouped(std::false_type{}, start, rows);
+    }
 #else
+    const size_t heads = size_t(m) * (Heads * 16) * splits;
+    auto *ml = reinterpret_cast<float2 *>(scratch + heads * D);
     auto *done = reinterpret_cast<int *>(ml + heads);
     // The eight-way path never fuses activation quantization. One warp
     // per head replaces the last-block fence and the counter reset.

@@ -115,8 +115,70 @@ bool checkMask(bool local) {
 
 // Distinct impulses make slot aliasing visible. Exercise short and long
 // sequences together, including empty KV splits and a wrapped sliding window.
+#if FASTMUSE_SM == 75
+// A second request used to change the first request's FP8 KV partition count
+// at both the 1024 and 4096 token boundaries. Compare the output bits.
+bool checkVerifyBatch() {
+    constexpr int width = 8, n = 2 * width, stride = Packed / 2;
+    Device d{};
+    d.batch = 2;
+    d.w8a8 = true;
+    Layer l{};
+    l.fp8 = true;
+    l.cap = 65536;
+    auto &a = d.t;
+    Allocation mem;
+    auto plan = [&] {
+        l.cache = mem.take<B>(d.batch * l.cap * D);
+        a.row = mem.take<Row>(n);
+        a.packed = mem.take<B>(n * stride);
+        a.attention = mem.take<B>(n * Q);
+        a.partial = mem.take<float>(64 * (32 * 130 + 2));
+        a.blasSpace = mem.take<char>(BlasBytes);
+    };
+    plan();
+    mem.reserve();
+    plan();
+    GPU(cudaMemset(mem.ptr, 0, mem.used));
+    unsigned state = 17;
+    auto value = [&] {
+        state = 1664525u * state + 1013904223u;
+        return (int(state >> 23) - 256) / 128.f;
+    };
+    std::vector<B> packed(n * stride);
+    for (auto &v : packed)
+        v = B(value());
+    std::vector<__nv_fp8_e4m3> cache(4096 * D);
+    for (int start : {768, 1600}) {
+        Row rows[n];
+        for (int i = 0; i < n; ++i)
+            rows[i] = {1, i / width, start + i % width};
+        GPU(cudaMemcpy(a.row, rows, sizeof(rows), cudaMemcpyHostToDevice));
+        for (int i = 0; i < 4; ++i) {
+            for (auto &v : cache)
+                v = __nv_fp8_e4m3(value());
+            auto *dst = reinterpret_cast<__nv_fp8_e4m3 *>(l.cache) + size_t(i) * l.cap * D;
+            GPU(cudaMemcpy(dst, cache.data(), cache.size(), cudaMemcpyHostToDevice));
+        }
+        auto run = [&](int count) {
+            GPU(cudaMemcpy(a.packed, packed.data(), packed.size() * sizeof(B), cudaMemcpyHostToDevice));
+            attendShard(d, l, count, false, a.attention, nullptr, {nullptr, nullptr, 0, width});
+            std::vector<uint16_t> out(width * Q);
+            GPU(cudaMemcpy(out.data(), a.attention, out.size() * sizeof(B), cudaMemcpyDeviceToHost));
+            return out;
+        };
+        auto single = run(width);
+        if (single != run(n)) {
+            std::fprintf(stderr, "batch-dependent verifier attention at position %d\n", start);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true, bool fp8 = false,
-                bool prompt = false, bool native = false) {
+                bool prompt = false, bool native = false, int capacity = 0) {
     const int starts[] = {count == 1 ? 131072 : 5 * Window + 13, 0, 30, 2 * Window + 17};
     // Two equal unaligned spans between a full group and a one-row tail.
     const int sizes[] = {513, 5, 5, 1};
@@ -138,7 +200,7 @@ bool checkBatch(bool local, bool shard, int width, int count = 4, bool nv = true
         d.gg.target = GGLayout::Native;
     Layer l{};
     l.fp8 = fp8;
-    l.cap = local ? Window + bucket(n) : starts[0] + n;
+    l.cap = local ? Window + bucket(n) : std::max(capacity, starts[0] + n);
     auto &a = d.t;
     Allocation mem;
     auto plan = [&] {
@@ -282,6 +344,10 @@ int main() {
 #else
     using Native = B;
 #endif
+#if FASTMUSE_SM == 75
+    if (!checkVerifyBatch())
+        return 1;
+#endif
     if (!checkMask<__nv_fp8_e4m3>(false))
         return 1;
 #if FASTMUSE_SM >= 80
@@ -318,6 +384,10 @@ int main() {
                 if (!checkBatch(false, true, n, 1, true, true, true))
                     return 1;
         }
+        // Both cases exceed one BLAS scratch slab with per-request split depth.
+        if (!local && (!checkBatch(false, true, 8, 8, true, true, false, false, 65536) ||
+                       !checkBatch(false, true, 4, 8, true, true, false, false, 131072)))
+            return 1;
         // Exercise both TP formats with real slot boundaries up to 512 verification rows.
         for (bool nv : {false, true}) {
             for (int batch : {3, 4, 9, 17, 33, MaxBatch})

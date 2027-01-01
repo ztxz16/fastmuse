@@ -1049,7 +1049,7 @@ __global__ __launch_bounds__(128, Q8 && Local ? 3 : 2) void prefillTuring(
     const Cache *__restrict__ pagedV, const Row *rows, int capacity,
     __nv_bfloat16 *__restrict__ out, __nv_bfloat16 *__restrict__ mirror, int batch, int windowLeft,
     float scale, int q8GroupOffset, bool halfOutput, float *partial = nullptr,
-    float2 *stats = nullptr) {
+    float2 *stats = nullptr, int rowWidth = 0) {
     static_assert(Heads == 1 || (Heads == 2 && !Q8));
     constexpr int qkvStride = Heads * (Packed / 2), gateOffset = Heads * (Q / 2 + KV);
     constexpr int KvStride = Heads * D;
@@ -1220,9 +1220,12 @@ __global__ __launch_bounds__(128, Q8 && Local ? 3 : 2) void prefillTuring(
     const int tiles = (end - ctaKvStart + BN - 1) / BN;
     int parts = gridDim.z;
     if constexpr (Split) {
+        // Verification batches independent requests; their split-KV partition
+        // depth must follow each request's width, not the total row count.
+        const int units = (rowWidth > 0 ? rowWidth : batch) * Heads;
         if (end - ctaKvStart <= 1024)
-            parts = min(parts, batch * Heads >= 64 ? 4 : batch * Heads >= 16 ? 8 : 16);
-        else if (end - ctaKvStart <= 4096 && batch * Heads >= 12)
+            parts = min(parts, units >= 64 ? 4 : units >= 16 ? 8 : 16);
+        else if (end - ctaKvStart <= 4096 && units >= 12)
             parts = min(parts, 16);
         else if (end - ctaKvStart < 65536)
             parts = min(parts, 32);
