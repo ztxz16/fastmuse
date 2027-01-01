@@ -44,5 +44,25 @@ int main() {
         return 5;
     if (render(R"({"tools":[{"type":"function","function":{"name":"broken name"}}],)" + msg, defaults))
         return 6;
+
+    {
+        Buffer first, second, args;
+        first.allocate(4096); second.allocate(4096); args.allocate(1024);
+        const char *call = "<atem:invoke name=\"bash\"><atem:parameter name=\"command\">\"echo hi\"</atem:parameter></atem:invoke>";
+        if (!toolCall(first, View(call), args, false) || !toolCall(second, View(call), args, true))
+            return 7;
+        auto idOf = [](const Buffer &b) {
+            const auto text = b.view();
+            size_t p = text.find("\"id\":\"chatcmpl-tool-");
+            if (p == View::npos)
+                return std::string();
+            p += 6;
+            size_t e = text.find('"', p);
+            return std::string(text.substr(p, e - p).data(), e - p);
+        };
+        const auto a = idOf(first), b = idOf(second);
+        if (a.size() != 30 || b.size() != 30 || a == b)
+            return 8;
+    }
     std::puts("Chat checks passed");
 }

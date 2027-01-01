@@ -33,7 +33,7 @@ void usage() {
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] "
 #endif
-         "    [--serve PORT] [--model-name ID]\n"
+         "    [--serve PORT] [--model-name ID[,ID...]]\n"
          "fastmuse --hub-help    Show FastLLM Hub CLI options and planning commands");
 }
 } // namespace

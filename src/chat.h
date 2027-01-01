@@ -1,6 +1,8 @@
 #pragma once
 #include "media.h"
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 
 namespace fastmuse::http {
 inline bool sampling(Sampling &out, const Json &body, const Sampling &defaults) {
@@ -335,6 +337,22 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
         p.add(" to=user<|message|>");
     return !p.bad;
 }
+
+// Slots and tool indices are reused. Give each response and tool invocation
+// a process-wide sequence number, seeded once so restarts use a new range.
+inline uint64_t nextResponseId() {
+    static std::atomic<uint64_t> id{uint64_t(std::chrono::system_clock::now().time_since_epoch().count())};
+    return id.fetch_add(1, std::memory_order_relaxed);
+}
+inline void appendToolCallId(Buffer &dest) {
+    static constexpr char hex[] = "0123456789abcdef";
+    uint64_t id = nextResponseId();
+    char text[] = "chatcmpl-tool-0000000000000000";
+    for (int i = 0; i < 16; ++i, id >>= 4)
+        text[sizeof(text) - 2 - i] = hex[id & 15];
+    dest.quoted(text);
+}
+
 inline bool toolCall(Buffer &dest, View text, Buffer &args, bool stream) {
     constexpr View invoke = "<atem:invoke name=\"", param = "<atem:parameter name=\"";
     size_t at = 0;
@@ -393,13 +411,14 @@ inline bool toolCall(Buffer &dest, View text, Buffer &args, bool stream) {
             dest.num(count);
             dest.add(",");
         }
-        dest.add("\"id\":\"call_");
-        dest.num(count++);
-        dest.add("\",\"type\":\"function\",\"function\":{\"name\":");
+        dest.add("\"id\":");
+        appendToolCallId(dest);
+        dest.add(",\"type\":\"function\",\"function\":{\"name\":");
         dest.quoted(name);
         dest.add(",\"arguments\":");
         dest.quoted(args.view());
         dest.add("}}");
+        count++;
         at = end;
     }
     return count > 0 && !args.bad && !dest.bad;

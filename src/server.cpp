@@ -24,6 +24,7 @@ enum Channel { Recipient, Reasoning, Answer, Tool };
 struct Client {
     net::Socket fd = net::invalid;
     int slot = -1;
+    uint64_t responseId = 0;
     Phase phase = Reading;
     Channel channel = Recipient;
     Buffer in, out, text, reason, route, tool;
@@ -49,6 +50,7 @@ struct Client {
         route.clear();
         tool.clear();
         fd = socket;
+        responseId = nextResponseId();
         phase = Reading;
         slot = -1;
         active = false;
@@ -92,7 +94,7 @@ struct Client {
         if (stream)
             out.add("data: ");
         out.add("{\"id\":\"chatcmpl-");
-        out.num(slot);
+        out.num(responseId);
         out.add("\",\"created\":");
         out.num(time(nullptr));
         out.add(",\"model\":");
@@ -156,12 +158,28 @@ struct Client {
         }
     }
 };
+static std::vector<View> splitModelNames(View names) {
+    std::vector<View> out;
+    while (true) {
+        auto comma = names.find(',');
+        auto part = comma == View::npos ? names : names.substr(0, comma);
+        if (!part.empty())
+            out.push_back(part);
+        if (comma == View::npos)
+            break;
+        names.remove_prefix(comma + 1);
+    }
+    if (out.empty())
+        throw std::runtime_error("Empty --model-name");
+    return out;
+}
 struct Server {
     Config c;
     Tokenizer &codec;
     const ChatDefaults defaults = codec.chatDefaults();
     Engine engine;
     Media media;
+    std::vector<View> names;
     View model;
     net::Socket listener = net::invalid;
     fhv1::Meter meter;
@@ -176,7 +194,8 @@ struct Server {
     Buffer prompt, args, calls;
     Client *slots[MaxBatch]{};
     Server(Config cfg, Tokenizer &t, View name)
-        : c(cfg), codec(t), engine(cfg), media(engine, c.media), model(name), clients(httpClients(c.batch)),
+        : c(cfg), codec(t), engine(cfg), media(engine, c.media), names(splitModelNames(name)),
+          model(names.front()), clients(httpClients(c.batch)),
           events(clients.size() + 1), tokens(size_t(c.batch) * c.context), incoming(c.context), rows(c.chunk) {
         const size_t inputBytes = httpInputBytes(c.context);
         fprintf(stderr, "chat defaults: temperature=%g top_p=%g top_k=%d reasoning_effort=%s\n",
@@ -272,9 +291,15 @@ struct Server {
             x.out.add("{\"status\":\"ok\"}");
         } else if (path == "GET /v1/models") {
             x.out.add(jsonHeaders);
-            x.out.add("{\"object\":\"list\",\"data\":[{\"object\":\"model\",\"id\":");
-            x.out.quoted(model);
-            x.out.add("}]}");
+            x.out.add("{\"object\":\"list\",\"data\":[");
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (i)
+                    x.out.add(",");
+                x.out.add("{\"object\":\"model\",\"id\":");
+                x.out.quoted(names[i]);
+                x.out.add("}");
+            }
+            x.out.add("]}");
         } else if (path == "GET /metrics" || path == "GET /v1/capabilities") {
             metrics.active = metrics.retained = 0;
             for (int n : retained)
@@ -294,9 +319,18 @@ struct Server {
                 x.error(400);
                 return;
             }
-            if (get(doc, "model") != model) {
-                x.error(404);
-                return;
+            {
+                const View requested = get(doc, "model");
+                bool known = false;
+                for (View name : names)
+                    if (requested == name) {
+                        known = true;
+                        break;
+                    }
+                if (!known) {
+                    x.error(404);
+                    return;
+                }
             }
             auto neutral = [&](const char *key, double value) {
                 const auto &v = field(doc, key);
