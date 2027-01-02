@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include "chat15_tools.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -108,8 +109,7 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media, bool 
     View strength = strengthValue(thinking ? str(effort) : "none", v15);
     if (strength.empty())
         return false;
-    // "none" is a direct-answer extension, not a Glimmer 1.5 effort value.
-    v15 = v15 && strength != "none";
+    // "none" selects direct answering without changing the Glimmer 1.5 template.
     View groups[64];
     int count = 0;
     p.clear();
@@ -127,7 +127,7 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media, bool 
         p.add("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.");
     const bool hasStrength = p.view().find("Reasoning strength:") != View::npos;
     auto addStrength = [&]() {
-        if (!hasStrength) {
+        if (!hasStrength && !(v15 && strength == "none")) {
             p.add("\n\nReasoning strength: ");
             p.add(strength);
             p.add(".");
@@ -135,7 +135,12 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media, bool 
     };
     if (!v15)
         addStrength();
-    if (hasTools) {
+    if (hasTools && v15) {
+        p.add("\n\n");
+        if (!g15::renderToolDefs(p, tools))
+            return false;
+    }
+    if (hasTools && !v15) {
         p.add("\n\nIn this environment you have access to a set of tools you can use to answer the user's "
               "question.\n\n"
               "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
@@ -222,7 +227,10 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
     }
     if (v15) {
         addStrength();
-        recipients15(p, hasTools ? get(field(tools[0], "function"), "name") : View{});
+        p.add("\n\n");
+        if (!g15::renderRecipients(p, tools, hasTools))
+            return false;
+        p.add("<|eot|>");
     } else {
         p.add("\n\n# Valid recipients: \"self\"");
         for (int i = 0; i < count; i++) {
@@ -252,10 +260,16 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
                 p.add("<|eom|>");
             }
             auto &calls = field(msg, "tool_calls");
+            auto &bodyField = field(msg, "content");
+            bool hasBody = bodyField.IsString() ? !get(msg, "content").empty()
+                                                : bodyField.IsArray() && bodyField.Size() > 0;
+            if (!bodyField.IsNull() && !bodyField.IsString() && !bodyField.IsArray())
+                return false;
             if (calls.IsArray() && !calls.Empty()) {
-                if (v15 && !get(msg, "content").empty()) {
+                if (v15 && hasBody) {
                     p.add("<|start|>assistant to=commentary<|message|>");
-                    chatText(p, get(msg, "content"));
+                    if (!content(p, bodyField, nullptr))
+                        return false;
                     p.add("<|eom|>");
                 }
                 int idx = 0;
@@ -290,6 +304,8 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
                         p.add("\">");
                         if (it->value.IsString())
                             chatText(p, str(it->value));
+                        else if (v15)
+                            g15::jsonJinjaSorted(p, it->value);
                         else
                             json(p, it->value);
                         p.add("</atem:parameter>\n");
@@ -300,14 +316,29 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
                     p.add(last && !(v15 && more) ? "<|eot|>" : "<|eom|>");
                 }
             } else {
-                if (v15 && !reasoning.empty() && field(msg, "content").IsNull())
+                if (v15 && !reasoning.empty() && bodyField.IsNull())
                     continue;
-                bool commentary = v15 && get(msg, "recipient") == "commentary";
-                p.add(commentary ? "<|start|>assistant to=commentary<|message|>"
-                                 : "<|start|>assistant to=user<|message|>");
-                if (!content(p, field(msg, "content")))
-                    return false;
-                p.add(commentary ? "<|eom|>" : "<|eot|>");
+                if (v15) {
+                    View recipient = get(msg, "recipient");
+                    if (recipient.empty())
+                        recipient = "user";
+                    if (!validToolName(recipient))
+                        return false;
+                    bool endTurn = recipient != "self" && recipient != "commentary";
+                    if (field(msg, "end_turn").IsBool())
+                        endTurn = field(msg, "end_turn").GetBool();
+                    p.add("<|start|>assistant to=");
+                    p.add(recipient);
+                    p.add("<|message|>");
+                    if (hasBody && !content(p, bodyField, nullptr))
+                        return false;
+                    p.add(endTurn ? "<|eot|>" : "<|eom|>");
+                } else {
+                    p.add("<|start|>assistant to=user<|message|>");
+                    if (!content(p, bodyField))
+                        return false;
+                    p.add("<|eot|>");
+                }
             }
         } else if (role == "tool") {
             auto name = get(msg, "name");
@@ -326,7 +357,7 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
             p.add("<|message|><tool_output name=\"");
             p.add(name);
             p.add("\">\n");
-            if (!content(p, field(msg, "content")))
+            if (!content(p, field(msg, "content"), v15 ? media : nullptr))
                 return false;
             p.add("\n</tool_output><|eot|>");
         } else
