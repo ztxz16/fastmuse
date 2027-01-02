@@ -5,6 +5,7 @@
 #include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include "chat.h"
 #include "sampling.h"
+#include "request_log.h"
 #include <algorithm>
 #include <array>
 #include "http_socket.h"
@@ -37,6 +38,9 @@ struct Client {
     int prompt = 0, offset = 0, cached = 0, feature = 0, limit = 0, generated = 0, last = 0;
     bool visual = false, cacheVisual = false, stream = false, usage = false, active = false;
     Clock::time_point touched{};
+    char requestId[64]{};
+    Clock::time_point started{}, ready{}, prefillStarted{}, firstToken{}, logBeat{};
+    bool prefillBegan = false, fullCacheHit = false;
     fhv1::Timing timing;
     Sampling sampler;
     void allocate(size_t inputBytes) {
@@ -69,6 +73,9 @@ struct Client {
         sent = 0;
         visual = cacheVisual = stream = usage = false;
         touched = Clock::now();
+        requestId[0] = 0;
+        started = ready = prefillStarted = firstToken = logBeat = {};
+        prefillBegan = fullCacheHit = false;
         timing = {};
         sampler = {};
     }
@@ -83,6 +90,12 @@ struct Client {
                 : code == 404 ? "Unknown model or endpoint"
                               : "Invalid request or unsupported parameter");
         out.add("\"}}");
+        if (requestId[0]) {
+            char line[1024];
+            View errCode = code == 503 ? View("engine_busy") : code == 404 ? View("not_found") : View("bad_request");
+            request_log::error(line, sizeof(line), requestId, code, errCode, {});
+            request_log::emit(line);
+        }
     }
     void usageJson() {
         out.add(",\"usage\":{\"prompt_tokens\":");
@@ -240,6 +253,7 @@ struct Server {
         metrics.prefillRows = metrics.batchReplays = 0;
         if (c.draft)
             metrics.accepted = metrics.proposed = 0;
+        request_log::warm();
         if (!c.prefix)
             return;
         prefillLogits.resize(Vocab);
@@ -329,6 +343,62 @@ struct Server {
             sampleWork[i] = {i, scores[i]};
         return sample(sampler, sampleWork.data(), Vocab);
     }
+    void beginRequest(Client &x) {
+        request_log::id(x.requestId, sizeof(x.requestId), x.responseId);
+        x.started = x.logBeat = Clock::now();
+    }
+    void logDone(Client &x, View finish, bool cancel) {
+        const auto now = Clock::now();
+        const bool hasReady = x.ready != Clock::time_point{};
+        const bool hasFirst = x.firstToken != Clock::time_point{};
+        const double prepare = hasReady ? request_log::seconds(x.ready - x.started) : -1;
+        double queue = -1, prefill = -1, ttft = -1;
+        if (x.fullCacheHit) {
+            queue = prefill = 0;
+        } else if (x.prefillBegan) {
+            queue = hasReady ? request_log::seconds(x.prefillStarted - x.ready) : -1;
+            prefill = request_log::seconds((hasFirst ? x.firstToken : now) - x.prefillStarted);
+        } else if (hasReady) {
+            queue = request_log::seconds(now - x.ready);
+        }
+        if (hasFirst)
+            ttft = request_log::seconds(x.firstToken - x.started);
+        auto decodeUs = x.timing.decodeUs();
+        char line[1024];
+        request_log::done(line, sizeof(line), x.requestId, finish, cancel, x.prompt, x.cached,
+                          x.generated, request_log::seconds(now - x.started), prepare, queue, prefill,
+                          ttft, decodeUs < 0 ? -1 : decodeUs / 1e6);
+        request_log::emit(line);
+    }
+    void progress(Client &x, Clock::time_point now) {
+        if (!x.active || !x.requestId[0] || now - x.logBeat < std::chrono::seconds(1))
+            return;
+        double elapsed = request_log::seconds(now - x.started);
+        char line[1024];
+        if (x.phase == Prefill && !x.prefillBegan) {
+            request_log::queued(line, sizeof(line), x.requestId, x.prompt, x.cached, elapsed);
+        } else if (x.phase == Prefill) {
+            request_log::prefill(line, sizeof(line), x.requestId, x.offset, x.prompt, x.cached, elapsed);
+        } else if (x.phase == Decode) {
+            View phase = x.channel == Reasoning ? View("thinking")
+                         : x.channel == Answer  ? View("answering")
+                         : x.channel == Tool    ? View("writing a tool call")
+                                                : View("generating");
+            auto decodeUs = x.timing.decodeUs();
+            request_log::progress(line, sizeof(line), x.requestId, phase, x.generated, x.limit,
+                                  decodeUs < 0 ? -1 : decodeUs / 1e6, elapsed);
+        } else {
+            return;
+        }
+        request_log::emit(line);
+        x.logBeat = now;
+    }
+    void markPrefill(Client &x, Clock::time_point now) {
+        if (!x.prefillBegan) {
+            x.prefillStarted = now;
+            x.prefillBegan = true;
+        }
+    }
     ~Server() {
         if (spillPool)
             engine.unpinHost(spillPool);
@@ -338,6 +408,7 @@ struct Server {
     }
     void release(Client &x) {
         if (x.active) {
+            logDone(x, "cancel", true);
             meter.fail();
             if (c.prefix) {
                 auto keep = admission::abortRetained(x.visual, x.phase == Decode, x.prompt, x.generated,
@@ -399,6 +470,7 @@ struct Server {
         }
         slotStamp[x.slot] = ++slotClock;
         meter.finish(x.prompt, x.cached, x.generated, x.timing.firstUs(), x.timing.decodeUs());
+        logDone(x, called ? "tool_calls" : eos ? "stop" : "length", false);
         slots[x.slot] = nullptr;
         x.active = false;
         // A non-streaming prefill can take longer than the socket idle timeout.
@@ -407,6 +479,8 @@ struct Server {
     }
     void emit(Client &x, int id) {
         tokens[size_t(x.slot) * c.context + x.prompt + x.generated] = id;
+        if (!x.generated)
+            x.firstToken = Clock::now();
         x.timing.token();
         x.last = id;
         x.generated++;
@@ -459,6 +533,7 @@ struct Server {
                 x.out.add(rendered);
             }
         } else if (path == "POST /v1/chat/completions") {
+            beginRequest(x);
             Arena mem{scratch.get(), 0, 8 * MiB};
             Doc doc(&mem, 1024, &mem);
             if (!parse(doc, body, length) || !doc.IsObject()) {
@@ -697,7 +772,12 @@ struct Server {
             x.usage = flag(field(doc, "stream_options"), "include_usage");
             if (x.stream)
                 x.out.add(streamHeaders);
+            x.ready = Clock::now();
+            char line[1024];
+            request_log::admitted(line, sizeof(line), x.requestId, x.prompt, x.cached, x.limit);
+            request_log::emit(line);
             if (fullHit) {
+                x.fullCacheHit = true;
                 engine.resetHistory(slot);
                 retained[slot] = x.prompt;
                 x.offset = x.cached;
@@ -922,6 +1002,10 @@ struct Server {
                         flush(x, Clock::now());
                 }
             }
+            auto logNow = Clock::now();
+            for (auto x : slots)
+                if (x)
+                    progress(*x, logNow);
             // Prefix entries must be reproducible when replaying the suffix
             // with a different set of active clients. Keep their chunk boundaries
             // independent. Without caching, retain the batched GPU sampling path.
@@ -931,6 +1015,7 @@ struct Server {
                         continue;
                     int m = appendRows(*owner, 0);
                     const bool finish = owner->offset == owner->prompt;
+                    markPrefill(*owner, Clock::now());
                     engine.forward(rows.data(), m, finish ? 1 : 0, finish ? prefillLogits.data() : nullptr,
                                    nullptr, true);
                     if (finish) {
@@ -961,6 +1046,9 @@ struct Server {
                     active[n++] = x;
                 }
             if (m) {
+                const auto prefillNow = Clock::now();
+                for (int i = 0; i < n; i++)
+                    markPrefill(*active[i], prefillNow);
                 auto *result = engine.forward(rows.data(), m, needsOutput ? n : 0, nullptr, params);
                 if (engine.lastGraphReplay())
                     metrics.prefillRows += m;
