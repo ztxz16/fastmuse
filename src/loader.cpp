@@ -1,5 +1,6 @@
 #include <fastllm_runtime/placement.h>
 #include "core.h"
+#include "loader_format.h"
 #include "metadata.h"
 #include "gguf.h"
 #include <algorithm>
@@ -307,23 +308,25 @@ struct Import {
              bool expand = false, bool bias = false, void *other = nullptr, size_t split = 0,
              bool peerFirst = false) {
         auto it = entries.find(name);
-        size_t size = quantized ? 1 : 2;
+        const auto load = loaderfmt::format(w8a8, name, quantized, expand);
+        size_t size = load.bytes;
         for (int d : shape)
             size *= d;
         if (it == entries.end() || it->second.shape != shape || it->second.size != size ||
-            it->second.dtype != (quantized ? (w8a8 ? "I8" : "F8_E4M3") : "BF16"))
-            throw std::runtime_error("Missing or incompatible tensor: " + name);
+            it->second.dtype != load.dtype)
+            throw std::runtime_error("Missing or incompatible tensor: " + name + " (expected dtype " +
+                                     load.dtype + ", actual " + (it == entries.end() ? "missing" : it->second.dtype) + ")");
         const auto &e = it->second;
         if (!ptr && !other)
             return;
         size_t boundary = other ? split : e.size;
-        const size_t chunk = expand ? WindowBytes / 2 : WindowBytes;
+        const size_t chunk = load.convert ? WindowBytes / 2 : WindowBytes;
         for (size_t off = 0; off < e.size;) {
             bool rank = off >= boundary;
             size_t run = std::min(chunk, (rank ? e.size : boundary) - off);
             char *dst =
-                static_cast<char *>(rank ? other : ptr) + (expand ? 2 : 1) * (rank ? off - boundary : off);
-            jobs.push_back({e.file->fd, e.offset + off, run, dst, expand, bias, rank != peerFirst});
+                static_cast<char *>(rank ? other : ptr) + (load.convert ? 2 : 1) * (rank ? off - boundary : off);
+            jobs.push_back({e.file->fd, e.offset + off, run, dst, load.convert, bias, rank != peerFirst});
             off += run;
         }
     }
@@ -371,7 +374,8 @@ struct Import {
                 right ? right + size_t(start) * k : nullptr, size_t(left) * k);
             std::vector<int> shape = w8a8 ? std::vector<int>{width, 1} : std::vector<int>{width / 128, k / 128};
             add(name + "_scale", shape, s ? s + scales(std::min(offset, local)) : nullptr, false, true, false,
-                scale ? scale + scales(start) : nullptr, scales(left) * 2);
+                scale ? scale + scales(start) : nullptr,
+                loaderfmt::scaleSplitBytes(loaderfmt::format(w8a8, name + "_scale", false, false).bytes, scales(left)));
             offset += paired ? left : width;
         }
         return {w, s, n, k, right, scale};
