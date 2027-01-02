@@ -1,5 +1,6 @@
 #pragma once
 #include "layout.h"
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,20 @@ inline int64_t serverMiB(int batch, int context, int threads, bool prefix, int m
                            size_t(batch + 1) * context * sizeof(int);
     const size_t sampler = prefix ? Vocab * (size_t(batch + 1) * sizeof(float) + sizeof(Result)) : 0;
     return 1024 + 16 * threads + (buffers + sampler + BytesPerMiB - 1) / BytesPerMiB;
+}
+
+constexpr uint64_t cpuVisionBytes(int media, int threads) {
+    constexpr size_t W = VisionWidth, M = VisionMLP, D = VisionDepth;
+    const size_t maxMerged = std::min(media, MaxImageTokens), maxPatches = maxMerged * 4;
+    const size_t layer = 4 * W + size_t(3 * W) * W + 3 * W + size_t(W) * W + W + M * W + M + W * M + W;
+    const size_t weights = size_t(W) * Patch + 1024 * W + 4 * W + D * layer + size_t(4096) * (4 * W) +
+                           4096 * 4096 + size_t(H) * 4096 + 65536;
+    const size_t workspace = maxPatches * (7 * W + M) + maxMerged * H + size_t(threads + 1) * maxPatches + 65536;
+    return (weights + workspace) * sizeof(float) + maxMerged * H * sizeof(uint16_t) + 2 * 24 * 4096 * sizeof(float);
+}
+
+constexpr int64_t cpuVisionMiB(int media, int threads) {
+    return (cpuVisionBytes(media, threads) + BytesPerMiB - 1) / BytesPerMiB;
 }
 
 // Hold at most two displaced full prompts. Global KV grows with context,

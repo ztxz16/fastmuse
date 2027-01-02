@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <vector>
 #include <stdexcept>
 #include <string>
@@ -645,6 +646,10 @@ void shareGate(Device &, Device &, int, bool, int first = 0);
 void beginPair(Device &, int);
 void pairedBlock(Device &, int, int, bool, AttentionBatch, const float *, const float *);
 void encodeFrame(Device &, int, int, int, int);
+void cpuVisionLoad(const Config &, bool ijPositions,
+                   const std::function<void(const std::string &, const std::vector<int> &, float *)> &);
+void cpuVisionCompute(const unsigned char *pair, int height, int width, B *dst);
+void cpuVisionEncode(Device &, int slot, int offset, const unsigned char *pair, int height, int width);
 void appendDraft(Device &, int, int, bool prefill);
 void propose(Device &, int, int);
 void draftPlan(Device &, Allocation &, const Layout &);

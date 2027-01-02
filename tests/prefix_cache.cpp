@@ -137,6 +137,8 @@ void fillTokens(Harness &h, int slot, int first, int count) {
 } // namespace
 
 int main() {
+    static_assert(cachecfg::cpuVisionMiB(512, 24) == 7507);
+    static_assert(cachecfg::cpuVisionMiB(4096, 24) == 8723);
     const Layout small(1, 8192, 1024, 7), large(4, 1048576, 2048, 7);
     assert(cachecfg::autoCacheMiB(large, false, 2047) == 0);
     assert(cachecfg::autoCacheMiB(large, false, 4096) == 512);
