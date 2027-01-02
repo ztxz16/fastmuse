@@ -38,8 +38,9 @@ struct Client {
     int prompt = 0, offset = 0, cached = 0, feature = 0, limit = 0, generated = 0, last = 0;
     bool visual = false, cacheVisual = false, stream = false, usage = false, active = false;
     Clock::time_point touched{};
-    char requestId[13]{};
-    Clock::time_point started{}, logBeat{};
+    char requestId[64]{};
+    Clock::time_point started{}, ready{}, prefillStarted{}, firstToken{}, logBeat{};
+    bool prefillBegan = false, fullCacheHit = false;
     fhv1::Timing timing;
     Sampling sampler;
     void allocate(size_t inputBytes) {
@@ -73,6 +74,8 @@ struct Client {
         visual = cacheVisual = stream = usage = false;
         touched = Clock::now();
         requestId[0] = 0;
+        started = ready = prefillStarted = firstToken = logBeat = {};
+        prefillBegan = fullCacheHit = false;
         timing = {};
         sampler = {};
     }
@@ -201,7 +204,6 @@ struct Server {
     fhv1::Sample metrics;
     fhv1::Json snapshot;
     std::vector<Client> clients;
-    uint64_t requestSequence = 0;
     std::vector<pollfd> events;
     std::vector<int> tokens, incoming;
     int retained[MaxBatch]{};
@@ -342,16 +344,30 @@ struct Server {
         return sample(sampler, sampleWork.data(), Vocab);
     }
     void beginRequest(Client &x) {
-        request_log::id(x.requestId, sizeof(x.requestId), ++requestSequence);
+        request_log::id(x.requestId, sizeof(x.requestId), x.responseId);
         x.started = x.logBeat = Clock::now();
     }
     void logDone(Client &x, View finish, bool cancel) {
-        auto firstUs = x.timing.firstUs();
+        const auto now = Clock::now();
+        const bool hasReady = x.ready != Clock::time_point{};
+        const bool hasFirst = x.firstToken != Clock::time_point{};
+        const double prepare = hasReady ? request_log::seconds(x.ready - x.started) : -1;
+        double queue = -1, prefill = -1, ttft = -1;
+        if (x.fullCacheHit) {
+            queue = prefill = 0;
+        } else if (x.prefillBegan) {
+            queue = hasReady ? request_log::seconds(x.prefillStarted - x.ready) : -1;
+            prefill = request_log::seconds((hasFirst ? x.firstToken : now) - x.prefillStarted);
+        } else if (hasReady) {
+            queue = request_log::seconds(now - x.ready);
+        }
+        if (hasFirst)
+            ttft = request_log::seconds(x.firstToken - x.started);
         auto decodeUs = x.timing.decodeUs();
         char line[1024];
         request_log::done(line, sizeof(line), x.requestId, finish, cancel, x.prompt, x.cached,
-                          x.generated, request_log::seconds(Clock::now() - x.started),
-                          firstUs < 0 ? -1 : firstUs / 1e6, decodeUs < 0 ? -1 : decodeUs / 1e6);
+                          x.generated, request_log::seconds(now - x.started), prepare, queue, prefill,
+                          ttft, decodeUs < 0 ? -1 : decodeUs / 1e6);
         request_log::emit(line);
     }
     void progress(Client &x, Clock::time_point now) {
@@ -359,7 +375,9 @@ struct Server {
             return;
         double elapsed = request_log::seconds(now - x.started);
         char line[1024];
-        if (x.phase == Prefill) {
+        if (x.phase == Prefill && !x.prefillBegan) {
+            request_log::queued(line, sizeof(line), x.requestId, x.prompt, x.cached, elapsed);
+        } else if (x.phase == Prefill) {
             request_log::prefill(line, sizeof(line), x.requestId, x.offset, x.prompt, x.cached, elapsed);
         } else if (x.phase == Decode) {
             View phase = x.channel == Reasoning ? View("thinking")
@@ -374,6 +392,12 @@ struct Server {
         }
         request_log::emit(line);
         x.logBeat = now;
+    }
+    void markPrefill(Client &x, Clock::time_point now) {
+        if (!x.prefillBegan) {
+            x.prefillStarted = now;
+            x.prefillBegan = true;
+        }
     }
     ~Server() {
         if (spillPool)
@@ -455,6 +479,8 @@ struct Server {
     }
     void emit(Client &x, int id) {
         tokens[size_t(x.slot) * c.context + x.prompt + x.generated] = id;
+        if (!x.generated)
+            x.firstToken = Clock::now();
         x.timing.token();
         x.last = id;
         x.generated++;
@@ -746,10 +772,12 @@ struct Server {
             x.usage = flag(field(doc, "stream_options"), "include_usage");
             if (x.stream)
                 x.out.add(streamHeaders);
+            x.ready = Clock::now();
             char line[1024];
             request_log::admitted(line, sizeof(line), x.requestId, x.prompt, x.cached, x.limit);
             request_log::emit(line);
             if (fullHit) {
+                x.fullCacheHit = true;
                 engine.resetHistory(slot);
                 retained[slot] = x.prompt;
                 x.offset = x.cached;
@@ -987,6 +1015,7 @@ struct Server {
                         continue;
                     int m = appendRows(*owner, 0);
                     const bool finish = owner->offset == owner->prompt;
+                    markPrefill(*owner, Clock::now());
                     engine.forward(rows.data(), m, finish ? 1 : 0, finish ? prefillLogits.data() : nullptr,
                                    nullptr, true);
                     if (finish) {
@@ -1017,6 +1046,9 @@ struct Server {
                     active[n++] = x;
                 }
             if (m) {
+                const auto prefillNow = Clock::now();
+                for (int i = 0; i < n; i++)
+                    markPrefill(*active[i], prefillNow);
                 auto *result = engine.forward(rows.data(), m, needsOutput ? n : 0, nullptr, params);
                 if (engine.lastGraphReplay())
                     metrics.prefillRows += m;

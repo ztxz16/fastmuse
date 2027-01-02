@@ -20,8 +20,8 @@ inline void timestamp(char *out, size_t size) {
     std::strftime(out, size, "%Y-%m-%d %H:%M:%S", &local);
 }
 
-inline void id(char *out, size_t size, uint64_t sequence) {
-    std::snprintf(out, size, "%08x%04x", uint32_t(std::time(nullptr)), unsigned(sequence & 0xffff));
+inline void id(char *out, size_t size, uint64_t responseId) {
+    std::snprintf(out, size, "chatcmpl-%llu", static_cast<unsigned long long>(responseId));
 }
 
 inline double seconds(Clock::duration duration) {
@@ -39,6 +39,11 @@ inline void admitted(char *out, size_t size, std::string_view id, int prompt, in
                   int(id.size()), id.data(), prompt, cached, limit, time);
 }
 
+inline void queued(char *out, size_t size, std::string_view id, int prompt, int cached, double elapsed) {
+    std::snprintf(out, size, "[fastmuse] queued: prompt %d tokens, %d cached, %.1f s so far [request %.*s]",
+                  prompt, cached, elapsed, int(id.size()), id.data());
+}
+
 inline void prefill(char *out, size_t size, std::string_view id, int offset, int prompt, int cached,
                     double elapsed) {
     std::snprintf(out, size,
@@ -50,33 +55,41 @@ inline void prefill(char *out, size_t size, std::string_view id, int offset, int
 inline void progress(char *out, size_t size, std::string_view id, std::string_view phase, int generated,
                      int limit, double decodeSeconds, double elapsed) {
     double rate = decodeRate(generated, decodeSeconds);
-    if (rate > 0)
-        std::snprintf(out, size,
-                      "[fastmuse] %.*s: %d of max %d tokens, %.1f tok/s, %.1f s [request %.*s]",
-                      int(phase.size()), phase.data(), generated, limit, rate, elapsed,
-                      int(id.size()), id.data());
-    else
-        std::snprintf(out, size,
-                      "[fastmuse] %.*s: %d of max %d tokens, no speed, %.1f s [request %.*s]",
-                      int(phase.size()), phase.data(), generated, limit, elapsed,
-                      int(id.size()), id.data());
+    std::snprintf(out, size,
+                  "[fastmuse] %.*s: %d of max %d tokens, %.1f tok/s, %.1f s [request %.*s]",
+                  int(phase.size()), phase.data(), generated, limit, rate, elapsed,
+                  int(id.size()), id.data());
 }
 
 inline void done(char *out, size_t size, std::string_view id, std::string_view finish, bool cancel,
-                 int prompt, int cached, int generated, double elapsed, double firstSeconds,
-                 double decodeSeconds) {
-    char time[32], rateText[64];
+                 int prompt, int cached, int generated, double elapsed, double prepareSeconds,
+                 double queueSeconds, double prefillSeconds, double ttftSeconds, double decodeSeconds) {
+    char time[32], timing[256]{};
     timestamp(time, sizeof(time));
+    size_t used = 0;
+    auto metric = [&](const char *name, double value) {
+        if (value < 0 || used >= sizeof(timing))
+            return;
+        int n = std::snprintf(timing + used, sizeof(timing) - used, "%s %.2f s, ", name, value);
+        if (n < 0) {
+            timing[0] = 0;
+            used = 0;
+        } else if (size_t(n) >= sizeof(timing) - used) {
+            used = sizeof(timing) - 1;
+        } else {
+            used += size_t(n);
+        }
+    };
+    metric("prepare", prepareSeconds);
+    metric("queue", queueSeconds);
+    metric("prefill", prefillSeconds);
+    metric("ttft", ttftSeconds);
     double rate = decodeRate(generated, decodeSeconds);
-    if (rate > 0)
-        std::snprintf(rateText, sizeof(rateText), "%.1f tok/s", rate);
-    else
-        std::snprintf(rateText, sizeof(rateText), "no speed");
     std::snprintf(out, size,
-                  "[fastmuse] done: %d tokens in %.1f s (%s) (%.*s, cancel=%s), prompt %d tokens, "
-                  "cached %d, prefill %.2f s, decode %.2f s [request %.*s, %s]",
-                  generated, elapsed, rateText, int(finish.size()), finish.data(),
-                  cancel ? "True" : "False", prompt, cached, firstSeconds, decodeSeconds,
+                  "[fastmuse] done: %d tokens in %.1f s (%.1f tok/s) (%.*s, cancel=%s), prompt %d tokens, "
+                  "cached %d, %sdecode %.2f s [request %.*s, %s]",
+                  generated, elapsed, rate, int(finish.size()), finish.data(),
+                  cancel ? "True" : "False", prompt, cached, timing, decodeSeconds,
                   int(id.size()), id.data(), time);
 }
 
@@ -95,12 +108,13 @@ inline void error(char *out, size_t size, std::string_view id, int httpStatus, s
 }
 
 inline void warm() {
-    char line[1024], id[13];
-    fastmuse::http::request_log::id(id, sizeof(id), 0);
+    char line[1024], id[64];
+    request_log::id(id, sizeof(id), 0);
     admitted(line, sizeof(line), id, 0, 0, 1);
+    queued(line, sizeof(line), id, 1, 0, 0.);
     prefill(line, sizeof(line), id, 0, 1, 0, 0.);
     progress(line, sizeof(line), id, "answering", 0, 1, 0., 0.);
-    done(line, sizeof(line), id, "stop", false, 1, 0, 1, 0., 0., 0.);
+    done(line, sizeof(line), id, "stop", false, 1, 0, 1, 0., 0., 0., 0., 0., 0.);
     error(line, sizeof(line), id, 400, "bad_request", "messages");
 }
 
