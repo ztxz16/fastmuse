@@ -21,14 +21,52 @@ inline int64_t serverMiB(int batch, int context, int threads, bool prefix, int m
     return 1024 + 16 * threads + (buffers + sampler + BytesPerMiB - 1) / BytesPerMiB;
 }
 
-constexpr uint64_t cpuVisionBytes(int media, int threads) {
+constexpr size_t cpuVisionWeightElements() {
     constexpr size_t W = VisionWidth, M = VisionMLP, D = VisionDepth;
-    const size_t maxMerged = std::min(media, MaxImageTokens), maxPatches = maxMerged * 4;
     const size_t layer = 4 * W + size_t(3 * W) * W + 3 * W + size_t(W) * W + W + M * W + M + W * M + W;
-    const size_t weights = size_t(W) * Patch + 1024 * W + 4 * W + D * layer + size_t(4096) * (4 * W) +
-                           4096 * 4096 + size_t(H) * 4096 + 65536;
-    const size_t workspace = maxPatches * (7 * W + M) + maxMerged * H + size_t(threads + 1) * maxPatches + 65536;
-    return (weights + workspace) * sizeof(float) + maxMerged * H * sizeof(uint16_t) + 2 * 24 * 4096 * sizeof(float);
+    return size_t(W) * Patch + 1024 * W + 4 * W + D * layer + size_t(Q) * (4 * W) + size_t(Q) * Q +
+           size_t(H) * Q + 65536;
+}
+
+constexpr size_t cpuVisionWorkspaceElements(int media, int threads, bool bf16) {
+    constexpr size_t W = VisionWidth, M = VisionMLP;
+    const size_t maxMerged = std::min(media, MaxImageTokens), maxPatches = maxMerged * 4;
+    const size_t base = maxPatches * (7 * W + M) + maxMerged * H + size_t(threads + 1) * maxPatches + 65536;
+    return base + (bf16 ? VisionMaxMatrix : 0);
+}
+
+constexpr size_t cpuVisionPinnedBytes(int media) {
+    return std::min(media, MaxImageTokens) * H * sizeof(uint16_t);
+}
+
+constexpr size_t cpuVisionRopeBytes() { return 2 * 24 * 4096 * sizeof(float); }
+
+constexpr uint64_t cpuVisionBytes(int media, int threads, bool bf16, bool pinned) {
+    const size_t weightBytes = cpuVisionWeightElements() * (bf16 ? sizeof(uint16_t) : sizeof(float));
+    return weightBytes + cpuVisionWorkspaceElements(media, threads, bf16) * sizeof(float) +
+           (pinned ? cpuVisionPinnedBytes(media) : 0) + cpuVisionRopeBytes();
+}
+
+constexpr uint64_t cpuVisionBytes(int media, int threads, bool bf16) {
+    return cpuVisionBytes(media, threads, bf16, true);
+}
+
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+inline constexpr bool CpuVisionBf16Storage = true;
+#else
+inline constexpr bool CpuVisionBf16Storage = false;
+#endif
+
+constexpr uint64_t cpuVisionBytes(int media, int threads) {
+    return cpuVisionBytes(media, threads, CpuVisionBf16Storage);
+}
+
+constexpr int64_t cpuVisionMiB(int media, int threads, bool bf16, bool pinned) {
+    return (cpuVisionBytes(media, threads, bf16, pinned) + BytesPerMiB - 1) / BytesPerMiB;
+}
+
+constexpr int64_t cpuVisionMiB(int media, int threads, bool bf16) {
+    return (cpuVisionBytes(media, threads, bf16) + BytesPerMiB - 1) / BytesPerMiB;
 }
 
 constexpr int64_t cpuVisionMiB(int media, int threads) {

@@ -7,6 +7,7 @@ constexpr int H = 6656, Q = 4096, KV = 256, D = 128, F = 19968, L = 52, Packed =
 constexpr int DraftLayers = 5, DraftKV = 1024, DraftQKV = Q + 2 * DraftKV, Rank = 256;
 constexpr int Dynamic = 4 * (H / 16), Mask = 201818;
 constexpr int VisionWidth = 1536, VisionMLP = 8960, VisionDepth = 50, Patch = 1176;
+constexpr size_t VisionMaxMatrix = size_t(H) * Q;
 // Split by output channels. The main rank also owns the text workspace.
 // Keep both shards aligned to full 128-column tiles.
 constexpr int VisionMlpMain = 3840, VisionOutMain = 640;

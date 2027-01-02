@@ -1,4 +1,6 @@
 #include "core.h"
+#include "cache_config.h"
+#include "cpu_vision_config.h"
 #include "metadata.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -87,22 +89,35 @@ struct Reader {
         for (int fd : fds)
             close(fd);
     }
-    void operator()(const std::string &name, const std::vector<int> &shape, float *dst) {
+    const TensorLoc &locate(const std::string &name, const std::vector<int> &shape) {
         auto it = map.find(name);
-        if (it == map.end() || it->second.shape != shape || it->second.dtype != "BF16")
+        size_t elements = 1;
+        for (int d : shape)
+            elements *= size_t(d);
+        if (it == map.end() || it->second.shape != shape || it->second.dtype != "BF16" ||
+            it->second.size != elements * sizeof(uint16_t))
             throw std::runtime_error("missing/bad tensor " + name);
-        auto &t = it->second;
-        std::vector<uint16_t> raw(t.size / 2);
+        return it->second;
+    }
+    void read(const TensorLoc &t, const std::string &name, void *dst) {
         size_t got = 0;
         while (got < t.size) {
-            ssize_t n = pread(fds[t.shardIdx], reinterpret_cast<char *>(raw.data()) + got,
-                             t.size - got, off_t(t.offset + got));
+            ssize_t n = pread(fds[t.shardIdx], static_cast<char *>(dst) + got, t.size - got,
+                              off_t(t.offset + got));
             if (n <= 0)
                 throw std::runtime_error("short tensor pread " + name + " off=" + std::to_string(t.offset) + " got=" + std::to_string(got) + " size=" + std::to_string(t.size) + " ret=" + std::to_string(n) + " errno=" + std::string(strerror(errno)));
             got += size_t(n);
         }
+    }
+    void operator()(const std::string &name, const std::vector<int> &shape, float *dst) {
+        auto &t = locate(name, shape);
+        std::vector<uint16_t> raw(t.size / 2);
+        read(t, name, raw.data());
         for (size_t i = 0; i < raw.size(); ++i)
             dst[i] = std::bit_cast<float>(uint32_t(raw[i]) << 16);
+    }
+    void operator()(const std::string &name, const std::vector<int> &shape, B *dst) {
+        read(locate(name, shape), name, dst);
     }
 };
 
@@ -328,6 +343,16 @@ std::vector<unsigned char> makeImage(int height, int width, uint32_t seed) {
     }
     return img;
 }
+
+uint64_t outputDigest(const std::vector<B> &values) {
+    uint64_t h = 14695981039346656037ull;
+    const auto *p = reinterpret_cast<const unsigned char *>(values.data());
+    for (size_t i = 0; i < values.size() * sizeof(B); ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -356,8 +381,20 @@ int main(int argc, char **argv) try {
         c.cpuVisionCpus = argv[4];
 
     auto t0 = std::chrono::steady_clock::now();
-    fastmuse::cpuVisionLoad(c, ij, [&reader](const std::string &n, const std::vector<int> &sh, float *d) { reader(n, sh, d); });
+    fastmuse::cpuVisionLoad(
+        c, ij, [&reader](const std::string &n, const std::vector<int> &sh, float *d) { reader(n, sh, d); },
+        [&reader](const std::string &n, const std::vector<int> &sh, B *d) { reader(n, sh, d); });
     double loadSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const int threadsInUse = fastmuse::cpuVisionThreadsInUse();
+    if (threadsInUse <= 0 || threadsInUse > fastmuse::cpuVisionThreadCount(c))
+        throw std::runtime_error("CPU vision actual thread count exceeds request");
+    const uint64_t actualBytes = fastmuse::cpuVisionFootprint();
+    const uint64_t expectedBytes = fastmuse::cachecfg::cpuVisionBytes(
+        c.media, threadsInUse, fastmuse::cpuVisionBf16Storage(), !c.prefix);
+    printf("footprint bytes: actual=%llu expected=%llu\n", (unsigned long long)actualBytes,
+           (unsigned long long)expectedBytes);
+    if (actualBytes != expectedBytes)
+        throw std::runtime_error("CPU vision footprint differs from budget");
     long n0After = memFree("/sys/devices/system/node/node0/meminfo");
     long n1After = memFree("/sys/devices/system/node/node1/meminfo");
     printf("load wall=%.2fs; node0 MemFree delta=%ld MB, node1 MemFree delta=%ld MB\n", loadSec,
@@ -365,6 +402,7 @@ int main(int argc, char **argv) try {
 
     bool benchOnly = argc > 3 && std::string(argv[3]) == "bench";
     bool smokeOnly = argc > 3 && std::string(argv[3]) == "smoke";
+    bool referenceOnly = argc > 3 && std::string(argv[3]) == "reference";
     int failures = 0;
     if (!benchOnly && !smokeOnly) {
         RefModel ref(reader);
@@ -402,13 +440,17 @@ int main(int argc, char **argv) try {
         }
         double cos = dot / (sqrt(ng) * sqrt(nw) + 1e-30);
         printf("case h=%d w=%d (merged=%d): cos=%.8f maxAbs=%.5f >2ulp=%.4f%% exact=%.2f%% fast=%.3fs "
-               "ref=%.2fs\n",
+               "ref=%.2fs digest=%016llx\n",
                cs.h, cs.w, merged, cos, maxAbs, 100.0 * diffUlps / total, 100.0 * same / total, fastSec,
-               refSec);
+               refSec, (unsigned long long)outputDigest(got));
         if (cos < 0.98 || maxAbs > 20.0)
             failures++;
     }
 
+    }
+    if (referenceOnly) {
+        printf("%s\n", failures ? "SELFTEST FAIL" : "SELFTEST PASS");
+        return failures ? 1 : 0;
     }
 bench_end:
     // Max budget 512 merged tokens: 16 x 32 merged grid => 448 x 896 pixels.
@@ -426,8 +468,8 @@ bench_end:
             double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta)
                     .count();
-            printf("bench %dx%d (merged=%d, patches=%d) rep=%d: %.1f ms\n", height, width, merged,
-                   (height / 14) * (width / 14), rep, ms);
+            printf("bench %dx%d (merged=%d, patches=%d) rep=%d: %.1f ms digest=%016llx\n", height, width,
+                   merged, (height / 14) * (width / 14), rep, ms, (unsigned long long)outputDigest(out));
         }
     }
 

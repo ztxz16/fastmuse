@@ -2,6 +2,7 @@
 #include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
 #include "cache_config.h"
+#include "cpu_vision_config.h"
 #include "chat.h"
 #include <chrono>
 #include <cstdio>
@@ -78,7 +79,9 @@ void configureCache(Config &c, bool server, std::optional<bool> prefix, std::opt
     }
     const uint64_t features = (uint64_t(c.media) * c.batch + 2ull * std::min(c.media, c.imageTokens)) * H * 2;
     const int64_t mediaMiB = (features + cachecfg::BytesPerMiB - 1) / cachecfg::BytesPerMiB +
-                             (c.cpuVision ? cachecfg::cpuVisionMiB(c.media, c.cpuVisionThreads) : 0);
+                             (c.cpuVision ? cachecfg::cpuVisionMiB(c.media, cpuVisionThreadCount(c),
+                                                                   cachecfg::CpuVisionBf16Storage, !c.prefix)
+                                          : 0);
     if (automatic) {
         const auto spare = available - mediaMiB - cachecfg::serverMiB(c.batch, c.context, c.threads, true, c.media);
         // Mapped GGUF weights take priority over optional snapshots.

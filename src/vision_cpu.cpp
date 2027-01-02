@@ -1,4 +1,6 @@
 #include "core.h"
+#include "cache_config.h"
+#include "cpu_vision_config.h"
 #include <cblas.h>
 #include <numa.h>
 #include <pthread.h>
@@ -27,6 +29,18 @@ constexpr int HeadDim = 96;
 constexpr int PosTable = 4096;
 constexpr float AttScale = 0.10206207261596575f;
 
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+using StoredWeight = B;
+constexpr bool bf16Storage = true;
+#else
+using StoredWeight = float;
+constexpr bool bf16Storage = false;
+#endif
+static_assert(size_t(3 * W) * W <= VisionMaxMatrix && size_t(VisionMLP) * W <= VisionMaxMatrix &&
+              size_t(Q) * (4 * W) <= VisionMaxMatrix && size_t(Q) * Q <= VisionMaxMatrix &&
+              size_t(H) * Q == VisionMaxMatrix);
+inline float toFloat(float x) { return x; }
+inline float toFloat(B x) { return std::bit_cast<float>(uint32_t(std::bit_cast<uint16_t>(x)) << 16); }
 inline B bf(float x) {
     uint32_t u = std::bit_cast<uint32_t>(x);
     return std::bit_cast<B>(uint16_t((u + 32767 + ((u >> 16) & 1)) >> 16));
@@ -51,35 +65,6 @@ inline std::pair<int, int> slice(int total, int tid, int count) {
     return {a, a + q + (tid < r ? 1 : 0)};
 }
 
-std::vector<int> parseCpuList(const std::string &text) {
-    std::vector<int> out;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t comma = text.find(',', pos);
-        std::string part = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-        if (part.empty())
-            throw std::runtime_error("Empty entry in --cpu-vision-cpus");
-        size_t dash = part.find('-');
-        int a = 0, b = -1;
-        if (dash == std::string::npos) {
-            a = b = std::stoi(part);
-        } else {
-            a = std::stoi(part.substr(0, dash));
-            b = std::stoi(part.substr(dash + 1));
-        }
-        if (a < 0 || b < a || b >= CPU_SETSIZE || b - a > 4096)
-            throw std::runtime_error("Invalid range in --cpu-vision-cpus: " + part);
-        for (int c = a; c <= b; ++c)
-            out.push_back(c);
-        if (comma == std::string::npos)
-            break;
-        pos = comma + 1;
-    }
-    if (out.empty())
-        throw std::runtime_error("Empty --cpu-vision-cpus");
-    return out;
-}
-
 struct NumaBuf {
     void *p = nullptr;
     size_t bytes = 0;
@@ -100,19 +85,19 @@ struct NumaBuf {
     NumaBuf &operator=(const NumaBuf &) = delete;
 };
 
-struct Slab {
+template <typename T> struct Slab {
     NumaBuf mem;
     size_t cap = 0, used = 0;
-    void init(size_t floats, int node) {
-        mem.alloc(floats * sizeof(float), node);
-        cap = floats;
+    void init(size_t elements, int node) {
+        mem.alloc(elements * sizeof(T), node);
+        cap = elements;
         used = 0;
     }
-    float *take(size_t n) {
+    T *take(size_t n) {
         n = (n + 63) & ~size_t(63);
         if (used + n > cap)
             throw std::runtime_error("CPU vision slab overflow");
-        float *p = mem.as<float>() + used;
+        T *p = mem.as<T>() + used;
         used += n;
         return p;
     }
@@ -125,10 +110,10 @@ struct Job {
     int n = 0, h = 0, w = 0, N = 0, K = 0;
     int hArg = 0, wArg = 0, heightPx = 0, widthPx = 0, scoreStride = 0;
     bool gelu = false, local = false;
-    const float *in = nullptr, *weight = nullptr, *bias = nullptr, *res = nullptr, *table = nullptr;
-    const float *lnW = nullptr, *lnB = nullptr;
+    const float *in = nullptr, *res = nullptr, *table = nullptr;
+    const StoredWeight *weight = nullptr, *bias = nullptr, *lnW = nullptr, *lnB = nullptr, *position = nullptr;
     float *x = nullptr, *y = nullptr, *gemmOut = nullptr, *dst = nullptr, *resOut = nullptr,
-          *scores = nullptr;
+          *scores = nullptr, *weightTmp = nullptr;
     const unsigned char *pixels = nullptr;
     B *outBf = nullptr;
 };
@@ -137,7 +122,8 @@ static void execJob(const Job &j, int tid, int T) {
     switch (j.kind) {
     case J_LN: {
         auto [r0, r1] = slice(j.n, tid, T);
-        const float *x = j.in, *w = j.lnW, *b = j.lnB;
+        const float *x = j.in;
+        const StoredWeight *w = j.lnW, *b = j.lnB;
         float *y = j.y;
         for (int r = r0; r < r1; ++r) {
             const float *xr = x + size_t(r) * W;
@@ -153,7 +139,7 @@ static void execJob(const Job &j, int tid, int T) {
             float *yr = y + size_t(r) * W;
 #pragma omp simd
             for (int k = 0; k < W; ++k)
-                yr[k] = roundBf((xr[k] - mean) * inv * w[k] + b[k]);
+                yr[k] = roundBf((xr[k] - mean) * inv * toFloat(w[k]) + toFloat(b[k]));
         }
         return;
     }
@@ -162,13 +148,24 @@ static void execJob(const Job &j, int tid, int T) {
         int nc = c1 - c0;
         if (nc <= 0)
             return;
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, j.n, nc, j.K, 1.0f, j.in, j.K,
-                    j.weight + size_t(c0) * j.K, j.K, 0.0f, j.gemmOut + c0, j.N);
-        const float *bias = j.bias, *res = j.res;
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+        float *weight = j.weightTmp + size_t(c0) * j.K;
+        const StoredWeight *src = j.weight + size_t(c0) * j.K;
+        size_t count = size_t(nc) * j.K;
+#pragma omp simd
+        for (size_t i = 0; i < count; ++i)
+            weight[i] = toFloat(src[i]);
+#else
+        const float *weight = j.weight + size_t(c0) * j.K;
+#endif
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, j.n, nc, j.K, 1.0f, j.in, j.K, weight,
+                    j.K, 0.0f, j.gemmOut + c0, j.N);
+        const StoredWeight *bias = j.bias;
+        const float *res = j.res;
         bool gelu = j.gelu;
         for (int r = 0; r < j.n; ++r) {
             const float *g = j.gemmOut + size_t(r) * j.N + c0;
-            const float *bs = bias ? bias + c0 : nullptr;
+            const StoredWeight *bs = bias ? bias + c0 : nullptr;
             const float *rr = res ? res + size_t(r) * j.N + c0 : nullptr;
             float *d = j.dst ? j.dst + size_t(r) * j.N + c0 : nullptr;
             B *ob = j.outBf ? j.outBf + size_t(r) * j.N + c0 : nullptr;
@@ -180,7 +177,7 @@ static void execJob(const Job &j, int tid, int T) {
                 for (int k = 0; k < nc; ++k) {
                     float v = g[k];
                     if (bs)
-                        v += bs[k];
+                        v += toFloat(bs[k]);
                     if (gelu)
                         v = 0.5f * v * (1.f + fastErf(v * 0.70710678118f));
                     if (rr)
@@ -193,7 +190,7 @@ static void execJob(const Job &j, int tid, int T) {
     }
     case J_ADDPOS: {
         auto [r0, r1] = slice(j.n, tid, T);
-        const float *table = j.table;
+        const StoredWeight *table = j.position;
         float *x = j.x;
         int hArg = j.hArg, wArg = j.wArg;
         for (int r = r0; r < r1; ++r) {
@@ -207,7 +204,8 @@ static void execJob(const Job &j, int tid, int T) {
                 for (int y = top; y <= top + 1; ++y)
                     for (int a = left; a <= left + 1; ++a)
                         if (y >= 0 && y < 32 && a >= 0 && a < 32)
-                            f += table[(y * 32 + a) * W + k] * (1.f - fabsf(a - u)) * (1.f - fabsf(y - v));
+                            f += toFloat(table[(y * 32 + a) * W + k]) * (1.f - fabsf(a - u)) *
+                                 (1.f - fabsf(y - v));
                 row[k] = roundBf(row[k] + f);
             }
         }
@@ -416,8 +414,8 @@ struct Pool {
 };
 
 struct LayerW {
-    float *ln1w, *ln1b, *ln2w, *ln2b;
-    float *qkvW, *qkvB, *projW, *projB, *fc1W, *fc1B, *fc2W, *fc2B;
+    StoredWeight *ln1w, *ln1b, *ln2w, *ln2b;
+    StoredWeight *qkvW, *qkvB, *projW, *projB, *fc1W, *fc1B, *fc2W, *fc2B;
 };
 
 struct CpuVision {
@@ -429,12 +427,14 @@ struct CpuVision {
     std::unique_ptr<Pool> pool;
     std::mutex callMutex;
 
-    Slab wslab, wk;
+    Slab<StoredWeight> wslab;
+    Slab<float> wk;
     NumaBuf ropeMem;
-    float *embedding, *pos, *preW, *preB, *postW, *postB;
+    StoredWeight *embedding, *pos, *preW, *preB, *postW, *postB;
     LayerW layer[Depth];
-    float *adapter1W, *adapter2W, *projectW;
+    StoredWeight *adapter1W, *adapter2W, *projectW;
     float *hidden, *normal, *packed, *att, *mid, *foldBuf, *gemmTmp, *scores;
+    float *weightTmp = nullptr;
     B *pinnedOut = nullptr;
 
     ~CpuVision() {
@@ -443,7 +443,7 @@ struct CpuVision {
             cudaFreeHost(pinnedOut);
     }
 
-    void runLn(const float *x, float *y, const float *w, const float *b, int n) {
+    void runLn(const float *x, float *y, const StoredWeight *w, const StoredWeight *b, int n) {
         Job j{};
         j.kind = J_LN;
         j.n = n;
@@ -454,8 +454,12 @@ struct CpuVision {
         pool->run(j);
     }
 
-    void runLinear(const float *in, const float *weight, const float *bias, float *gemmOut,
+    void runLinear(const float *in, const StoredWeight *weight, const StoredWeight *bias, float *gemmOut,
                    float *dst, const float *res, bool gelu, int rows, int N, int K, B *outBf = nullptr) {
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+        if (size_t(N) * size_t(K) > VisionMaxMatrix)
+            throw std::runtime_error("CPU vision weight exceeds conversion scratch");
+#endif
         Job j{};
         j.kind = J_LINEAR;
         j.n = rows;
@@ -463,6 +467,7 @@ struct CpuVision {
         j.K = K;
         j.in = in;
         j.weight = weight;
+        j.weightTmp = weightTmp;
         j.bias = bias;
         j.gemmOut = gemmOut;
         j.dst = dst;
@@ -473,17 +478,18 @@ struct CpuVision {
     }
 
     void init(const Config &c, bool ijPos,
-              const std::function<void(const std::string &, const std::vector<int> &, float *)> &reader) {
+              const std::function<void(const std::string &, const std::vector<int> &, float *)> &reader,
+              const std::function<void(const std::string &, const std::vector<int> &, B *)> &readerBf) {
         cfg = c;
         ij = ijPos;
         limit = c.media;
-        int maxMerged = std::min(limit, 4096);
+        int maxMerged = std::min(limit, MaxImageTokens);
         maxPatches = maxMerged * 4;
 
         int numaNode = c.cpuVisionNuma;
         bool bind = c.cpuVisionCpus != nullptr;
         if (bind) {
-            cpus = parseCpuList(c.cpuVisionCpus);
+            cpus = parseCpuVisionCpus(c.cpuVisionCpus);
             if (cpus.empty())
                 throw std::runtime_error("CPU vision CPU list is empty");
             threads = int(cpus.size());
@@ -508,20 +514,23 @@ struct CpuVision {
         openblas_set_num_threads(1);
         pool = std::make_unique<Pool>(threads, cpus, bind);
 
-        size_t layerFloats = 4 * W + size_t(3 * W) * W + 3 * W + size_t(W) * W + W +
-                             size_t(VisionMLP) * W + VisionMLP + size_t(W) * VisionMLP + W;
-        size_t totalFloats = size_t(W) * Patch + 1024 * W + 4 * W + Depth * layerFloats +
-                             size_t(4096) * (4 * W) + 4096 * 4096 + size_t(H) * 4096 + 65536;
-        wslab.init(totalFloats, numaNode);
+        wslab.init(cachecfg::cpuVisionWeightElements(), numaNode);
 
+        auto read = [&](const std::string &name, const std::vector<int> &shape, StoredWeight *dst) {
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+            readerBf(name, shape, dst);
+#else
+            reader(name, shape, dst);
+#endif
+        };
         auto loadMat = [&](const std::string &name, int n, int k) {
-            float *p = wslab.take(size_t(n) * k);
-            reader(name, {n, k}, p);
+            StoredWeight *p = wslab.take(size_t(n) * k);
+            read(name, {n, k}, p);
             return p;
         };
         auto loadVec = [&](const std::string &name, int n) {
-            float *p = wslab.take(n);
-            reader(name, {n}, p);
+            StoredWeight *p = wslab.take(n);
+            read(name, {n}, p);
             return p;
         };
 
@@ -541,11 +550,11 @@ struct CpuVision {
             l.ln2b = loadVec(p + "norm2.bias", W);
             l.qkvW = wslab.take(size_t(3 * W) * W);
             l.qkvB = wslab.take(3 * W);
-            float *dw = l.qkvW, *db = l.qkvB;
+            StoredWeight *dw = l.qkvW, *db = l.qkvB;
             for (const char *name : {"q_proj", "k_proj", "v_proj"}) {
                 std::string key = p + "attn." + name;
-                reader(key + ".weight", {W, W}, dw);
-                reader(key + ".bias", {W}, db);
+                read(key + ".weight", {W, W}, dw);
+                read(key + ".bias", {W}, db);
                 dw += size_t(W) * W;
                 db += W;
             }
@@ -556,12 +565,11 @@ struct CpuVision {
             l.fc2W = loadMat(p + "mlp.fc2.weight", W, VisionMLP);
             l.fc2B = loadVec(p + "mlp.fc2.bias", W);
         }
-        adapter1W = loadMat("model.vision_adapter.fc1.weight", 4096, 4 * W);
-        adapter2W = loadMat("model.vision_adapter.fc2.weight", 4096, 4096);
-        projectW = loadMat("model.vision_projection.weight", H, 4096);
+        adapter1W = loadMat("model.vision_adapter.fc1.weight", Q, 4 * W);
+        adapter2W = loadMat("model.vision_adapter.fc2.weight", Q, Q);
+        projectW = loadMat("model.vision_projection.weight", H, Q);
 
-        size_t workFloats = size_t(maxPatches) * (7 * W + VisionMLP) + size_t(maxMerged) * H +
-                            size_t(threads + 1) * maxPatches + 65536;
+        size_t workFloats = cachecfg::cpuVisionWorkspaceElements(c.media, threads, bf16Storage);
         wk.init(workFloats, numaNode);
         size_t cur = 0;
         auto wtake = [&](size_t n) {
@@ -580,12 +588,15 @@ struct CpuVision {
         foldBuf = wtake(size_t(maxPatches) * W);
         gemmTmp = wtake(std::max(size_t(maxPatches) * W, size_t(maxMerged) * H));
         scores = wtake(size_t(threads) * maxPatches);
+#if FASTMUSE_CPU_VISION_BF16_STORAGE
+        weightTmp = wtake(VisionMaxMatrix);
+#endif
 
-        size_t pinnedBytes = size_t(maxMerged) * H * sizeof(B);
+        size_t pinnedBytes = cachecfg::cpuVisionPinnedBytes(c.media);
         if (!c.prefix)
             GPU(cudaHostAlloc(reinterpret_cast<void **>(&pinnedOut), pinnedBytes, cudaHostAllocDefault));
 
-        ropeMem.alloc(size_t(2 * 24 * PosTable) * sizeof(float), numaNode);
+        ropeMem.alloc(cachecfg::cpuVisionRopeBytes(), numaNode);
         float *ct = ropeMem.as<float>(), *st = ct + 24 * PosTable;
         for (int d = 0; d < 24; ++d) {
             float denom = powf(10000.f, float(d) / 24.f);
@@ -641,7 +652,7 @@ struct CpuVision {
         jpos.hArg = ij ? w : h;
         jpos.wArg = ij ? h : w;
         jpos.x = normal;
-        jpos.table = pos;
+        jpos.position = pos;
         pool->run(jpos);
 
         runLn(normal, hidden, preW, preB, n);
@@ -686,9 +697,9 @@ struct CpuVision {
         jf.dst = foldBuf;
         pool->run(jf);
 
-        runLinear(foldBuf, adapter1W, nullptr, mid, mid, nullptr, true, merged, 4096, 4 * W);
-        runLinear(mid, adapter2W, nullptr, packed, packed, nullptr, true, merged, 4096, 4096);
-        runLinear(packed, projectW, nullptr, gemmTmp, nullptr, nullptr, false, merged, H, 4096, dst);
+        runLinear(foldBuf, adapter1W, nullptr, mid, mid, nullptr, true, merged, Q, 4 * W);
+        runLinear(mid, adapter2W, nullptr, packed, packed, nullptr, true, merged, Q, Q);
+        runLinear(packed, projectW, nullptr, gemmTmp, nullptr, nullptr, false, merged, H, Q, dst);
         return merged;
     }
 };
@@ -698,8 +709,8 @@ std::unique_ptr<CpuVision> g_cpuVisionOwner;
 } // namespace
 
 void cpuVisionLoad(const Config &c, bool ijPositions,
-                   const std::function<void(const std::string &, const std::vector<int> &, float *)>
-                       &reader) {
+                   const std::function<void(const std::string &, const std::vector<int> &, float *)> &reader,
+                   const std::function<void(const std::string &, const std::vector<int> &, B *)> &readerBf) {
     if (g_cpuVision) {
         const auto &old = g_cpuVision->cfg;
         if (old.media != c.media || old.cpuVisionNuma != c.cpuVisionNuma || old.cpuVisionThreads != c.cpuVisionThreads ||
@@ -711,14 +722,35 @@ void cpuVisionLoad(const Config &c, bool ijPositions,
     }
     auto start = std::chrono::steady_clock::now();
     auto v = std::make_unique<CpuVision>();
-    v->init(c, ijPositions, reader);
+    v->init(c, ijPositions, reader, readerBf);
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     g_cpuVision = v.get();
     g_cpuVisionOwner = std::move(v);
+    const double workspaceMiB =
+        double(cachecfg::cpuVisionWorkspaceElements(c.media, g_cpuVision->threads, false) * sizeof(float)) /
+        (1024.0 * 1024.0);
+    const double scratchMiB = double(bf16Storage ? VisionMaxMatrix * sizeof(float) : 0) / (1024.0 * 1024.0);
     fprintf(stderr,
-            "fastmuse: CPU vision loaded on NUMA node %d (cpus=%s, %d threads, media=%d, %.1fs, %.2f GiB weights)\n",
+            "fastmuse: CPU vision loaded on NUMA node %d (cpus=%s, %d threads, media=%d, %.1fs, storage=%s, %.2f GiB weights, workspace=%.1f MiB, scratch=%.1f MiB, budget_mib=%lld)\n",
             c.cpuVisionNuma, g_cpuVision->cpuSpec.c_str(), g_cpuVision->threads, c.media, sec,
-            double(g_cpuVision->wslab.used * sizeof(float)) / (1024.0 * 1024.0 * 1024.0));
+            bf16Storage ? "bf16" : "fp32",
+            double(g_cpuVision->wslab.used * sizeof(StoredWeight)) / (1024.0 * 1024.0 * 1024.0), workspaceMiB,
+            scratchMiB,
+            (long long)cachecfg::cpuVisionMiB(c.media, g_cpuVision->threads, bf16Storage, !c.prefix));
+}
+
+bool cpuVisionBf16Storage() { return bf16Storage; }
+int cpuVisionThreadsInUse() { return g_cpuVision ? g_cpuVision->threads : 0; }
+
+// Reserved slab capacities before page rounding; pinned output counts only when allocated.
+uint64_t cpuVisionFootprint() {
+    if (!g_cpuVision)
+        return 0;
+    const auto *v = g_cpuVision;
+    uint64_t bytes = v->wslab.cap * sizeof(StoredWeight) + v->wk.cap * sizeof(float) + v->ropeMem.bytes;
+    if (v->pinnedOut)
+        bytes += cachecfg::cpuVisionPinnedBytes(v->limit);
+    return bytes;
 }
 
 void cpuVisionCompute(const unsigned char *pair, int height, int width, B *dst) {
