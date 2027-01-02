@@ -5,6 +5,7 @@
 #include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include "chat.h"
 #include "sampling.h"
+#include "request_log.h"
 #include <algorithm>
 #include <array>
 #include "http_socket.h"
@@ -37,6 +38,8 @@ struct Client {
     int prompt = 0, offset = 0, cached = 0, feature = 0, limit = 0, generated = 0, last = 0;
     bool visual = false, cacheVisual = false, stream = false, usage = false, active = false;
     Clock::time_point touched{};
+    char requestId[13]{};
+    Clock::time_point started{}, logBeat{};
     fhv1::Timing timing;
     Sampling sampler;
     void allocate(size_t inputBytes) {
@@ -69,6 +72,7 @@ struct Client {
         sent = 0;
         visual = cacheVisual = stream = usage = false;
         touched = Clock::now();
+        requestId[0] = 0;
         timing = {};
         sampler = {};
     }
@@ -83,6 +87,12 @@ struct Client {
                 : code == 404 ? "Unknown model or endpoint"
                               : "Invalid request or unsupported parameter");
         out.add("\"}}");
+        if (requestId[0]) {
+            char line[1024];
+            View errCode = code == 503 ? View("engine_busy") : code == 404 ? View("not_found") : View("bad_request");
+            request_log::error(line, sizeof(line), requestId, code, errCode, {});
+            request_log::emit(line);
+        }
     }
     void usageJson() {
         out.add(",\"usage\":{\"prompt_tokens\":");
@@ -191,6 +201,7 @@ struct Server {
     fhv1::Sample metrics;
     fhv1::Json snapshot;
     std::vector<Client> clients;
+    uint64_t requestSequence = 0;
     std::vector<pollfd> events;
     std::vector<int> tokens, incoming;
     int retained[MaxBatch]{};
@@ -240,6 +251,7 @@ struct Server {
         metrics.prefillRows = metrics.batchReplays = 0;
         if (c.draft)
             metrics.accepted = metrics.proposed = 0;
+        request_log::warm();
         if (!c.prefix)
             return;
         prefillLogits.resize(Vocab);
@@ -329,6 +341,40 @@ struct Server {
             sampleWork[i] = {i, scores[i]};
         return sample(sampler, sampleWork.data(), Vocab);
     }
+    void beginRequest(Client &x) {
+        request_log::id(x.requestId, sizeof(x.requestId), ++requestSequence);
+        x.started = x.logBeat = Clock::now();
+    }
+    void logDone(Client &x, View finish, bool cancel) {
+        auto firstUs = x.timing.firstUs();
+        auto decodeUs = x.timing.decodeUs();
+        char line[1024];
+        request_log::done(line, sizeof(line), x.requestId, finish, cancel, x.prompt, x.cached,
+                          x.generated, request_log::seconds(Clock::now() - x.started),
+                          firstUs < 0 ? -1 : firstUs / 1e6, decodeUs < 0 ? -1 : decodeUs / 1e6);
+        request_log::emit(line);
+    }
+    void progress(Client &x, Clock::time_point now) {
+        if (!x.active || !x.requestId[0] || now - x.logBeat < std::chrono::seconds(1))
+            return;
+        double elapsed = request_log::seconds(now - x.started);
+        char line[1024];
+        if (x.phase == Prefill) {
+            request_log::prefill(line, sizeof(line), x.requestId, x.offset, x.prompt, x.cached, elapsed);
+        } else if (x.phase == Decode) {
+            View phase = x.channel == Reasoning ? View("thinking")
+                         : x.channel == Answer  ? View("answering")
+                         : x.channel == Tool    ? View("writing a tool call")
+                                                : View("generating");
+            auto decodeUs = x.timing.decodeUs();
+            request_log::progress(line, sizeof(line), x.requestId, phase, x.generated, x.limit,
+                                  decodeUs < 0 ? -1 : decodeUs / 1e6, elapsed);
+        } else {
+            return;
+        }
+        request_log::emit(line);
+        x.logBeat = now;
+    }
     ~Server() {
         if (spillPool)
             engine.unpinHost(spillPool);
@@ -338,6 +384,7 @@ struct Server {
     }
     void release(Client &x) {
         if (x.active) {
+            logDone(x, "cancel", true);
             meter.fail();
             if (c.prefix) {
                 auto keep = admission::abortRetained(x.visual, x.phase == Decode, x.prompt, x.generated,
@@ -399,6 +446,7 @@ struct Server {
         }
         slotStamp[x.slot] = ++slotClock;
         meter.finish(x.prompt, x.cached, x.generated, x.timing.firstUs(), x.timing.decodeUs());
+        logDone(x, called ? "tool_calls" : eos ? "stop" : "length", false);
         slots[x.slot] = nullptr;
         x.active = false;
         // A non-streaming prefill can take longer than the socket idle timeout.
@@ -459,6 +507,7 @@ struct Server {
                 x.out.add(rendered);
             }
         } else if (path == "POST /v1/chat/completions") {
+            beginRequest(x);
             Arena mem{scratch.get(), 0, 8 * MiB};
             Doc doc(&mem, 1024, &mem);
             if (!parse(doc, body, length) || !doc.IsObject()) {
@@ -697,6 +746,9 @@ struct Server {
             x.usage = flag(field(doc, "stream_options"), "include_usage");
             if (x.stream)
                 x.out.add(streamHeaders);
+            char line[1024];
+            request_log::admitted(line, sizeof(line), x.requestId, x.prompt, x.cached, x.limit);
+            request_log::emit(line);
             if (fullHit) {
                 engine.resetHistory(slot);
                 retained[slot] = x.prompt;
@@ -922,6 +974,10 @@ struct Server {
                         flush(x, Clock::now());
                 }
             }
+            auto logNow = Clock::now();
+            for (auto x : slots)
+                if (x)
+                    progress(*x, logNow);
             // Prefix entries must be reproducible when replaying the suffix
             // with a different set of active clients. Keep their chunk boundaries
             // independent. Without caching, retain the batched GPU sampling path.

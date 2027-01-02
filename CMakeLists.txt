@@ -110,6 +110,10 @@ install(FILES third_party/flashinfer/LICENSE DESTINATION share/doc/fastmuse RENA
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_request_log tests/request_log.cpp)
+    target_compile_options(test_request_log PRIVATE -UNDEBUG)
+    target_include_directories(test_request_log PRIVATE src)
+    add_test(NAME request_log COMMAND test_request_log)
     add_executable(probe tests/probe.cpp)
     target_link_libraries(probe PRIVATE FastMuse::runtime)
     add_executable(gguf_accuracy EXCLUDE_FROM_ALL tests/gguf_accuracy.cpp)
