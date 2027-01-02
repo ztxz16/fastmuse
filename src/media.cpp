@@ -1,4 +1,5 @@
 #include "media.h"
+#include "media_budget.h"
 #include <algorithm>
 #include <cmath>
 #include <fcntl.h>
@@ -145,7 +146,10 @@ Media::~Media() {
     posix_spawn_file_actions_destroy(&actions);
 }
 bool Media::append(Buffer &p, View source, bool video, bool local) {
-    if (!cap || (video && !engine.supportsVideo()))
+    if (!cap || (video && !engine.supportsVideo()) || used >= cap)
+        return false;
+    const int gridLimit = video ? 144 : imageGridLimit(imageTokens, cap, used);
+    if (!gridLimit)
         return false;
     if (!local && !decode64(fd, source))
         return false;
@@ -184,9 +188,8 @@ bool Media::append(Buffer &p, View source, bool video, bool local) {
     if (values < 2 || height <= 0 || width <= 0 || width > 32768 || height > 32768)
         return false;
     int rows = 0, cols = 0;
-    // Per-image grid cap is independent of the total per-request media budget.
-    // Default 4096 matches the model processor's max_image_tokens.
-    grid(height, width, video ? 144 : imageTokens, rows, cols);
+    // Respect both the per-image cap and this request's remaining media budget.
+    grid(height, width, gridLimit, rows, cols);
     double fps = num > 0 && den > 0 ? double(num) / den : 24;
     int count = 1;
     if (video) {
