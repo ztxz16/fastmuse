@@ -41,6 +41,15 @@ inline View strengthValue(View effort, bool v15) {
         return v15 ? "256" : effort;
     return v15 && effort == "xhigh" ? "512" : View{};
 }
+inline View resolveEffort(const Json &body, bool v15) {
+    const auto &opts = field(body, "chat_template_kwargs");
+    const auto &effort = field(body, "reasoning_effort").IsNull() ? field(opts, "reasoning_effort")
+                                                                  : field(body, "reasoning_effort");
+    if (!effort.IsNull() && !effort.IsString())
+        return {};
+    bool thinking = flag(body, "enable_thinking", flag(opts, "enable_thinking", true));
+    return strengthValue(thinking ? str(effort) : "none", v15);
+}
 inline void system15(Buffer &p) {
     p.add("You are an open source large language model trained by Meta Superintelligence Labs"
           "\n\nKnowledge cutoff: 2026-02-28.");
@@ -99,13 +108,7 @@ inline bool chat(Buffer &p, const Json &body, char *scratch, Media *media, bool 
     if (!messages.IsArray() || messages.Empty() || (!tools.IsNull() && !tools.IsArray()))
         return false;
     bool hasTools = tools.IsArray() && !tools.Empty();
-    const auto &opts = field(body, "chat_template_kwargs");
-    const auto &effort = field(body, "reasoning_effort").IsNull() ? field(opts, "reasoning_effort")
-                                                                  : field(body, "reasoning_effort");
-    if (!effort.IsNull() && !effort.IsString())
-        return false;
-    bool thinking = flag(body, "enable_thinking", flag(opts, "enable_thinking", true));
-    View strength = strengthValue(thinking ? str(effort) : "none", v15);
+    View strength = resolveEffort(body, v15);
     if (strength.empty())
         return false;
     // "none" is a direct-answer extension, not a Glimmer 1.5 effort value.

@@ -9,6 +9,7 @@
 #include <array>
 #include "http_socket.h"
 #include <csignal>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <vector>
@@ -72,17 +73,32 @@ struct Client {
         timing = {};
         sampler = {};
     }
-    void error(int code) {
+    void error(int code, View msg = {}, View errCode = {}, View param = {}) {
         phase = Sending;
         out.clear();
         out.add(code == 503   ? "HTTP/1.1 503 Service Unavailable"
                 : code == 404 ? "HTTP/1.1 404 Not Found"
                               : "HTTP/1.1 400 Bad Request");
-        out.add("\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"message\":\"");
-        out.add(code == 503   ? "Engine busy"
-                : code == 404 ? "Unknown model or endpoint"
-                              : "Invalid request or unsupported parameter");
-        out.add("\"}}");
+        out.add("\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"message\":");
+        if (msg.empty())
+            msg = code == 503   ? View("Engine busy: no inference slot available right now; retry after current requests finish")
+                  : code == 404 ? View("Not found: unknown endpoint or model")
+                                : View("Bad request: malformed HTTP request or invalid request format");
+        out.quoted(msg);
+        out.add(",\"type\":");
+        out.quoted(code == 503 ? View("server_error") : View("invalid_request_error"));
+        out.add(",\"param\":");
+        if (param.empty())
+            out.add("null");
+        else
+            out.quoted(param);
+        out.add(",\"code\":");
+        if (errCode.empty())
+            errCode = code == 503   ? View("engine_busy")
+                      : code == 404 ? View("not_found")
+                                    : View("bad_request");
+        out.quoted(errCode);
+        out.add("}}");
     }
     void usageJson() {
         out.add(",\"usage\":{\"prompt_tokens\":");
@@ -462,7 +478,7 @@ struct Server {
             Arena mem{scratch.get(), 0, 8 * MiB};
             Doc doc(&mem, 1024, &mem);
             if (!parse(doc, body, length) || !doc.IsObject()) {
-                x.error(400);
+                x.error(400, "Invalid JSON body: expected a valid JSON object within nesting/item limits", "invalid_json");
                 return;
             }
             {
@@ -474,7 +490,8 @@ struct Server {
                         break;
                     }
                 if (!known) {
-                    x.error(404);
+                    x.error(404, "Model not found: the requested name is not served by this instance; use GET /v1/models",
+                            "model_not_found", "model");
                     return;
                 }
             }
@@ -482,17 +499,31 @@ struct Server {
                 const auto &v = field(doc, key);
                 return v.IsNull() || (v.IsNumber() && v.GetDouble() == value);
             };
-            if (!neutral("frequency_penalty", 0) || !neutral("presence_penalty", 0) ||
-                !neutral("repetition_penalty", 1)) {
-                x.error(400);
+            if (!neutral("frequency_penalty", 0)) {
+                x.error(400, "Unsupported parameter frequency_penalty: only neutral value 0 is supported; omit it or set 0", "unsupported_parameter", "frequency_penalty");
+                return;
+            }
+            if (!neutral("presence_penalty", 0)) {
+                x.error(400, "Unsupported parameter presence_penalty: only neutral value 0 is supported; omit it or set 0", "unsupported_parameter", "presence_penalty");
+                return;
+            }
+            if (!neutral("repetition_penalty", 1)) {
+                x.error(400, "Unsupported parameter repetition_penalty: only neutral value 1 is supported; omit it or set 1", "unsupported_parameter", "repetition_penalty");
                 return;
             }
             const bool defaultLimit = defaults.glimmer15 && field(doc, "max_tokens").IsNull() &&
                                       field(doc, "max_completion_tokens").IsNull();
             x.limit = integer(doc, "max_tokens", integer(doc, "max_completion_tokens", 256));
+            if (!defaultLimit && x.limit <= 0) {
+                const bool primary = !field(doc, "max_tokens").IsNull() || field(doc, "max_completion_tokens").IsNull();
+                x.error(400, primary ? "Invalid max_tokens: expected an integer >= 1 (reasoning and answer tokens share this budget)"
+                                     : "Invalid max_completion_tokens: expected an integer >= 1",
+                        "invalid_parameter", primary ? "max_tokens" : "max_completion_tokens");
+                return;
+            }
             const auto &seed = field(doc, "seed");
             if (!seed.IsNull() && !seed.IsInt64()) {
-                x.error(400);
+                x.error(400, "Invalid seed: must be an integer", "invalid_parameter", "seed");
                 return;
             }
             uint64_t value =
@@ -514,15 +545,65 @@ struct Server {
             int slot = victim;
             if (slot < 0) {
                 meter.begin(c.batch);
-                x.error(503);
+                char b[256];
+                std::snprintf(b, sizeof(b), "Engine busy: all %d inference slots are occupied by running requests; retry after a slot frees up",
+                              int(c.batch));
+                x.error(503, b, "engine_busy");
                 return;
             }
             media.reset(slot);
-            if ((!defaultLimit && (x.limit <= 0 || x.limit >= c.context)) ||
-                !sampling(x.sampler, doc, defaults.sampling) ||
-                integer(doc, "n", 1) != 1 ||
-                !chat(prompt, doc, scratch.get() + 8 * MiB, &media, defaults.glimmer15)) {
-                x.error(400);
+            if (!defaultLimit && x.limit >= c.context) {
+                char b[256];
+                std::snprintf(b, sizeof(b), "max_tokens exceeds model context: output budget %d, context %d; reduce max_tokens",
+                              x.limit, c.context);
+                x.error(400, b, "context_length_exceeded", "max_tokens");
+                return;
+            }
+            for (const char *key : {"temperature", "top_p"})
+                if (!field(doc, key).IsNull() && !field(doc, key).IsNumber()) {
+                    x.error(400, "Invalid sampling parameter: expected a number", "invalid_parameter", key);
+                    return;
+                }
+            if (!field(doc, "top_k").IsNull() && !field(doc, "top_k").IsInt()) {
+                x.error(400, "Invalid top_k: expected an integer", "invalid_parameter", "top_k");
+                return;
+            }
+            if (!sampling(x.sampler, doc, defaults.sampling)) {
+                float temperature = real(doc, "temperature", defaults.sampling.temperature);
+                float topP = real(doc, "top_p", defaults.sampling.topP);
+                int topK = integer(doc, "top_k", defaults.sampling.topK);
+                if (!std::isfinite(temperature) || temperature < 0 || temperature > 2)
+                    x.error(400, "Invalid temperature: must be a finite number between 0 and 2", "invalid_parameter", "temperature");
+                else if (!std::isfinite(topP) || topP <= 0 || topP > 1)
+                    x.error(400, "Invalid top_p: must be a finite number greater than 0 and at most 1", "invalid_parameter", "top_p");
+                else {
+                    char b[256];
+                    std::snprintf(b, sizeof(b), "Invalid top_k: expected an integer between 0 and %d", Vocab);
+                    x.error(400, b, "invalid_parameter", "top_k");
+                }
+                return;
+            }
+            if (integer(doc, "n", 1) != 1) {
+                x.error(400, "Unsupported parameter n: only n=1 is supported (single completion per request)", "unsupported_parameter", "n");
+                return;
+            }
+            const auto &messages = field(doc, "messages");
+            if (!messages.IsArray() || messages.Empty()) {
+                x.error(400, "Invalid messages: must be a non-empty array of message objects", "invalid_parameter", "messages");
+                return;
+            }
+            if (!field(doc, "tools").IsNull() && !field(doc, "tools").IsArray()) {
+                x.error(400, "Invalid tools: must be an array of tool definitions or omitted", "invalid_parameter", "tools");
+                return;
+            }
+            if (resolveEffort(doc, defaults.glimmer15).empty()) {
+                x.error(400, "Invalid reasoning_effort: check the value, model support and chat_template_kwargs",
+                        "invalid_parameter", "reasoning_effort");
+                return;
+            }
+            if (!chat(prompt, doc, scratch.get() + 8 * MiB, &media, defaults.glimmer15)) {
+                x.error(400, "Invalid message, tool or media content: check roles, content types, tool schemas, tool_call arguments, media data and tool_call_id history",
+                        "invalid_message_format", "messages");
                 return;
             }
             x.timing.start = Clock::now();
@@ -533,13 +614,39 @@ struct Server {
             if (defaultLimit)
                 x.limit = std::min(8192, c.context - x.prompt);
             int features = mediaid::countFeatureTokens(dst, x.prompt);
-            if (features != media.used || x.prompt < 2 || x.limit <= 0 || x.prompt + x.limit > c.context) {
-                x.error(400);
+            if (features != media.used) {
+                x.error(400, "Media token mismatch: processed image feature count does not match prompt media tokens; retry request",
+                        "invalid_media", "messages");
+                return;
+            }
+            if (x.prompt < 2) {
+                if (prompt.view().empty()) {
+                    x.error(400, "Prompt is empty after chat template tokenization", "invalid_parameter", "messages");
+                } else {
+                    char b[256];
+                    std::snprintf(b, sizeof(b), "Context length exceeded: tokenization exceeds model context limit %d; shorten the input",
+                                  c.context);
+                    x.error(400, b, "context_length_exceeded", "messages");
+                }
+                return;
+            }
+            if (x.prompt >= c.context) {
+                char b[256];
+                std::snprintf(b, sizeof(b), "Context length exceeded: input prompt has %d tokens, model context limit is %d; shorten the input",
+                              x.prompt, c.context);
+                x.error(400, b, "context_length_exceeded", "messages");
+                return;
+            }
+            if (x.limit <= 0 || x.prompt + x.limit > c.context) {
+                char b[256];
+                std::snprintf(b, sizeof(b), "Output budget does not fit remaining context: prompt %d, output %d, context %d; reduce max_tokens or input length",
+                              x.prompt, x.limit, c.context);
+                x.error(400, b, "context_length_exceeded", "max_tokens");
                 return;
             }
             // Count only admitted requests. Invalid input has not started inference.
             if (!meter.begin(c.batch)) {
-                x.error(503);
+                x.error(503, "Engine busy: request admission rejected by server meter limit; retry shortly", "engine_busy");
                 return;
             }
             x.visual = media.used > 0;
@@ -727,7 +834,8 @@ struct Server {
             x.phase = Prefill;
             return;
         } else {
-            x.error(404);
+            x.error(404, "Unknown endpoint or method: supported endpoints are GET /health, GET /v1/models, GET /metrics, GET /v1/capabilities and POST /v1/chat/completions",
+                    "not_found");
             return;
         }
         x.phase = Sending;
@@ -754,19 +862,19 @@ struct Server {
         auto at = req.find("\r\n\r\n");
         if (at == View::npos) {
             if (in.n > 16384)
-                x.error(400);
+                x.error(400, "HTTP request header too large: exceeds 16384-byte limit", "request_header_too_large");
             return;
         }
         auto header = req.substr(0, at);
         if (header.size() > 16384) {
-            x.error(400);
+            x.error(400, "HTTP request header too large: exceeds 16384-byte limit", "request_header_too_large");
             return;
         }
         auto first = header.find("\r\n");
         auto line = header.substr(0, first);
         size_t version = line.rfind(" HTTP/");
         if (version == View::npos) {
-            x.error(400);
+            x.error(400, "Malformed HTTP request line: expected '<METHOD> <PATH> HTTP/<version>'", "http_parse_error");
             return;
         }
         size_t size = 0;
@@ -776,12 +884,13 @@ struct Server {
             first = header.find("\r\n");
             auto v = header.substr(0, first);
             if (v.size() >= 18 && net::equal(v.data(), "transfer-encoding:", 18)) {
-                x.error(400);
+                x.error(400, "Unsupported Transfer-Encoding header: chunked request bodies are not supported; send Content-Length",
+                        "unsupported_transfer_encoding");
                 return;
             }
             if (v.size() >= 15 && net::equal(v.data(), "content-length:", 15)) {
                 if (hasLength) {
-                    x.error(400);
+                    x.error(400, "Malformed HTTP headers: duplicate Content-Length header", "http_parse_error");
                     return;
                 }
                 hasLength = true;
@@ -789,8 +898,12 @@ struct Server {
                 while (!v.empty() && (v[0] == ' ' || v[0] == '\t'))
                     v.remove_prefix(1);
                 auto r = std::from_chars(v.data(), v.data() + v.size(), size);
-                if (r.ec != std::errc{} || r.ptr != v.data() + v.size() || size > in.cap - at - 4) {
-                    x.error(400);
+                if (r.ec != std::errc{} || r.ptr != v.data() + v.size()) {
+                    x.error(400, "Invalid Content-Length header: expected a non-negative integer byte count", "http_parse_error");
+                    return;
+                }
+                if (size > in.cap - at - 4) {
+                    x.error(400, "Request body too large: Content-Length exceeds server maximum request buffer size", "request_too_large");
                     return;
                 }
             }
@@ -798,7 +911,7 @@ struct Server {
         if (in.n < at + 4 + size)
             return;
         if (in.n != at + 4 + size) {
-            x.error(400);
+            x.error(400, "HTTP body length mismatch: received more bytes than declared in Content-Length", "http_parse_error");
             return;
         }
         handle(x, line.substr(0, version), in.p.get() + at + 4, size);
