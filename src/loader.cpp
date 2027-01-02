@@ -125,6 +125,33 @@ struct Import {
         }
         require(entries.size() - before == index.size(), "Incomplete safetensors index");
     }
+    void readHostFloat(const std::string &name, const std::vector<int> &shape, float *dst) {
+        auto it = entries.find(name);
+        size_t elements = 1;
+        for (int d : shape)
+            elements *= size_t(d);
+        if (it == entries.end() || it->second.dtype != "BF16" || it->second.shape != shape ||
+            it->second.size != elements * sizeof(uint16_t))
+            throw std::runtime_error("Missing or incompatible CPU vision tensor: " + name);
+        const auto &t = it->second;
+        std::vector<uint16_t> raw(t.size / 2);
+        if (!readExact(t.file->fd, raw.data(), t.size, t.offset))
+            throw std::runtime_error("Truncated CPU vision tensor: " + name);
+        for (size_t i = 0; i < raw.size(); ++i)
+            dst[i] = std::bit_cast<float>(uint32_t(raw[i]) << 16);
+    }
+    void readHostBf(const std::string &name, const std::vector<int> &shape, B *dst) {
+        auto it = entries.find(name);
+        size_t elements = 1;
+        for (int d : shape)
+            elements *= size_t(d);
+        if (it == entries.end() || it->second.dtype != "BF16" || it->second.shape != shape ||
+            it->second.size != elements * sizeof(uint16_t))
+            throw std::runtime_error("Missing or incompatible CPU vision tensor: " + name);
+        const auto &t = it->second;
+        if (!readExact(t.file->fd, dst, t.size, t.offset))
+            throw std::runtime_error("Truncated CPU vision tensor: " + name);
+    }
     const Tensor &tensor(const std::string &name, const char *type, int n, int k, size_t size) {
         auto it = entries.find(name);
         if (it == entries.end() || it->second.dtype != type || it->second.size != size ||
@@ -1073,7 +1100,7 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
             loader.plan(d.model, d.sent != nullptr, c.draft != nullptr);
         if (files.projector)
             loader.planProjector(d.vision);
-        else if (c.media)
+        else if (c.media && !c.cpuVision)
             loader.visionWeights(d.vision);
         if (files.assistant)
             loader.planAssistant(d.draft);
@@ -1097,6 +1124,16 @@ void load(const Config &c, const GGFiles &files, Device &d, Allocation &arena, A
         reserve(other);
         GPU(cudaSetDevice(c.device));
     }
+#if FASTMUSE_CPU_VISION
+    if (c.cpuVision)
+        cpuVisionLoad(c, d.vision.ijPositions,
+                      [&loader](const std::string &name, const std::vector<int> &shape, float *dst) {
+                          loader.readHostFloat(name, shape, dst);
+                      },
+                      [&loader](const std::string &name, const std::vector<int> &shape, B *dst) {
+                          loader.readHostBf(name, shape, dst);
+                      });
+#endif
     plan();
     loader.transfer(c);
 }

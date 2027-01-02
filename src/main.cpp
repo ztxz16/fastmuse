@@ -2,6 +2,7 @@
 #include <fastllm_runtime/paths.h>
 #include "launch_policy.h"
 #include "cache_config.h"
+#include "cpu_vision_config.h"
 #include "chat.h"
 #include <chrono>
 #include <cstdio>
@@ -77,7 +78,10 @@ void configureCache(Config &c, bool server, std::optional<bool> prefix, std::opt
         return;
     }
     const uint64_t features = (uint64_t(c.media) * c.batch + 2ull * std::min(c.media, c.imageTokens)) * H * 2;
-    const int64_t mediaMiB = (features + cachecfg::BytesPerMiB - 1) / cachecfg::BytesPerMiB;
+    const int64_t mediaMiB = (features + cachecfg::BytesPerMiB - 1) / cachecfg::BytesPerMiB +
+                             (c.cpuVision ? cachecfg::cpuVisionMiB(c.media, cpuVisionThreadCount(c),
+                                                                   cachecfg::CpuVisionBf16Storage, !c.prefix)
+                                          : 0);
     if (automatic) {
         const auto spare = available - mediaMiB - cachecfg::serverMiB(c.batch, c.context, c.threads, true, c.media);
         // Mapped GGUF weights take priority over optional snapshots.
@@ -98,6 +102,7 @@ void usage() {
          "    [--gguf-a8 | --no-gguf-a8]  INT8 activations for eligible GGUF projections (default on)\n"
 #ifndef _WIN32
          "    [--mmproj FILE] [--image FILE | --video FILE] [--media N] [--image-tokens N] "
+         "    [--cpu-vision] [--cpu-vision-threads N] [--cpu-vision-numa NODE] [--cpu-vision-cpus LIST]\n"
 #endif
          "    [--serve PORT] [--model-name ID[,ID...]]\n"
          "fastmuse --hub-help    Show FastLLM Hub CLI options and planning commands");
@@ -163,6 +168,14 @@ int main(int argc, char **argv) try {
             c.peer = number(next(), 0, 63);
         else if (flag == "--mmproj")
             c.mmproj = next();
+        else if (flag == "--cpu-vision")
+            c.cpuVision = true;
+        else if (flag == "--cpu-vision-threads")
+            c.cpuVisionThreads = number(next(), 1, 128);
+        else if (flag == "--cpu-vision-numa")
+            c.cpuVisionNuma = number(next(), 0, 7);
+        else if (flag == "--cpu-vision-cpus")
+            c.cpuVisionCpus = next();
         else if (flag == "--draft")
             c.draft = next();
         else if (flag == "--lookahead") {

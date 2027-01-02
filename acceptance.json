@@ -29,6 +29,7 @@
     "kv": "FP16 target KV on SM70 and SM75, BF16 on SM80+, optional FP8 E4M3 for global layers on SM75+, INT4 global KV rounded through fractional Q4 groups of 32 in 16-bit storage, no tiered KV",
     "draft": "DFlash2 on CUDA, fixed or adaptive lookahead, rejection sampling for positive temperature and greedy tree verification on SM80+",
     "media": "Linux CUDA image and video input including mixed INT4/INT8 and NVFP4/MXFP8 vision towers",
+    "cpu_vision": "Opt-in Linux safetensors BF16 vision tower on one NUMA node via OpenBLAS, with BF16 weight storage and per-GEMM FP32 conversion; Hub planning and multi-instance configurations are not supported",
     "parallel": "CLI TP2 with sharded target, draft, KV and vocabulary on compatible bidirectional P2P links, column TP2 including INT4 via one-way peer access or pinned host memory otherwise, SM70 TP4 for FP8-block with P2P, single GPU Hub except SM75 W8A8 TP2",
     "loading": "in-place CPU conversion, double-buffered CUDA DMA"
   },

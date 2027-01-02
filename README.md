@@ -204,6 +204,9 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 - 官方 1.5 INT4 和 NVFP4 的视觉权重在主模型分片中，无需另配 `--mmproj`。INT4 视觉塔混用分组 INT4 和 INT8，NVFP4 视觉塔混用 MXFP8 和 NVFP4。启用媒体时在主卡存一份原始权重，编码时复用空闲的矩阵乘工作区逐个展开投影。纯文本模式不加载视觉塔。可对启用 `--media 320 --chunk 128` 的测试服务运行 `bash tests/media.sh PORT MODEL_NAME`，验证连续换图和双图输入。
 - 图像和视频需要 `ffmpeg` 和 `ffprobe`，优先使用 `/usr/bin` 下的程序，找不到时查找 `PATH`。单图上限可用 `--image-tokens` 调整，默认 4096，还受每路媒体预算限制。命令行用 `--image sample.png` 或 `--video sample.mp4`。服务端用 `--media 512` 预留每路视觉 token 上限，消息内传 `image_url` 或 `video_url` 的 base64 data URL。仅支持本地解码，视频需能探测帧率与帧数。媒体预处理同步进行，可能暂时阻塞其他请求。
 - SM75 双卡启用直接 TP 且支持双向 P2P 时，原生 BF16 视觉塔默认按注意力头和投影输出行并行计算。每行点积的累加顺序保持不变。可设置 `FASTMUSE_VISION_TP=0` 关闭。INT4、NVFP4、GGUF 以及不满足条件的设备继续用单卡编码。
+- Linux 可用 `-DFASTMUSE_CPU_VISION=ON -DOPENBLAS_ROOT=<prefix>` 构建可选 CPU 视觉后端，另需 libnuma。启动时加 `--cpu-vision`，只接受主模型 safetensors 分片中的 BF16 视觉塔；Q8 等 GGUF、`--mmproj` 和 INT4/NVFP4 打包视觉权重不适用。默认构建为 OFF。
+- CPU 视觉默认以 BF16 保存权重，激活和工作区使用 FP32。每次线性层计算前将当前矩阵转换为 FP32，复用最大 104 MiB 的临时区并调用 SGEMM。每次完整图片编码需要转换约 19 亿个矩阵权重元素，小图的固定延迟增幅更明显；内存充足或重视小图延迟时，可在启用 CPU 视觉的同时设置 `-DFASTMUSE_CPU_VISION_BF16_STORAGE=OFF`，回退全 FP32 权重。权重和工作区放在 `--cpu-vision-numa` 指定的单一 NUMA 节点，不跨节点回退。BF16 存储下 `--media 512` 的 `--no-prefix` 预算为 3945 MiB，`--media 4096` 为 5161 MiB；OFF 分别为 7507 MiB 和 8723 MiB。`--prefix` 不分配锁页输出，对应预算分别为 3938/5109 MiB 和 7500/8671 MiB，均从 `--cache-ram auto` 和显式主存检查中扣除。`--cpu-vision-cpus` 的列表长度决定线程数并计入预算；未给列表时按 `--cpu-vision-threads`（默认 24）从该节点推导，无法推导则不绑核。绑核失败只告警。
+- CPU 视觉全局互斥，一次只编码一张图，并阻塞当前服务循环。`--no-prefix` 使用锁页输出加 H2D，重复图特征缓存关闭；prefix 路径直接写映射主存并支持多模态前缀复用。一个进程只接受一份 CPU 视觉模型与配置，Hub 规划和多实例配置不覆盖此模式。设置 `FASTMUSE_TEST_MODEL=<model-dir>` 后，构建会编译并注册完整 `vision_cpu` 参考对拍测试，可用 `ctest -R vision_cpu` 运行；测试还按存储和 prefix 配置形态硬断言实际预留字节等于预算。两个存储版本可用 `bash tests/vision_cpu_ab.sh FP32_BUILD BF16_BUILD MODEL_DIR [threads] [cpu-list]` 校验构建身份、比较 12 组输出摘要，并执行一次 BF16 完整参考对拍。
 
 ## 执行与内存
 

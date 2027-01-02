@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "cache_config.h"
+#include "cpu_vision_config.h"
 #include "prefix_cache.h"
 #include <algorithm>
 #include <cassert>
@@ -137,6 +138,23 @@ void fillTokens(Harness &h, int slot, int first, int count) {
 } // namespace
 
 int main() {
+    static_assert(cachecfg::cpuVisionMiB(512, 24, true) == 3945);
+    static_assert(cachecfg::cpuVisionMiB(4096, 24, true) == 5161);
+    static_assert(cachecfg::cpuVisionMiB(512, 24, false) == 7507);
+    static_assert(cachecfg::cpuVisionMiB(4096, 24, false) == 8723);
+    static_assert(cachecfg::cpuVisionMiB(512, 24, true, false) == 3938);
+    static_assert(cachecfg::cpuVisionMiB(4096, 24, true, false) == 5109);
+    static_assert(cachecfg::cpuVisionMiB(512, 24, false, false) == 7500);
+    static_assert(cachecfg::cpuVisionMiB(4096, 24, false, false) == 8671);
+    static_assert(cachecfg::cpuVisionBytes(512, 24, true, false) == 4129240064);
+    static_assert(cachecfg::cpuVisionBytes(512, 24, false) ==
+                  cachecfg::cpuVisionBytes(512, 24, true) +
+                      cachecfg::cpuVisionWeightElements() * sizeof(uint16_t) - VisionMaxMatrix * sizeof(float));
+    Config listed;
+    listed.cpuVisionCpus = "0-95";
+    listed.cpuVisionThreads = 24;
+    assert(cpuVisionThreadCount(listed) == 96);
+    assert(cachecfg::cpuVisionMiB(4096, 96, true) > cachecfg::cpuVisionMiB(4096, 24, true));
     const Layout small(1, 8192, 1024, 7), large(4, 1048576, 2048, 7);
     assert(cachecfg::autoCacheMiB(large, false, 2047) == 0);
     assert(cachecfg::autoCacheMiB(large, false, 4096) == 512);

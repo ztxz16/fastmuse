@@ -248,17 +248,21 @@ struct Engine::Impl {
             } else {
                 v.features = space.take<B>(elements);
             }
-            v.pixels = space.take<uint8_t>(n * Patch);
             if (v.tp) {
-                planVisionTp(v, space, n);
                 peer.vision.limit = v.limit;
                 peer.vision.features = v.features;
-            } else {
-                v.hidden = space.take<B>(n * VisionWidth);
-                v.normal = space.take<B>(n * VisionWidth);
-                v.packed = space.take<B>(n * 3 * VisionWidth);
-                v.att = space.take<B>(n * VisionWidth);
-                v.mid = space.take<B>(n * VisionMLP);
+            }
+            if (!c.cpuVision) {
+                v.pixels = space.take<uint8_t>(n * Patch);
+                if (v.tp) {
+                    planVisionTp(v, space, n);
+                } else {
+                    v.hidden = space.take<B>(n * VisionWidth);
+                    v.normal = space.take<B>(n * VisionWidth);
+                    v.packed = space.take<B>(n * 3 * VisionWidth);
+                    v.att = space.take<B>(n * VisionWidth);
+                    v.mid = space.take<B>(n * VisionMLP);
+                }
             }
         }
         if (c.draft)
@@ -388,7 +392,7 @@ struct Engine::Impl {
 #endif
         // Split only BF16 vision weights on a direct, bidirectional pair.
         const bool requested = visionTpRequested(std::getenv("FASTMUSE_VISION_TP"));
-        d.vision.tp = peer.vision.tp = FASTMUSE_SM == 75 && requested && direct && config.media &&
+        d.vision.tp = peer.vision.tp = FASTMUSE_SM == 75 && requested && direct && config.media && !config.cpuVision &&
                                        !files.target && !files.projector && !d.fqTarget && !d.nvTarget;
         if (config.media && requested)
             fprintf(stderr, "vision_tp=%d direct=%d\n", int(d.vision.tp), int(direct));
@@ -516,6 +520,11 @@ struct Engine::Impl {
         require(!c.fp8Kv, "FP8 KV requires SM75 or newer");
 #endif
         const GGFiles files(c);
+        require(!c.cpuVision || (c.media > 0 && !c.cpu && !files.target && !files.projector),
+                "--cpu-vision requires --media on a safetensors model without --mmproj");
+#if !FASTMUSE_CPU_VISION
+        require(!c.cpuVision, "Binary built without FASTMUSE_CPU_VISION");
+#endif
         d.gg.a8 = c.ggufA8 && (files.target || files.assistant);
         if (files.target)
             d.gg.target = GGLayout::Native;
@@ -819,9 +828,24 @@ void Engine::image(int slot, int offset, const unsigned char *pair, int height, 
         GPU(cudaStreamSynchronize(stream));
         return;
     }
-    GPU(cudaMemcpyAsync(v.pixels, pair, v.mergedPatch ? bytes : bytes * 2, cudaMemcpyHostToDevice, stream));
-    encodeFrame(s.d, slot, offset, height / 14, width / 14);
-    GPU(cudaStreamSynchronize(stream));
+#if FASTMUSE_CPU_VISION
+    if (s.config.cpuVision) {
+        if (s.space.mappedHost) {
+            cpuVisionCompute(pair, height, width,
+                             reinterpret_cast<B *>(static_cast<char *>(s.space.mappedHost) + featureOffset * sizeof(B)));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            GPU(cudaStreamSynchronize(stream));
+        } else {
+            cpuVisionEncode(s.d, slot, offset, pair, height, width);
+        }
+    } else {
+#endif
+        GPU(cudaMemcpyAsync(v.pixels, pair, v.mergedPatch ? bytes : bytes * 2, cudaMemcpyHostToDevice, stream));
+        encodeFrame(s.d, slot, offset, height / 14, width / 14);
+        GPU(cudaStreamSynchronize(stream));
+#if FASTMUSE_CPU_VISION
+    }
+#endif
     if (cacheable) {
         int victim = 0;
         for (int i = 0; i < Engine::Impl::ImageCacheEntries; i++) {
@@ -873,7 +897,7 @@ void Engine::warm() {
         s.ready = true;
         return;
     }
-    if (s.config.media) {
+    if (s.config.media && !s.config.cpuVision) {
         encodeFrame(s.d, 0, 0, 2, 2);
         // Native GGUF selects different dot and tile kernels for the vision
         // blocks (4*M patches) and the projection after folding (M features).

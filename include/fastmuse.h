@@ -20,6 +20,10 @@ struct Config {
     bool hostEmbedding = false; // Keep single-GPU GGUF input embeddings in mapped host memory.
     bool hostDraft = false; // Offload large GGUF draft projections to pinned memory.
     bool ggufA8 = true; // Allow INT8 inputs for eligible CUDA GGUF projections (target or draft).
+    bool cpuVision = false; // Run safetensors vision tower on CPU and copy features to GPU.
+    int cpuVisionThreads = 24;
+    int cpuVisionNuma = 0;
+    const char *cpuVisionCpus = nullptr; // Explicit CPU list; otherwise derive from cpuVisionNuma or leave unbound.
     // Server budget in MiB for pinned KV snapshots, token IDs and logits.
     // Zero disables host snapshots. The CLI resolves the automatic budget.
     uint64_t cacheRamMiB = 0;
